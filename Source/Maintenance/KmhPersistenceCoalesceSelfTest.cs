@@ -90,6 +90,47 @@ namespace KMHServerAddon.Maintenance
                 return (ok, ok ? "gone from disk without waiting for the tick" : $"still on disk with {Donated(user)}");
             });
 
+            // kmh perf divides each store's total write time by its saves; a save of ready text must count, or the
+            // treasury row shows its total as the average.
+            Check("stats: a save of already-serialized text counts once, with its size", () =>
+            {
+                string path = Path.Combine(KmhDataPaths.Folder, "selftest-text-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".json");
+                string key = path + " store";
+                try
+                {
+                    JsonFileStore.StoreStats s = JsonFileStore.StatsFor(key);
+                    long saves = s.Saves, bytes = s.Bytes;
+                    bool wrote = JsonFileStore.SaveText(path, "{\"a\":\"\u00e9\"}", JsonFileStore.NextSequence(), key);
+                    bool ok = wrote && s.Saves - saves == 1 && s.Bytes - bytes == 10 && s.Serializes == 0;
+                    return (ok, $"written={wrote}, saves +{s.Saves - saves}, bytes +{s.Bytes - bytes}, serializes {s.Serializes}");
+                }
+                finally { try { File.Delete(path); } catch { } }
+            });
+
+            // A failed or superseded write is not a save, or kmh perf reports writes that never reached the disk.
+            Check("stats: only completed writes count as saves, on both save paths", () =>
+            {
+                string path = Path.Combine(KmhDataPaths.Folder, "selftest-stats-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".json");
+                try
+                {
+                    JsonFileStore.StoreStats s = JsonFileStore.StatsFor(path);
+                    var value = new Dictionary<string, string> { { "name", "\u00e9t\u00e9" } };
+                    long expect = new System.Text.UTF8Encoding(false).GetByteCount(JsonFileStore.ToJson(value));
+                    bool saved = JsonFileStore.Save(path, value);
+                    long saves1 = s.Saves, bytes1 = s.Bytes, ser1 = s.Serializes;
+                    bool failed;
+                    using (JsonFileStore.FailWritesForTest(p => p == path ? "injected: disk full" : null))
+                        failed = !JsonFileStore.Save(path, value);
+                    long saves2 = s.Saves, fails = s.Failures;
+                    bool stale = JsonFileStore.SaveText(path, "{}", 1);
+                    bool ok = saved && saves1 == 1 && bytes1 == expect && ser1 == 1 && failed && saves2 == 1 && fails == 1
+                           && stale && s.Saves == 1 && s.Superseded == 1 && s.Bytes == expect;
+                    return (ok, $"saved={saved} saves={saves1} bytes={bytes1}/{expect} serializes={ser1}; failed={failed} saves={saves2} "
+                              + $"failures={fails}; superseded={s.Superseded} saves={s.Saves}");
+                }
+                finally { try { File.Delete(path); } catch { } }
+            });
+
             PlayerStatsStore.RemoveUser(user);
             return r;
         }

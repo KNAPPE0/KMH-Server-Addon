@@ -24,11 +24,7 @@ namespace KMHServerAddon.Maintenance
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             List<(string name, string path, object sample)> targets =
                 KmhConfigValidation.ConfigTargets().ToList();
@@ -41,7 +37,7 @@ namespace KMHServerAddon.Maintenance
                 {
                     Type t = sample.GetType();
                     List<string> calls = KmhIlReader.CallsMadeBy(t.FullName, "EnsureGenerated");
-                    bool serializesModel = calls.Contains("Save");
+                    bool serializesModel = calls.Contains("Save") || calls.Contains("SaveIfMissing");
                     bool listed = HandBuilt.Any(h => h.Config == t);
                     if (!serializesModel && !listed) unlisted.Add(name);
                     // A generator that is BOTH is fine - the hand-built ones save the JObject they derived.
@@ -51,6 +47,23 @@ namespace KMHServerAddon.Maintenance
                             ? $"{targets.Count} generator(s): {targets.Count - HandBuilt.Length} serialize the model, "
                               + $"{HandBuilt.Length} are compared field by field"
                             : "neither serializes its model nor is listed: " + string.Join(", ", unlisted));
+            });
+
+            Check("Config seed: a missing config is written and an owner's existing file is never overwritten", () =>
+            {
+                string path = Persistence.KmhDataPaths.Sub("SelftestSeedProbe.json");
+                const string Owned = "{\"owner_edit\":1}";
+                try
+                {
+                    System.IO.File.Delete(path);
+                    Persistence.JsonFileStore.SaveIfMissing(path, () => new Features.Mail.MailConfig());
+                    bool written = System.IO.File.Exists(path);
+                    System.IO.File.WriteAllText(path, Owned);
+                    Persistence.JsonFileStore.SaveIfMissing(path, () => new Features.Mail.MailConfig());
+                    bool kept = System.IO.File.ReadAllText(path) == Owned;
+                    return (written && kept, $"seeded={written} ownerFileKept={kept}");
+                }
+                finally { try { System.IO.File.Delete(path); } catch (System.IO.IOException) { } }
             });
 
             Check("Config drift: a hand-built default emits exactly what its model declares", () =>
@@ -243,7 +256,7 @@ namespace KMHServerAddon.Maintenance
 
         private static string Short(JToken t)
         {
-            string s = t?.ToString(Newtonsoft.Json.Formatting.None) ?? "null";
+            string s = KMHServerAddon.Util.KmhJsonText.Of(t) ?? "null";
             return s.Length > 60 ? s.Substring(0, 57) + "..." : s;
         }
     }

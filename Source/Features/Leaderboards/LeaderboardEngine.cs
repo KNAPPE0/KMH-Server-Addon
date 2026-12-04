@@ -73,7 +73,7 @@ namespace KMHServerAddon.Features.Leaderboards
                 ReputationRows = Features.Reputation.ReputationStore.BuildSnapshot().Entries ?? new List<Features.Reputation.Dto.ReputationEntryDto>(),
                 GuildRows  = Features.Guilds.GuildStore.ComputeLeaderboard() ?? new List<Features.Guilds.GuildStore.GuildSummary>(),
                 Online     = PlayerStats.PlayerStatsStore.OnlineNow(),
-                Hidden     = HiddenNow(),
+                Hidden     = Memo(HiddenNow()),
                 HideSimulatedGuilds = Simulation.SimulatedAccounts.ExcludesFromRankings,
                 Season     = Seasons.SeasonStore.CurrentSeason,
                 SeasonStartedTicks = Seasons.SeasonStore.SeasonStartedTicks,
@@ -88,12 +88,20 @@ namespace KMHServerAddon.Features.Leaderboards
 
         internal static void ForgetCacheForTest() { lock (_cacheLock) _cached = null; }
 
+        // One ban, freeze and simulated lookup per name per input set, not one per row on every board.
+        internal static Func<string, bool> Memo(Func<string, bool> rule)
+        {
+            var seen = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            return name => string.IsNullOrEmpty(name) ? rule(name) : seen.GetOrAdd(name, rule);
+        }
+
         // One rule for the boards and the records clients are sent: a banned or frozen player is off all of them.
         internal static Func<string, bool> BannedNow()
         {
-            long unixNow = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            HashSet<string> banned = Moderation.BanStore.ActiveUsernames(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            HashSet<string> frozen = Moderation.KmhEconomyGuard.FrozenUsernames();
             return name => !string.IsNullOrEmpty(name)
-                        && (Moderation.BanStore.Find(name, "", "", unixNow) != null || Moderation.KmhEconomyGuard.IsFrozen(name));
+                        && (banned.Contains(name.Trim()) || (!string.IsNullOrWhiteSpace(name) && frozen.Contains(name.Trim())));
         }
 
         // Boards, Colonist Records and the season archive also hide simulated accounts while unranked; player records do not.

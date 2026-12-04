@@ -1,4 +1,5 @@
 ﻿using KMHServerAddon.Persistence;
+using KMHServerAddon.Util;
 
 namespace KMHServerAddon.Features.Frontier
 {
@@ -50,36 +51,27 @@ namespace KMHServerAddon.Features.Frontier
         }
 
         // Seeded at boot rather than on the Director's first tick, so the knobs exist before an owner looks for them.
-        public static void EnsureGenerated()
-        {
-            if (!System.IO.File.Exists(KmhDataPaths.FrontierConfigFile))
-                JsonFileStore.Save(KmhDataPaths.FrontierConfigFile, new FrontierConfig(), JsonFileStore.NextSequence());
-        }
+        public static void EnsureGenerated() => JsonFileStore.SaveIfMissing(KmhDataPaths.FrontierConfigFile, () => new FrontierConfig());
 
         public static void Reload() { _current = null; _ = Current; }
 
         private void Clamp()
         {
-            MaxOutposts             = Clamp(MaxOutposts, 0, 50);
-            MaxActiveOperations     = Clamp(MaxActiveOperations, 0, 20);
-            MinMinutesBetweenActions = Clamp(MinMinutesBetweenActions, 1, 10080);
-            TargetCooldownMinutes   = Clamp(TargetCooldownMinutes, 1, 43200);
-            SpawnBudget             = Clamp(SpawnBudget, 0, 100);
-            BudgetRefillHours       = Clamp(BudgetRefillHours, 1, 720);
-            ResolutionRetention     = Clamp(ResolutionRetention, 10, 5000);
-            PlacementWindowMinutes  = Clamp(PlacementWindowMinutes, 1, 120);
-            ReclaimMaterialQty      = Clamp(ReclaimMaterialQty, 1, 100000);
-            ReclaimRewardSilver     = Clamp(ReclaimRewardSilver, 0, 10000000);
-            ReclaimDurationMinutes  = Clamp(ReclaimDurationMinutes, 10, 43200);
-            MinOperationReward      = Clamp(MinOperationReward, 0, 10000000);
-            ReclaimScalePerActivePlayer = Clamp(ReclaimScalePerActivePlayer, 0d, 10d);
-            ReclaimScalePerKnownPlayer  = Clamp(ReclaimScalePerKnownPlayer,  0d, 10d);
-            ReclaimScaleMax             = Clamp(ReclaimScaleMax,             1d, 100d);
+            MaxOutposts             = KmhSafe.Clamp(MaxOutposts, 0, 50);
+            MaxActiveOperations     = KmhSafe.Clamp(MaxActiveOperations, 0, 20);
+            MinMinutesBetweenActions = KmhSafe.Clamp(MinMinutesBetweenActions, 1, 10080);
+            TargetCooldownMinutes   = KmhSafe.Clamp(TargetCooldownMinutes, 1, 43200);
+            SpawnBudget             = KmhSafe.Clamp(SpawnBudget, 0, 100);
+            BudgetRefillHours       = KmhSafe.Clamp(BudgetRefillHours, 1, 720);
+            ResolutionRetention     = KmhSafe.Clamp(ResolutionRetention, 10, 5000);
+            PlacementWindowMinutes  = KmhSafe.Clamp(PlacementWindowMinutes, 1, 120);
+            ReclaimMaterialQty      = KmhSafe.Clamp(ReclaimMaterialQty, 1, 100000);
+            ReclaimRewardSilver     = KmhSafe.Clamp(ReclaimRewardSilver, 0, 10000000);
+            ReclaimDurationMinutes  = KmhSafe.Clamp(ReclaimDurationMinutes, 10, 43200);
+            MinOperationReward      = KmhSafe.Clamp(MinOperationReward, 0, 10000000);
+            ReclaimScalePerActivePlayer = KmhSafe.Clamp(ReclaimScalePerActivePlayer, 0d, 10d);
+            ReclaimScalePerKnownPlayer  = KmhSafe.Clamp(ReclaimScalePerKnownPlayer,  0d, 10d);
+            ReclaimScaleMax             = KmhSafe.Clamp(ReclaimScaleMax,             1d, 100d);
         }
-
-        private static int Clamp(int v, int lo, int hi) => v < lo ? lo : (v > hi ? hi : v);
-
-        private static double Clamp(double v, double lo, double hi)
-            => double.IsNaN(v) ? lo : (v < lo ? lo : (v > hi ? hi : v));
     }
 }

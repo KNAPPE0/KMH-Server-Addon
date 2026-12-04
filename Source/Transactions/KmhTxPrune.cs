@@ -13,43 +13,12 @@ namespace KMHServerAddon.Transactions
             => t != null && !string.IsNullOrEmpty(t.DeliveryId)
             && Features.Delivery.DeliveryStore.IsOwed(t.DeliveryId);
 
-        // The rows PruneFinished would drop, so a caller can carry anything that must outlive them.
+        // The oldest finished rows past the cap, by insertion order, so a caller can carry anything that must outlive them.
         public static List<KmhTransaction> SelectForPrune(List<KmhTransaction> records, int maxTerminal)
-        {
-            var doomed = new List<KmhTransaction>();
-            if (records == null) return doomed;
-            if (maxTerminal < 0) maxTerminal = 0;
-            int finished = 0;
-            foreach (KmhTransaction t in records) if (IsFinished(t)) finished++;
-            int toDrop = finished - maxTerminal;
-            if (toDrop <= 0) return doomed;
-            foreach (KmhTransaction t in records)
-            {
-                if (doomed.Count >= toDrop) break;
-                if (IsFinished(t)) doomed.Add(t);
-            }
-            return doomed;
-        }
+            => Util.KmhRetention.Oldest(records, IsFinished, maxTerminal);
 
-        // Mutates `records` in place, and relies on insertion order to decide which finished entries are oldest.
-        public static int PruneFinished(List<KmhTransaction> records, int maxTerminal)
-        {
-            if (records == null) return 0;
-            if (maxTerminal < 0) maxTerminal = 0;
-
-            int finished = 0;
-            foreach (KmhTransaction t in records) if (IsFinished(t)) finished++;
-
-            int toDrop = finished - maxTerminal;
-            if (toDrop <= 0) return 0;
-
-            int removed = 0;
-            for (int i = 0; i < records.Count && removed < toDrop; )
-            {
-                if (IsFinished(records[i])) { records.RemoveAt(i); removed++; }
-                else i++;
-            }
-            return removed;
-        }
+        // Exactly the selected rows: re-deciding could drop one whose ack landed since, with its request key not carried.
+        public static int Remove(List<KmhTransaction> records, List<KmhTransaction> doomed)
+            => Util.KmhRetention.Remove(records, doomed);
     }
 }

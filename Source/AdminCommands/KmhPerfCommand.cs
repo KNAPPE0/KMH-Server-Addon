@@ -46,7 +46,8 @@ namespace KMHServerAddon.AdminCommands
             foreach (var s in stats.GetRange(0, Math.Min(12, stats.Count)))
             {
                 long n = Math.Max(1, s.Saves);
-                reply($"  {s.File,-26} {s.Saves,6} saves  serialize {s.SerializeTicks * ms / n,6:N1} ms avg / {s.MaxSerializeTicks * ms,6:N1} max  "
+                string ser = s.Serializes > 0 ? $"{s.SerializeTicks * ms / s.Serializes,6:N1} ms avg / {s.MaxSerializeTicks * ms,6:N1} max" : "     - (serialized by the store)";
+                reply($"  {s.File,-26} {s.Saves,6} saves  serialize {ser}  "
                     + $"write {s.WriteTicks * ms / n,6:N1} ms avg / {s.MaxWriteTicks * ms,6:N1} max  {Kb(s.Bytes / n)} avg / {Kb(s.MaxBytes)} max"
                     + (s.Coalesced + s.Superseded > 0 ? $"  coalesced {s.Coalesced + s.Superseded}" : "")
                     + (s.Failures > 0 ? $"  FAILED {s.Failures}" : ""));

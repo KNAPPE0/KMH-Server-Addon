@@ -11,18 +11,27 @@ namespace KMHServerAddon.Maintenance
         private static string Scratch(string name)
             => Path.Combine(Path.GetTempPath(), "kmh-backup-selftest", name + "-" + Guid.NewGuid().ToString("N").Substring(0, 8));
 
+        // A local account's form that no machine has; an access entry may name it.
+        private const string TestOwnerSid = "S-1-5-21-1000000001-2000000002-3000000003-1001";
+
+        [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+        private static (bool Protected, List<string> Rules) Rules(string path)
+        {
+            var acl = new FileInfo(path).GetAccessControl();
+            var list = new List<string>();
+            foreach (System.Security.AccessControl.FileSystemAccessRule r in acl.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)))
+                list.Add($"{r.IdentityReference.Value}:{r.FileSystemRights}");
+            return (acl.AreAccessRulesProtected, list);
+        }
+
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             // The offline runner boots nothing, so without this the checks resolve KMH-Data against the launch folder.
             KmhDataPaths.EnsureFolder();
-            if (!File.Exists(KmhDataPaths.TreasuryFile)) File.WriteAllText(KmhDataPaths.TreasuryFile, "{}");
+            if (!File.Exists(KmhDataPaths.TreasuryMetaFile)) File.WriteAllText(KmhDataPaths.TreasuryMetaFile, "{}");
 
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             // KMH-Data may own a manifest.txt; overwriting it leaves the backup unverifiable, so no migration can run.
             Check("Backup: a file KMH-Data owns is never overwritten by the backup's own manifest", () =>
@@ -120,17 +129,49 @@ namespace KMHServerAddon.Maintenance
 
                     bool verified = KmhDataBackup.Verify(fake, out string why);
                     bool namesBoth = why != null && why.IndexOf("Gone.json", StringComparison.Ordinal) >= 0;
-                    bool ok = !verified && namesBoth;
-                    return (ok, ok ? "the missing and the mismatched file are both named, and nothing was restored"
-                                  : $"refused={!verified}, namesMissing={namesBoth} ({why})");
+                    // Restore must run this same verification before it writes anything live.
+                    bool restoreVerifies = KmhIlReader.CallsMadeBy("KMHServerAddon.Persistence.KmhDataBackup", "Restore", 4, null).Contains("Verify");
+                    bool ok = !verified && namesBoth && restoreVerifies;
+                    return (ok, ok ? "the missing and the mismatched file are both named, and Restore verifies first"
+                                  : $"refused={!verified}, namesMissing={namesBoth}, restoreVerifies={restoreVerifies} ({why})");
                 }
                 finally { TryDelete(fake); }
+            });
+
+            // A crash right after a backup can leave its manifest empty or cut short; "kmh restore .." named the server folder.
+            Check("Restore: an empty or cut-off manifest is refused, and a restore names a backup, never a path", () =>
+            {
+                string empty = Scratch("empty-manifest"), cut = Scratch("cut-manifest");
+                try
+                {
+                    Directory.CreateDirectory(empty);
+                    File.WriteAllText(Path.Combine(empty, "manifest.txt"), "KMH-Data backup\nfiles: 3\nhash: sha256\n\n");
+                    Directory.CreateDirectory(cut);
+                    File.WriteAllText(Path.Combine(cut, "Treasury.json"), "{}");
+                    File.WriteAllText(Path.Combine(cut, "manifest.txt"), "KMH-Data backup\nfiles: 3\nhash: sha256\n\nTreasury.json\t2\t\n");
+                    bool emptyRefused = !KmhDataBackup.Verify(empty, out string emptyWhy);
+                    bool cutRefused = !KmhDataBackup.Verify(cut, out string cutWhy);
+                    bool noPaths = KmhDataBackup.ResolvePath("..") == null && KmhDataBackup.ResolvePath(".") == null
+                                && KmhDataBackup.ResolvePath(@"..\KMH-Data") == null && KmhDataBackup.ResolvePath("../x") == null;
+                    // A new backup outlives its own prune however the clock stands, and a restored server reads its own settings.
+                    List<string> copy = KmhIlReader.CallsMadeBy("KMHServerAddon.Persistence.KmhDataBackup", "CopyLocked");
+                    bool pinned = copy.IndexOf("Pin") >= 0 && copy.IndexOf("Pin") < copy.IndexOf("Prune");
+                    List<string> boot = KmhIlReader.CallsMadeBy("KMHServerAddon.Main_", "RunKmhBoot");
+                    List<string> step = KmhIlReader.CallsMadeBy("KMHServerAddon.Main_", "ValidateConfigsThenLoadMaintenance");
+                    int restoredAt = boot.IndexOf("ApplyPendingRestore");
+                    bool reloads = restoredAt >= 0 && restoredAt + 1 < boot.Count && boot[restoredAt + 1] == "ValidateConfigsThenLoadMaintenance"
+                                && step.IndexOf("ValidateAll") >= 0 && step.LastIndexOf("Reload") > step.IndexOf("ValidateAll");
+                    bool ok = emptyRefused && cutRefused && noPaths && pinned && reloads;
+                    return (ok, $"empty refused={emptyRefused} ({emptyWhy}); cut refused={cutRefused} ({cutWhy}); paths refused={noPaths}; "
+                              + $"new backup pinned through its prune={pinned}; settings reloaded after a restore={reloads}");
+                }
+                finally { TryDelete(empty); TryDelete(cut); }
             });
 
             Check("Backup: a backup taken before the stores load does not flush empty ones over the data", () =>
             {
                 KmhReadyState was = KmhReadiness.State;
-                string probe = KmhDataPaths.TreasuryFile;
+                string probe = KmhDataPaths.TreasuryMetaFile;
                 string original = File.Exists(probe) ? File.ReadAllText(probe) : null;
                 // Stands in for a real server's data: what is on disk is the truth, and memory holds nothing yet.
                 const string sentinel = "{\"kmh-selftest-preload-sentinel\":true}";
@@ -206,6 +247,94 @@ namespace KMHServerAddon.Maintenance
                 }
             });
 
+            // A copy the Windows service limited to its own account could not be read, so not restored, once it was removed.
+            Check("Backup: under the Windows service a key file's copy stays readable by the account that installed it", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return (true, "Windows only");
+                string owner = TestOwnerSid;
+                string before = Environment.GetEnvironmentVariable(Features.Global.KmhServerKey.ServiceOwnerVariable);
+                string probe = Path.Combine(KmhDataPaths.Folder, "Identity", "selftest-probe-" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".key");
+                string dir = null;
+                try
+                {
+                    Environment.SetEnvironmentVariable(Features.Global.KmhServerKey.ServiceOwnerVariable, owner);
+                    Directory.CreateDirectory(Path.GetDirectoryName(probe));
+                    File.WriteAllText(probe, "not a key");
+                    if (!KmhDataBackup.TryCreate("selftest-keyacl-service", out dir, out string err)) return (false, "backup failed: " + err);
+                    string copy = Path.Combine(dir, "Identity", Path.GetFileName(probe));
+                    if (!File.Exists(copy)) return (false, "the probe was not backed up");
+                    (bool isProtected, List<string> rules) = Rules(copy);
+                    string me = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+                    bool ok = isProtected && rules.Count == 2 && rules.Contains(me + ":FullControl") && rules.Contains(owner + ":FullControl");
+                    return (ok, $"protected={isProtected} rules={string.Join(", ", rules)}");
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable(Features.Global.KmhServerKey.ServiceOwnerVariable, before);
+                    try { File.Delete(probe); } catch { }
+                    if (dir != null) try { Directory.Delete(dir, true); } catch { }
+                }
+            });
+
+            // Setup leaves a service's key as owner + service; the service may not rewrite it, and needs not.
+            Check("Credentials: a key file limited to the service and its owner is left as it is; without the service the owner's entry goes", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return (true, "Windows only");
+                string owner = TestOwnerSid;
+                string before = Environment.GetEnvironmentVariable(Features.Global.KmhServerKey.ServiceOwnerVariable);
+                string probe = Path.Combine(KmhDataPaths.Folder, "Identity", "selftest-limited-" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".key");
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(probe));
+                    File.WriteAllText(probe, "not a key");
+                    var info = new FileInfo(probe);
+                    var acl = info.GetAccessControl();
+                    acl.SetAccessRuleProtection(true, false);
+                    foreach (System.Security.AccessControl.FileSystemAccessRule e in acl.GetAccessRules(true, false, typeof(System.Security.Principal.SecurityIdentifier))) acl.RemoveAccessRuleAll(e);
+                    acl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(System.Security.Principal.WindowsIdentity.GetCurrent().User,
+                        System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+                    acl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(new System.Security.Principal.SecurityIdentifier(owner),
+                        System.Security.AccessControl.FileSystemRights.Modify, System.Security.AccessControl.AccessControlType.Allow));
+                    info.SetAccessControl(acl);
+
+                    Environment.SetEnvironmentVariable(Features.Global.KmhServerKey.ServiceOwnerVariable, owner);
+                    Features.Global.KmhServerKey.Restrict(probe);
+                    (_, List<string> kept) = Rules(probe);
+                    Environment.SetEnvironmentVariable(Features.Global.KmhServerKey.ServiceOwnerVariable, null);
+                    Features.Global.KmhServerKey.Restrict(probe);
+                    (_, List<string> alone) = Rules(probe);
+                    bool ok = kept.Count == 2 && kept.Contains(owner + ":Modify, Synchronize") && alone.Count == 1 && !alone.Exists(x => x.StartsWith(owner, StringComparison.Ordinal));
+                    return (ok, $"with the service: {string.Join(", ", kept)}; without: {string.Join(", ", alone)}");
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable(Features.Global.KmhServerKey.ServiceOwnerVariable, before);
+                    try { File.Delete(probe); } catch { }
+                }
+            });
+
+            Check("Credentials: a group named as the service's owner is ignored, so a key never opens to a group", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return (true, "Windows only");
+                string before = Environment.GetEnvironmentVariable(Features.Global.KmhServerKey.ServiceOwnerVariable);
+                string probe = Path.Combine(KmhDataPaths.Folder, "Identity", "selftest-group-" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".key");
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(probe));
+                    File.WriteAllText(probe, "not a key");
+                    Environment.SetEnvironmentVariable(Features.Global.KmhServerKey.ServiceOwnerVariable, "S-1-5-32-545");
+                    Features.Global.KmhServerKey.Restrict(probe);
+                    (bool isProtected, List<string> rules) = Rules(probe);
+                    string me = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+                    return (isProtected && rules.Count == 1 && rules[0] == me + ":FullControl", $"protected={isProtected} rules={string.Join(", ", rules)}");
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable(Features.Global.KmhServerKey.ServiceOwnerVariable, before);
+                    try { File.Delete(probe); } catch { }
+                }
+            });
+
             // Inherited access makes the bot token readable by every local account and writable by any signed-in one.
             Check("Credentials: the Discord config holding the bot token is readable only by this account once loaded", () =>
             {
@@ -264,6 +393,30 @@ namespace KMHServerAddon.Maintenance
                                   : $"distinct={distinct.Count}/{made.Count}, allExist={allExist}, stampParses={stamped}");
                 }
                 finally { foreach (string d in made) TryDelete(d); }
+            });
+
+            // The status file lists backups every minute, so a finished one's size is kept; one still being written is not.
+            Check("Backup: a listed backup is re-measured while it has no manifest and whenever its folder changes", () =>
+            {
+                string dir = Path.Combine(KmhDataPaths.BackupRoot, "20000101-000000-selftest-sizes-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+                try
+                {
+                    Directory.CreateDirectory(Path.Combine(dir, "Sub"));
+                    File.WriteAllText(Path.Combine(dir, "a.json"), "{}");
+                    int Files() => KmhDataBackup.List().Find(b => b.Name == Path.GetFileName(dir)).Files;
+                    int first = Files();
+                    File.WriteAllText(Path.Combine(dir, "Sub", "b.json"), "{}");
+                    int unfinished = Files();
+                    File.WriteAllText(Path.Combine(dir, KmhDataBackup.ManifestName), "KMH-Data backup\n");
+                    int finished = Files();
+                    File.WriteAllText(Path.Combine(dir, "Sub", "c.json"), "{}");
+                    int kept = Files();
+                    File.WriteAllText(Path.Combine(dir, "d.json"), "{}");
+                    int changed = Files();
+                    bool ok = first == 1 && unfinished == 2 && finished == 3 && kept == 3 && changed == 5;
+                    return (ok, $"files: first={first} unfinished={unfinished} finished={finished} keptWhileUnchanged={kept} afterFolderChange={changed}");
+                }
+                finally { TryDelete(dir); }
             });
 
             // Retention sorts snapshots by the time in the folder name, so an unreadable name prunes the wrong one.
@@ -351,6 +504,35 @@ namespace KMHServerAddon.Maintenance
                     Features.Notifications.NotificationStore.ClearUser(who);
                     Features.Notifications.NotificationStore.ClearUser(other);
                 }
+            });
+
+            Check("Notices: an ack rides the next save instead of rewriting the file, and a reload before it gives the notice back under its id", () =>
+            {
+                const string who = "selftest-ackwrite-user";
+                string path = KmhDataPaths.NotificationsFile;
+                try
+                {
+                    Features.Notifications.NotificationStore.ClearUser(who);
+                    Features.Notifications.NotificationStore.Enqueue(who, "neutral", "one", "first");
+                    string id = Features.Notifications.NotificationStore.PeekForUser(who)[0].Id;
+                    bool queuedOnDisk = File.ReadAllText(path).Contains(id);
+                    bool acked = Features.Notifications.NotificationStore.AckDelivered(who, new List<string> { id }) == 1;
+                    bool notWritten = File.ReadAllText(path).Contains(id) && Features.Notifications.NotificationStore.AckUnsaved;
+
+                    Features.Notifications.NotificationStore.LoadFromDisk();
+                    var back = Features.Notifications.NotificationStore.PeekForUser(who);
+                    bool sameId = back.Count == 1 && back[0].Id == id;
+
+                    Features.Notifications.NotificationStore.AckDelivered(who, new List<string> { id });
+                    Features.Notifications.NotificationStore.SaveIfAcked();
+                    bool written = !File.ReadAllText(path).Contains(id) && !Features.Notifications.NotificationStore.AckUnsaved;
+                    bool scheduled = KmhIlReader.CallsMadeBy("KMHServerAddon.Maintenance.ExpirySweeper", "Start").Contains("SaveIfAcked");
+
+                    bool ok = queuedOnDisk && acked && notWritten && sameId && written && scheduled;
+                    return (ok, ok ? "the ack waits for the next save, a reload re-sends the same id, the minute job writes it"
+                                  : $"queuedOnDisk={queuedOnDisk}, acked={acked}, notWritten={notWritten}, sameId={sameId}, written={written}, scheduled={scheduled}");
+                }
+                finally { Features.Notifications.NotificationStore.ClearUser(who); }
             });
 
             Check("Restore: an interrupted swap leaves the old data authoritative, never a mix", () =>
@@ -463,6 +645,42 @@ namespace KMHServerAddon.Maintenance
                 }
             });
 
+            // The ledger is the dispute record: a restore rolls back the value, never the account of what happened.
+            Check("Restore: ledger and history written after the backup are kept, and a ledger file that lost lines keeps the backup's copy", () =>
+            {
+                string src = null, safety = null;
+                string id = Guid.NewGuid().ToString("N").Substring(0, 8);
+                string day = Path.Combine(KmhDataPaths.LedgerDir, "ledger-19990101-selftest" + id + ".jsonl");
+                string later = Path.Combine(KmhHistory.Dir, "selftest-" + id + ".jsonl");
+                try
+                {
+                    Directory.CreateDirectory(KmhDataPaths.LedgerDir);
+                    Directory.CreateDirectory(KmhHistory.Dir);
+                    File.WriteAllText(day, "{\"note\":\"before the backup\"}\n");
+                    string cut = Path.Combine(KmhDataPaths.LedgerDir, "ledger-19990102-selftest" + id + ".jsonl");
+                    File.WriteAllText(cut, "{\"note\":\"a\"}\n{\"note\":\"b\"}\n");
+                    if (!KmhDataBackup.TryCreate("selftest-records", out src, out string err)) return (false, "backup: " + err);
+                    // After the backup: one file appended to, one written for the first time, one cut short.
+                    File.AppendAllText(day, "{\"note\":\"after the backup\"}\n");
+                    File.WriteAllText(later, "{\"note\":\"history after the backup\"}\n");
+                    File.WriteAllText(cut, "{\"note\":\"a\"}\n");
+                    if (!KmhDataBackup.Restore(Path.GetFileName(src), out safety, out string why)) return (false, "restore: " + why);
+                    bool appended = File.ReadAllText(day).Contains("after the backup");
+                    bool newFile = File.Exists(later);
+                    bool lostKept = File.Exists(cut + ".from-backup") && File.ReadAllText(cut + ".from-backup").Contains("\"b\"");
+                    bool ok = appended && newFile && lostKept;
+                    return (ok, $"appendedLineKept={appended} newHistoryKept={newFile} backupCopyOfACutFileKept={lostKept}");
+                }
+                finally
+                {
+                    KmhDataBackup.ClearRestoredThisBoot();
+                    foreach (string f in Directory.GetFiles(KmhDataPaths.LedgerDir, "*selftest" + id + "*")) try { File.Delete(f); } catch { }
+                    try { File.Delete(later); } catch { }
+                    if (src != null) TryDelete(src);
+                    if (safety != null) TryDelete(Path.Combine(KmhDataPaths.BackupRoot, safety));
+                }
+            });
+
             Check("Boot: recovery waits while KMH-Data is damaged, so a restore of the damaged file cannot erase its credits", () =>
             {
                 string marker = Path.Combine(Path.GetTempPath(), "kmh-damage-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".txt");
@@ -541,6 +759,32 @@ namespace KMHServerAddon.Maintenance
                 return (ok, ok ? "the live data is back, with the snapshot archive and this boot's log"
                               : $"treasury={treasury}, snapshot={snapshot}, log={log}, landed={!notLanded}, cleaned={cleaned}"
                                 + (!live ? " - THE LIVE DATA WAS DELETED" : ""));
+            }));
+
+            Check("Restore: a crash between the two moves is undone even after RwtPreflight and default configs wrote into KMH-Data", () => Aside((root, previous, staging) =>
+            {
+                Put(previous, "Treasury/Treasury.json", "{\"live\":true}");
+                Put(staging, "Treasury/Treasury.json", "{\"restored\":true}");
+                Put(root, "RwtConfigBackup/ServerConfig.json", "{\"rwt\":true}");
+                Put(root, "Config/Economy.json", "{\"defaults\":true}");
+                Put(root, "Debug/KMH-this-boot.log", "log");
+
+                KmhDataBackup.FinishInterruptedRestore();
+
+                string treasury = Read(Path.Combine(root, "Treasury", "Treasury.json"));
+                bool live = treasury.Contains("live");
+                bool cleaned = !Directory.Exists(previous) && !Directory.Exists(staging);
+                return (live && cleaned, live ? $"live data back, cleaned={cleaned}" : $"treasury={treasury} - THE LIVE DATA WAS DELETED");
+            }));
+
+            Check("Restore: what a merge-back could not move stays in .previous on every later start", () => Aside((root, previous, staging) =>
+            {
+                Put(root, "Treasury/Treasury.json", "{\"partial\":true}");
+                Put(previous, "Guilds.json", "{\"onlycopy\":true}");
+                Put(previous, KmhDataBackup.KeepMarkerName, "partial merge-back");
+                KmhDataBackup.FinishInterruptedRestore();
+                bool kept = File.Exists(Path.Combine(previous, "Guilds.json"));
+                return (kept, kept ? "the remainder was kept" : "THE ONLY COPY OF THE LIVE DATA WAS DELETED");
             }));
 
             Check("Restore: a restore that landed before its boot died still bumps the data generation", () => Aside((root, previous, staging) =>

@@ -223,17 +223,7 @@ namespace KMHServerAddon.Features.Leaderboards
 
         // Measured in the real font, so a cut lands where the text actually ends.
         internal static string Fit(string s, int maxWidth, int size, int weight)
-        {
-            s = (s ?? "").Replace('\n', ' ').Replace('\r', ' ').Trim();
-            if (Measure(s, size, weight) <= maxWidth) return s;
-            var t = new StringInfo(s);
-            for (int n = t.LengthInTextElements - 1; n > 0; n--)
-            {
-                string cut = t.SubstringByTextElements(0, n).TrimEnd() + "…";
-                if (Measure(cut, size, weight) <= maxWidth) return cut;
-            }
-            return "…";
-        }
+            => LeaderboardSvg.FitBy(s, maxWidth, x => Measure(x, size, weight));
 
         private static void DrawText(DrawingCanvas ctx, float x, float baseline, string text, float size, Color colour, int weight,
                                      LeaderboardSvg.Anchor anchor, float spacing)

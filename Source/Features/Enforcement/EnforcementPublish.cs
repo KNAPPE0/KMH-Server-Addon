@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
@@ -41,7 +41,8 @@ namespace KMHServerAddon.Features.Enforcement
             public string User = "";
             public string ProfileHash = "";
             public List<Entry> Entries = new List<Entry>();
-            public long StartedTicks;
+            public long ActiveTicks;
+            public long BaseRevision = -1;
             public long ReceivedBytes;
             public string Staging = "";
             public bool Committing;
@@ -72,7 +73,7 @@ namespace KMHServerAddon.Features.Enforcement
                 _uploads[id] = new Upload
                 {
                     Id = id, User = username, Entries = new List<Entry>(),
-                    Staging = Path.Combine(StagingRoot, id), StartedTicks = DateTime.UtcNow.Ticks,
+                    Staging = Path.Combine(StagingRoot, id), ActiveTicks = DateTime.UtcNow.Ticks,
                 };
             return id;
         }
@@ -111,9 +112,10 @@ namespace KMHServerAddon.Features.Enforcement
             if (rows.Count == 0 || rows.Count > MaxFiles)
             { Fail(client, null, "bad_manifest", $"A profile carries 1-{MaxFiles} files; this one declares {rows.Count}."); return; }
 
-            // The client's expected revision, so two admins publishing at once cannot silently overwrite each other.
+            // Checked here and again at commit, so two admins publishing at once cannot silently overwrite each other.
+            long current = EnforcementProfile.Revision;
             long expected = env.GetLong("expected_revision", -1);
-            if (expected >= 0 && expected != EnforcementProfile.Revision)
+            if (expected >= 0 && expected != current)
             {
                 Fail(client, null, "stale_revision",
                      $"The profile changed to revision {EnforcementProfile.Revision} while you were preparing. Reopen and publish again.");
@@ -148,7 +150,7 @@ namespace KMHServerAddon.Features.Enforcement
             {
                 Id = id, User = user, Entries = entries, Staging = staging,
                 ProfileHash = (env.GetString("profile_hash") ?? "").ToLowerInvariant(),
-                StartedTicks = DateTime.UtcNow.Ticks,
+                ActiveTicks = DateTime.UtcNow.Ticks, BaseRevision = current,
             };
 
             try
@@ -243,6 +245,8 @@ namespace KMHServerAddon.Features.Enforcement
 
             entry.Received = after;
             up.ReceivedBytes += part.Length;
+            // Expiry counts from the last part, so a slow link that keeps sending is not cut off mid-transfer.
+            up.ActiveTicks = DateTime.UtcNow.Ticks;
 
             if (last && entry.Received <= 0)
             { Abort(id); Fail(client, id, "short_file", $"'{entry.Path}' carried no content."); return; }
@@ -290,8 +294,14 @@ namespace KMHServerAddon.Features.Enforcement
                 if (up.ProfileHash.Length == 64 && !string.Equals(hash, up.ProfileHash, StringComparison.OrdinalIgnoreCase))
                 { Abort(id); Fail(client, id, "profile_hash_mismatch", "The assembled profile did not match its declared hash."); return; }
 
-                if (!EnforcementProfile.SetProfile(zip, hash, DateTime.UtcNow.Ticks))
-                { Abort(id); Fail(client, id, "commit_failed", "The server could not save that profile. The previous one is still active."); return; }
+                if (!EnforcementProfile.SetProfile(zip, hash, DateTime.UtcNow.Ticks, up.BaseRevision))
+                {
+                    Abort(id);
+                    if (EnforcementProfile.Revision != up.BaseRevision)
+                        Fail(client, id, "stale_revision", $"Another admin published revision {EnforcementProfile.Revision} first. Reopen and publish again.");
+                    else Fail(client, id, "commit_failed", "The server could not save that profile. The previous one is still active.");
+                    return;
+                }
 
                 // Read back before reporting success: a profile that cannot be reopened is not committed.
                 if (!EnforcementProfile.HasProfile || !string.Equals(EnforcementProfile.Hash, hash, StringComparison.OrdinalIgnoreCase))
@@ -300,7 +310,7 @@ namespace KMHServerAddon.Features.Enforcement
                 lock (_lock) { _uploads.Remove(id); }
                 TryDelete(up.Staging);
 
-                EnforcementHandler.BroadcastSnapshotPublic();
+                EnforcementHandler.BroadcastSnapshot();
 
                 long ms = (DateTime.UtcNow.Ticks - started) / TimeSpan.TicksPerMillisecond;
                 int reused = up.Entries.Count(e => e.Reused);
@@ -359,7 +369,7 @@ namespace KMHServerAddon.Features.Enforcement
         {
             List<string> gone = null;
             foreach (KeyValuePair<string, Upload> kv in _uploads)
-                if (nowTicks - kv.Value.StartedTicks > Expiry.Ticks) (gone ??= new List<string>()).Add(kv.Key);
+                if (nowTicks - kv.Value.ActiveTicks > Expiry.Ticks) (gone ??= new List<string>()).Add(kv.Key);
             if (gone == null) return;
             foreach (string k in gone) { TryDelete(_uploads[k].Staging); _uploads.Remove(k); }
             ServerLog.Verbose($"Enforcement: dropped {gone.Count} expired publish transaction(s).");
@@ -488,21 +498,10 @@ namespace KMHServerAddon.Features.Enforcement
 
         internal static string HashFile(string path)
         {
-            using (SHA256 sha = SHA256.Create())
             using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                return Hex(sha.ComputeHash(fs));
+                return Convert.ToHexStringLower(SHA256.HashData(fs));
         }
 
-        internal static string HashBytes(byte[] bytes)
-        {
-            using (SHA256 sha = SHA256.Create()) return Hex(sha.ComputeHash(bytes ?? Array.Empty<byte>()));
-        }
-
-        private static string Hex(byte[] h)
-        {
-            StringBuilder sb = new StringBuilder(h.Length * 2);
-            foreach (byte b in h) sb.Append(b.ToString("x2"));
-            return sb.ToString();
-        }
+        internal static string HashBytes(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes ?? Array.Empty<byte>()));
     }
 }

@@ -6,22 +6,17 @@ param([switch]$SelfTest, [switch]$List)
 $ErrorActionPreference = "Stop"
 $src = Join-Path $PSScriptRoot "..\Source"
 
-# Callees that take a lock of their own; anything else called under a lock cannot extend the graph.
-$LockTakers = @{
-    "GuildStore"                 = "Guild"
-    "TreasuryStore"              = "Treasury"
-    "SiteStore"                  = "Site"
-    "MarketplaceStore"           = "Marketplace"
-    "AuctionStore"               = "Auction"
-    "WantStore"                  = "Want"
-    "QuestStore"                 = "Quest"
-    "MailStore"                  = "Mail"
-    "ChatStore"                  = "Chat"
-    "NotificationStore"          = "Notification"
-    "ItemLabelCache"             = "ItemLabelCache"
-    "KmhGuildContributionLedger" = "ContributionLedger"
-    "KmhPayloadEscrow"           = "Treasury"     # delegates straight into TreasuryStore.DepositPayload/DepositItem
+# Callees that take a lock of their own; anything else called under a lock cannot extend the graph. Derived from every
+# file that takes a lock(), so a store added later cannot be missed: the hand list it replaced had left out the
+# transaction ledger and the delivery store, so their nesting was invisible here.
+$LockTakers = @{}
+foreach ($f in (Get-ChildItem -Path $src -Recurse -Filter *.cs -File |
+                Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' -and $_.Name -notmatch 'SelfTest' })) {
+    $code = (Get-Content -Raw -LiteralPath $f.FullName) -replace '(?s)/\*.*?\*/', '' -replace '(?m)//.*$', ''
+    if ($code -match '(?m)^\s*lock\s*\(') { $LockTakers[$f.BaseName] = $f.BaseName }
 }
+# Takes no lock itself but delegates straight into TreasuryStore.DepositPayload/DepositItem.
+$LockTakers["KmhPayloadEscrow"] = "TreasuryStore"
 
 # Members of those types that take NO lock, each read to confirm: false edges are noise that gets a guard ignored.
 $PureMembers = @(
@@ -34,20 +29,44 @@ $PureMembers = @(
 
 # holder -> callee edges that exist today and are known acyclic.
 $Baseline = @(
-    "SiteStore -> Guild"
+    "SiteStore -> GuildStore"
     "SiteStore -> ItemLabelCache"
-    "GuildStore -> Treasury"
-    "GuildStore -> ContributionLedger"
+    "GuildStore -> TreasuryStore"
+    # Visible once the taker list was derived (2026-11-14); each read, and the graph is checked for cycles below.
+    "AuctionStore -> KmhEconomyGuard"            # freeze check while listing/bidding
+    "AuctionStore -> KmhTransactionRepository"   # Abort of a purged lot's rows under the auction lock
+    "MarketplaceStore -> KmhTransactionRepository"
+    "SiteStore -> SiteCatalogStore"              # reclassification reads the catalog
+    "TreasuryStore -> EconomyAccess"             # policy read for a vault rule
+    "KmhOwedPayouts -> KmhEconomyReset"          # reset barrier read
+    "KmhSeasonReset -> KmhMaintenanceGate"       # gate release inside the reset's own lock
+    "KmhGlobalService -> KmhGlobalRegistrar"     # sequence resume at start
+    "KmhRouter -> KmhApiServer"                  # frame encoding for a prepared broadcast
+    "KmhRouter -> KmhFragments"                  # assembler construction (no lock taken)
+    "PlayerStatsHandler -> KmhRouter"            # snapshot send under the handler's own lock
+    "DiscordLeaderboardPoster -> LeaderboardPng" # PNG render (no lock taken)
+    "FederationBenefits -> FederatedGuildStore"  # rebuild serialised (B11); Rebuild is only ever called outside both stores' locks
+    "FederationBenefits -> GuildStore"           # same rebuild: incarnation read per link
+    "GuildStore -> ConnectedTreasuryStore"       # last-member leave asks for an open guild op (C2); that store calls no other store under its lock
+    "WorldStore -> WorldEngine"                  # IsSelfReportedObjective only: a pure rule on the objective name, takes no lock (C4)
+    "TreasuryAccess -> TreasuryStore"            # T-D13 open lock around check, debit and grant; TreasuryStore never calls TreasuryAccess (C16)
 )
+
+# A sink holds only its own locks and calls no other taker while holding one, so an edge into it cannot close a
+# cycle; re-checked every run below rather than assumed.
+$Sinks = @("JsonFileStore", "ServerLog")   # ServerLog: WarnOnce's key set only, written to the log after the lock (C15)
 
 function Get-LockedCalls([string]$path) {
     $lines = [System.IO.File]::ReadAllLines($path)
     $out = @()
     for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ($lines[$i] -notmatch '^\s*lock\s*\(') { continue }
+        # Anywhere on the line: a property such as "{ get { lock (_lock) { ... } } }" was invisible at line start only.
+        $at = [regex]::Match(($lines[$i] -replace '//.*$',''), '\block\s*\(')
+        if (-not $at.Success) { continue }
         $depth = 0; $started = $false; $body = @()
         for ($j = $i; $j -lt $lines.Count; $j++) {
             $l = $lines[$j] -replace '//.*$',''
+            if ($j -eq $i) { $l = $l.Substring($at.Index) }
             $opens = ([regex]::Matches($l, '\{')).Count; $closes = ([regex]::Matches($l, '\}')).Count
             if ($j -gt $i) { $body += $l } elseif ($opens -gt 0) { $body += ($l -replace '^\s*lock\s*\([^)]*\)\s*','') }
             $depth += $opens - $closes
@@ -88,6 +107,7 @@ class SiteStore {
     void Unlocked() {
         MarketplaceStore.Buy(1);
     }
+    int Inline { get { lock (_lock) { return QuestStore.OpenCount(1); } } }
     void PureHelper() {
         lock (_lock)
         {
@@ -101,9 +121,9 @@ class SiteStore {
     $names = (($hits | ForEach-Object { $_.Callee }) | Sort-Object) -join ","
     [System.IO.File]::Delete($tmp)
     Write-Host "  detected: $names"
-    $ok = ($names -match 'Guild') -and ($names -match 'Treasury') -and ($names -notmatch 'Marketplace')
+    $ok = ($names -match 'Guild') -and ($names -match 'Treasury') -and ($names -match 'Quest') -and ($names -notmatch 'Marketplace')
     if (-not $ok) { Write-Host "  SELF-TEST FAILED"; exit 1 }
-    Write-Host "  self-test OK - finds braced + nested, ignores unlocked calls and pure helpers"
+    Write-Host "  self-test OK - finds braced, nested and inline locks, ignores unlocked calls and pure helpers"
     exit 0
 }
 
@@ -113,6 +133,8 @@ $allowedPrims = @{
     'KmhIdentityChange.cs'     = 'Gate: an async gate over a key rotation, recovery or rebind, which awaits HTTP. Its holders release in finally; the heartbeat path only tries it (Wait(0)) and never blocks. Store locks are taken inside it (the federated links, the key file), never the other way round.'
     'KmhMediaTranscode.cs'     = 'decode slots: a counting semaphore that bounds concurrent image decodes. Guards no store, takes no other lock while held, released in finally.'
     'DiscordLive.cs'           = 'Gate: an async gate so the live-message tick and the activity-log flush take turns on their state file while awaiting Discord. Store locks are only taken inside it (snapshots, the state save), never the other way round, and every holder releases in finally.'
+    'DiscordGuildRoleSync.cs'  = '_one: an async gate so role reconciles run one at a time while awaiting Discord REST (two at once created the same guild role). Taken only on its own tasks, never while a store lock is held; store locks (guilds, linked accounts) are taken briefly inside it, and the holder releases in finally.'
+    'DiscordCoordinatorLink.cs' = '_wake: a wake-up signal for the coordinator send loop, not a lock. It guards nothing, is released without being held, and the loop waits on it with a timeout while holding no lock.'
 }
 
 # Comments are stripped first: an explanation of why a primitive is NOT used would otherwise fail the scan.
@@ -156,7 +178,32 @@ $found = $edges | ForEach-Object { "$($_.Holder) -> $($_.Callee)" } | Sort-Objec
 
 if ($List) { $edges | Sort-Object Holder, Line | ForEach-Object { "  {0,-24}:{1,-5} -> {2}.{3}" -f $_.Holder, $_.Line, $_.Callee, $_.Member } }
 
-$new = $found | Where-Object { $Baseline -notcontains $_ }
+# Found, not asserted: any cycle among the edges fails, baselined or not.
+$adj = @{}
+foreach ($e in $found) { $p = $e -split ' -> '; if (-not $adj.ContainsKey($p[0])) { $adj[$p[0]] = @() }; $adj[$p[0]] += $p[1] }
+$script:color = @{}; $script:cycle = $null
+function Visit([string]$n, [string[]]$trail) {
+    if ($script:cycle) { return }
+    $script:color[$n] = 1
+    foreach ($m in @($adj[$n])) {
+        if (-not $m) { continue }
+        if ($script:color[$m] -eq 1) { $script:cycle = (@($trail) + $n + $m) -join ' -> '; return }
+        if (-not $script:color[$m]) { Visit $m (@($trail) + $n) }
+    }
+    $script:color[$n] = 2
+}
+foreach ($k in @($adj.Keys)) { if (-not $script:color[$k]) { Visit $k @() } }
+if ($script:cycle) {
+    Write-Host "FAIL - a lock cycle: $($script:cycle). Two threads taking these in opposite order deadlock." -ForegroundColor Red
+    exit 1
+}
+
+$sinkOut = $found | Where-Object { $Sinks -contains ($_ -split ' -> ')[0] }
+if ($sinkOut) {
+    Write-Host "FAIL - a sink calls another lock taker while holding a lock: $($sinkOut -join ', ')" -ForegroundColor Red
+    exit 1
+}
+$new = $found | Where-Object { $Baseline -notcontains $_ -and $Sinks -notcontains ($_ -split ' -> ')[1] }
 Write-Host ""
 Write-Host "=== RESULT ==="
 if ($new) {

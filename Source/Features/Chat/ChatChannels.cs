@@ -27,11 +27,14 @@ namespace KMHServerAddon.Features.Chat
             return aFirst ? $"{DmPrefix}{a}{Sep}{b}" : $"{DmPrefix}{b}{Sep}{a}";
         }
 
+        // Longer than any account or guild name, so no channel key can grow past it.
+        internal const int MaxNamePart = Util.KmhSafe.MaxUsernameLength;
+
         public static bool IsWellFormed(string channel)
         {
             if (string.IsNullOrEmpty(channel)) return false;
             if (channel == Server) return true;
-            if (channel.StartsWith(GuildPrefix, StringComparison.Ordinal)) return channel.Length > GuildPrefix.Length;
+            if (channel.StartsWith(GuildPrefix, StringComparison.Ordinal)) return TryParseGuild(channel, out _);
             return TryParseDm(channel, out _, out _);
         }
 
@@ -40,7 +43,7 @@ namespace KMHServerAddon.Features.Chat
             guildName = null;
             if (channel == null || !channel.StartsWith(GuildPrefix, StringComparison.Ordinal)) return false;
             guildName = channel.Substring(GuildPrefix.Length);
-            return guildName.Length > 0;
+            return guildName.Length > 0 && guildName.Length <= MaxNamePart;
         }
 
         public static bool TryParseDm(string channel, out string a, out string b)
@@ -52,7 +55,7 @@ namespace KMHServerAddon.Features.Chat
             if (bar <= 0 || bar >= rest.Length - 1) return false;
             a = rest.Substring(0, bar);
             b = rest.Substring(bar + 1);
-            return a.Length > 0 && b.Length > 0 && b.IndexOf('|') < 0;
+            return a.Length > 0 && b.Length > 0 && b.IndexOf('|') < 0 && a.Length <= MaxNamePart && b.Length <= MaxNamePart;
         }
 
         public static bool IsDmParticipant(string user, string channel)

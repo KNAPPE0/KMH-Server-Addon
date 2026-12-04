@@ -53,8 +53,9 @@ namespace KMHServerAddon.Features.ItemLabels
         private static void SaveToDisk()
         {
             Dictionary<string, string> copy;
-            lock (_lock) copy = new Dictionary<string, string>(_defs, StringComparer.OrdinalIgnoreCase);
-            JsonFileStore.Save(KmhDataPaths.WeatherDefsFile, copy);
+            long seq;
+            lock (_lock) { copy = new Dictionary<string, string>(_defs, StringComparer.OrdinalIgnoreCase); seq = JsonFileStore.NextSequence(); }
+            JsonFileStore.Save(KmhDataPaths.WeatherDefsFile, copy, seq);
         }
     }
 }

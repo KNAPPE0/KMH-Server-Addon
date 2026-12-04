@@ -5,7 +5,5 @@ namespace KMHServerAddon.Features.Discord
     {
         public static bool StillCurrent(long builtUnderGeneration)
             => builtUnderGeneration == Economy.KmhEconomyReset.Generation;
-
-        public static string Stamp() => Economy.KmhEconomyReset.Generation.ToString();
     }
 }

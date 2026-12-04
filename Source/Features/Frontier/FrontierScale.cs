@@ -25,12 +25,9 @@ namespace KMHServerAddon.Features.Frontier
         internal static int Reward(FrontierConfig cfg, double scale)
             => Grow(cfg?.ReclaimRewardSilver ?? 0, scale, 0, 10000000);
 
+        // NaN takes the floor rather than casting to an undefined int.
         private static int Grow(int baseValue, double scale, int lo, int hi)
-        {
-            double v = Math.Round(baseValue * (scale <= 0d ? 1d : scale), MidpointRounding.AwayFromZero);
-            if (v < lo) return lo;
-            return v > hi ? hi : (int)v;
-        }
+            => (int)Util.KmhSafe.Clamp(Math.Round(baseValue * (scale <= 0d ? 1d : scale), MidpointRounding.AwayFromZero), lo, hi);
 
         private static int OnlineCount()
         {

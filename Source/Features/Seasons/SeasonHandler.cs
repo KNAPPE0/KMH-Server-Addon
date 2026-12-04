@@ -16,8 +16,7 @@ namespace KMHServerAddon.Features.Seasons
         public static void Broadcast()
         {
             Dto.SeasonArchiveSnapshot snap = SeasonStore.BuildSnapshot();
-            foreach (ServerClient c in Network.ServerClients.Keys)
-                if (c?.IsVerified == true) KmhRouter.SendTo(c, KmhProtocol.Kind.SeasonArchive, snap);
+            KmhRouter.BroadcastToVerified(KmhProtocol.Kind.SeasonArchive, _ => snap);
         }
     }
 }

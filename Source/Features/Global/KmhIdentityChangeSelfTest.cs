@@ -46,7 +46,7 @@ namespace KMHServerAddon.Features.Global
         {
             Key("global-signing.key"), Key("global-signing.next.key"), Key("global-signing.previous.key"),
             Key("identity-change.json"), KmhDataPaths.GlobalConfigFile, KmhDataPaths.GlobalSetupFile,
-            KmhDataPaths.FederatedGuildsFile,
+            KmhDataPaths.FederatedGuildsFile, KmhDataPaths.GlobalStateFile,
         };
 
         private static int _restarts;
@@ -63,6 +63,7 @@ namespace KMHServerAddon.Features.Global
                 Enabled = owned && registered, RegisteredServerId = registered ? Server : "", SigningGeneration = 3,
                 BaseUrl = "https://global.test.invalid",
             };
+            GlobalConfig.ApplyForTest(cfg);
             cfg.Save();
             GlobalSetupState setup = new GlobalSetupState { BackendRegistered = registered && !owned, OwnerUserId = owned ? "owner" : "" };
             setup.Current = registered && owned ? SetupStage.Registered : registered ? SetupStage.NotStarted : SetupStage.Failed;
@@ -102,7 +103,7 @@ namespace KMHServerAddon.Features.Global
             FederatedGuildStore.ClearForTest();
             FederatedGuildStore.LoadFromDisk();
             KmhGlobalRegistrar.Reset();
-            KmhGlobalRegistrar.ClearRevokedForTest();
+            KmhGlobalRegistrar.ClearRevoked();
             KmhDataMeta.SetInstanceIdForTest(instance);
         }
 
@@ -140,6 +141,60 @@ namespace KMHServerAddon.Features.Global
                 catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
                 finally { Restore(saved, instance); }
             }
+
+            Check("Identity: a heartbeat or registration that began before 'kmh reload global' never puts the old settings back", () =>
+            {
+                Arrange();
+                GlobalConfig stale = GlobalConfig.Current;
+                long seq = stale.LastSequence;
+                GlobalConfig.Reload();
+                GlobalConfig reloaded = GlobalConfig.Current;
+                reloaded.HeartbeatSeconds = 240;
+                reloaded.Save();
+                stale.HeartbeatSeconds = 60;
+                stale.LastSequence = seq + 7;
+                bool beat = stale.SaveState() && GlobalConfig.Current.LastSequence == seq + 7;
+                stale.SigningGeneration = 9;
+                bool registered = stale.Save();
+                GlobalConfig.Reload();
+                GlobalConfig onDisk = GlobalConfig.Current;
+                bool kept = onDisk.HeartbeatSeconds == 240;
+                bool moved = onDisk.LastSequence == seq + 7 && onDisk.SigningGeneration == 9;
+                bool ok = beat && registered && kept && moved;
+                return (ok, $"saved={beat}/{registered} heartbeatSeconds={onDisk.HeartbeatSeconds} (240 expected) "
+                          + $"sequence={onDisk.LastSequence - seq} generation={onDisk.SigningGeneration}");
+            });
+
+            Check("Identity: an outage at the challenge keeps the grant and waits; a refusal spends it so the loop stops", () =>
+            {
+                FakeGlobal g = Arrange();
+                Func<Call, GlobalCallResult> approve = Approving(IdentityChangeKind.Rotate, 4);
+                GlobalCallResult atChallenge = GlobalCallResult.Offline("unreachable");
+                g.Answer = c => c.Path == KmhIdentityChange.ChallengePath ? atChallenge : approve(c);
+                Run(ct => KmhIdentityChange.BeginAsync(IdentityChangeKind.Rotate, ct));
+                string outage = Run(KmhIdentityChange.StepAsync);
+                int pollsAfterOutage = g.Calls.FindAll(c => c.Path.EndsWith("/poll")).Count;
+                atChallenge = No("KMH-SRV-322", 403);
+                string refused = Run(KmhIdentityChange.StepAsync);
+                bool stillWaiting = KmhIdentityChange.StillWaiting(KmhIdentityChange.Pending, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                bool ok = outage == null && pollsAfterOutage == 1 && refused != null && !stillWaiting;
+                return (ok, $"outage='{outage}' polls={pollsAfterOutage} refused='{refused}' stillWaiting={stillWaiting}");
+            });
+
+            Check("Identity: 'kmh global disable' drops a change not yet submitted, and boot does not resume one", () =>
+            {
+                FakeGlobal g = Arrange();
+                g.Answer = Approving(IdentityChangeKind.Rotate, 4, c => Ok(new { signing_generation = 4 }));
+                Run(ct => KmhIdentityChange.BeginAsync(IdentityChangeKind.Rotate, ct));
+                bool pendingBefore = KmhIdentityChange.Pending?.Stage == IdentityChangeStage.AwaitingApproval;
+                var off = new GlobalConfig { Enabled = false, BackendIdentity = false };
+                bool resumedBefore = KmhIdentityChange.ShouldRunAtBoot(off);
+                string said = KmhIdentityChange.HoldForDisable();
+                bool dropped = KmhIdentityChange.Pending == null && !KmhServerKey.StagedExists;
+                bool resumedAfter = KmhIdentityChange.ShouldRunAtBoot(off);
+                bool ok = pendingBefore && !resumedBefore && dropped && !resumedAfter && said != null && said.Contains("dropped");
+                return (ok, $"pending={pendingBefore} bootResumes={resumedBefore}/{resumedAfter} dropped={dropped} said='{said}'");
+            });
 
             Check("Identity: a rotation installs only the key Global accepted, signed by both keys", () =>
             {
@@ -421,6 +476,21 @@ namespace KMHServerAddon.Features.Global
                 bool ok = all.Contains("stops working") && all.Contains("kmh global rotate confirm")
                        && !KmhServerKey.StagedExists && KmhIdentityChange.Pending == null;
                 return (ok, ok ? "explains first; the key is only created on confirm" : all);
+            });
+
+            // The console used to go ahead without the gate once its wait ran out, racing the background loop over the key.
+            Check("Identity: a confirm that cannot take the identity gate says busy instead of racing the background change", () =>
+            {
+                FakeGlobal g = Arrange();
+                var lines = new List<string>();
+                TimeSpan had = AdminCommands.KmhGlobalCommands.GateWait;
+                AdminCommands.KmhGlobalCommands.GateWait = TimeSpan.FromMilliseconds(50);
+                KmhIdentityChange.Gate.Wait();
+                try { AdminCommands.KmhGlobalCommands.Run(new[] { "global", "rotate", "confirm" }, "console", lines.Add, true); }
+                finally { KmhIdentityChange.Gate.Release(); AdminCommands.KmhGlobalCommands.GateWait = had; }
+                bool ok = g.Calls.Count == 0 && !KmhServerKey.StagedExists && KmhIdentityChange.Pending == null
+                       && lines.Contains(AdminCommands.KmhGlobalCommands.Busy);
+                return (ok, ok ? "refused while held; nothing staged, nothing sent" : $"{g.Calls.Count} call(s), staged {KmhServerKey.StagedExists}: {string.Join(" | ", lines)}");
             });
 
             return r;

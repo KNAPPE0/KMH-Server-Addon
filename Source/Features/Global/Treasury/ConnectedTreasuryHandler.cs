@@ -82,8 +82,7 @@ namespace KMHServerAddon.Features.Global.Treasury
 
             // Always the durable state, never an optimistic echo of what was asked for.
             Push(client, user);
-            if (deposit) KmhRouter.SendTo(client, KmhProtocol.Kind.TreasurySnapshot,
-                                          Features.Treasury.TreasuryStore.GetSnapshotFor(user));
+            if (deposit) Features.Treasury.TreasuryHandler.SendSnapshotTo(client);
         }
 
         private static string Describe(ConnectedResult r, bool deposit)
@@ -107,6 +106,7 @@ namespace KMHServerAddon.Features.Global.Treasury
                 case "persistence.refused": return "The server could not save, so no silver was moved.";
                 case "escrow.failed":       return "The silver could not be taken from your local treasury.";
                 case "KMH-TRS-964":        return "This server is not yet approved to move federated silver. Your local treasury is unaffected.";
+                case "KMH-TRS-974":        return "Colony Nexus Global no longer lets this server move federated silver. Anything waiting went back to your local treasury.";
                 case "KMH-TRS-965":        return "Colony Nexus Global has suspended this server's federated silver pending a review. Nothing was lost, and your local treasury still works.";
                 case "KMH-TRS-966":        return "That is more than this server may move in one operation.";
                 case "KMH-TRS-967":        return "This server has reached what it may move today. It resets gradually over the next day.";

@@ -15,11 +15,7 @@ namespace KMHServerAddon.Maintenance
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             Check("Reset authority: a client cannot reset itself twice by claiming another new save", () =>
             {
@@ -62,7 +58,7 @@ namespace KMHServerAddon.Maintenance
                 bool adminOk =  KmhAdmission.AllowsValueMutation(KmhIngress.Admin, out _)
                             &&  KmhAdmission.AllowsValueMutation(KmhIngress.Recovery, out _);
 
-                KmhEconomyReset.Run(who, "save-b");
+                KmhEconomyReset.Run(who);
                 bool finished = !KmhEconomyReset.InProgress;
                 bool released =  KmhAdmission.AllowsValueMutation(KmhIngress.ClientApi, out _);
                 bool advanced = !EconomyResetStore.ShouldReset(who, "save-b", out _);
@@ -87,7 +83,7 @@ namespace KMHServerAddon.Maintenance
 
                 // The checkpoint write fails part-way, exactly as a crash mid-reset looks on the next boot.
                 using (JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.EconomyResetFile ? "injected: disk full" : null))
-                    KmhEconomyReset.Run(who, "save-b");
+                    KmhEconomyReset.Run(who);
                 bool stillOpen = KmhEconomyReset.InProgress;
                 bool stillBarred = !KmhAdmission.AllowsValueMutation(KmhIngress.ClientApi, out _);
 
@@ -122,7 +118,7 @@ namespace KMHServerAddon.Maintenance
 
                 EconomyResetStore.ShouldReset(who, "save-a", out _);
                 if (!KmhEconomyReset.Begin(who, "save-b", out string why)) return (false, "begin: " + why);
-                KmhEconomyReset.Run(who, "save-b");
+                KmhEconomyReset.Run(who);
 
                 // The row was authorised against a colony that no longer exists; compensating it would undo the reset.
                 bool stale1 = KmhTransactionRepository.IsStale(stale);
@@ -141,8 +137,91 @@ namespace KMHServerAddon.Maintenance
                               : $"detectedStale={stale1}, refusedUpdate={refusedUpdate}, steelBack={steel} (expected 0)");
             });
 
+            Check("Reset generation: one player's reset moves their own generation, not the one every Discord button carries", () =>
+            {
+                string who = User();
+                KmhEconomyReset.ResetForTest();
+                EconomyResetStore.Forget(who);
+                try
+                {
+                    long shared = KmhEconomyReset.Generation, mine = KmhEconomyReset.GenerationOf(who);
+                    if (!KmhEconomyReset.Begin(who, "save-b", out string why)) return (false, "begin: " + why);
+                    KmhEconomyReset.Run(who);
+                    bool ok = !KmhEconomyReset.InProgress && KmhEconomyReset.Generation == shared && KmhEconomyReset.GenerationOf(who) > mine;
+                    return (ok, $"shared {shared}->{KmhEconomyReset.Generation}, theirs {mine}->{KmhEconomyReset.GenerationOf(who)}");
+                }
+                finally { EconomyResetStore.Forget(who); KmhEconomyReset.ResetForTest(); }
+            });
+
+            Check("Reset authority: sale tax held under the resetting seller stays held for the pool and the guild", () =>
+            {
+                string who = User();
+                KmhEconomyReset.ResetForTest();
+                EconomyResetStore.Forget(who);
+                try
+                {
+                    Features.Recovery.RecoveryStore.HoldSilver(who, 70, "selftest sale", Features.Recovery.RecoveryStore.HouseTaxReason);
+                    Features.Recovery.RecoveryStore.HoldGuildTax(who, "selftest_reset_guild", 30, "selftest sale", "selftest-identity");
+                    Features.Recovery.RecoveryStore.HoldSilver(who, 50, "selftest own", "selftest");
+                    if (!KmhEconomyReset.Begin(who, "save-b", out string why)) return (false, "begin: " + why);
+                    KmhEconomyReset.Run(who);
+                    List<Features.Recovery.Dto.RecoveryRecord> left = Features.Recovery.RecoveryStore.ForUser(who);
+                    bool ok = !KmhEconomyReset.InProgress && left.Count == 2 && left.TrueForAll(Features.Recovery.RecoveryStore.IsSaleTax);
+                    return (ok, ok ? "the house and guild tax stayed held; the seller's own hold went"
+                                  : $"{left.Count} held after the reset (expected the 2 tax holds): {string.Join("; ", left.ConvertAll(Features.Recovery.RecoveryStore.Describe))}");
+                }
+                finally
+                {
+                    Features.Recovery.RecoveryStore.ClearUser(who);
+                    TreasuryStore.PurgeOwnerForTest(who);
+                    EconomyResetStore.Forget(who);
+                    KmhEconomyReset.ResetForTest();
+                }
+            });
+
             // The vault is not all a save owns: a payout written down but unpaid would otherwise land in the new save.
             Check("Reset authority: a new save with an empty vault still drops what the old save was owed", () =>
+            {
+                string who = User(), other = User();
+                EconomyConfig cfg = KmhDeepCopy.Of(EconomyConfig.Current);
+                cfg.ResetEconomyOnNewSave = true;
+                EconomyConfig hadCfg = EconomyConfig.ApplyForTest(cfg);
+                KmhEconomyReset.ResetForTest();
+                EconomyResetStore.Forget(who);
+                try
+                {
+                    EconomyResetStore.ShouldReset(who, "save-a", out _);
+                    // Another player's records are not the resetting player's to lose.
+                    Features.Mail.MailStore.PlantPendingPayoutForTest(who, 300);
+                    Features.Mail.MailStore.PlantPendingPayoutForTest(other, 300);
+                    Features.Auctions.AuctionStore.PlantPendingRefundForTest(who, 40);
+                    Features.Auctions.AuctionStore.PlantPendingRefundForTest(other, 40);
+                    var c = new ServerClient(null, null, createListener: false);
+                    c.GetData<UserFile>(new UserFile { Username = who });
+                    Features.PlayerStats.PlayerStatsHandler.ColonyReportForTest(c, SubProtocol.KmhEnvelope.ParseForTest(new { save_id = "save-b" }));
+                    Features.Mail.MailStore.RecoverPendingPayouts();
+                    Features.Auctions.AuctionStore.SettlePendingRefunds();
+                    long silver = TreasuryStore.GetPersonalSilver(who), otherSilver = TreasuryStore.GetPersonalSilver(other);
+                    bool ok = silver == 0 && otherSilver == 340 && !KmhEconomyReset.InProgress;
+                    return (ok, ok ? "what the old save was owed went with it; another player's payout and refund still landed"
+                                   : $"{silver} silver owed to the old save was paid into the new one; the other player got {otherSilver} of 340");
+                }
+                finally
+                {
+                    EconomyConfig.ApplyForTest(hadCfg);
+                    Features.Mail.MailStore.DropPendingPayoutsFor(who);
+                    Features.Mail.MailStore.DropPendingPayoutsFor(other);
+                    Features.Auctions.AuctionStore.DropPendingRefundsFor(who);
+                    Features.Auctions.AuctionStore.DropPendingRefundsFor(other);
+                    TreasuryStore.PurgeOwnerForTest(other);
+                    Features.PlayerStats.PlayerStatsStore.RemoveUser(who);
+                    TreasuryStore.PurgeOwnerForTest(who);
+                    EconomyResetStore.Forget(who);
+                    KmhEconomyReset.ResetForTest();
+                }
+            });
+
+            Check("Reset authority: a frozen account's new save wipes nothing until staff lift the freeze", () =>
             {
                 string who = User();
                 EconomyConfig cfg = KmhDeepCopy.Of(EconomyConfig.Current);
@@ -153,19 +232,24 @@ namespace KMHServerAddon.Maintenance
                 try
                 {
                     EconomyResetStore.ShouldReset(who, "save-a", out _);
-                    Features.Mail.MailStore.PlantPendingPayoutForTest(who, 300);
-                    var c = new ServerClient(null, null, createListener: false);
-                    c.GetData<UserFile>(new UserFile { Username = who });
-                    Features.PlayerStats.PlayerStatsHandler.ColonyReportForTest(c, SubProtocol.KmhEnvelope.ParseForTest(new { save_id = "save-b" }));
-                    Features.Mail.MailStore.RecoverPendingPayouts();
-                    long silver = TreasuryStore.GetPersonalSilver(who);
-                    bool ok = silver == 0 && !KmhEconomyReset.InProgress;
-                    return (ok, ok ? "the owed payout went with the old save" : $"{silver} silver owed to the old save was paid into the new one");
+                    if (!TreasuryStore.DepositSilver(who, 300, "selftest seed")) return (false, "could not seed the vault");
+                    Features.Moderation.KmhEconomyGuard.Freeze(who, "selftest", "selftest", out _);
+                    var frozen = new ServerClient(null, null, createListener: false);
+                    frozen.GetData<UserFile>(new UserFile { Username = who });
+                    Features.PlayerStats.PlayerStatsHandler.ColonyReportForTest(frozen, SubProtocol.KmhEnvelope.ParseForTest(new { save_id = "save-b" }));
+                    long held = TreasuryStore.GetPersonalSilver(who);
+
+                    Features.Moderation.KmhEconomyGuard.Unfreeze(who, out _);
+                    var free = new ServerClient(null, null, createListener: false);
+                    free.GetData<UserFile>(new UserFile { Username = who });
+                    Features.PlayerStats.PlayerStatsHandler.ColonyReportForTest(free, SubProtocol.KmhEnvelope.ParseForTest(new { save_id = "save-b" }));
+                    long after = TreasuryStore.GetPersonalSilver(who);
+                    return (held == 300 && after == 0, $"whileFrozen={held} afterUnfreeze={after}");
                 }
                 finally
                 {
+                    Features.Moderation.KmhEconomyGuard.Unfreeze(who, out _);
                     EconomyConfig.ApplyForTest(hadCfg);
-                    Features.Mail.MailStore.DropPendingPayoutsFor(who);
                     Features.PlayerStats.PlayerStatsStore.RemoveUser(who);
                     TreasuryStore.PurgeOwnerForTest(who);
                     EconomyResetStore.Forget(who);
@@ -184,7 +268,7 @@ namespace KMHServerAddon.Maintenance
                     EconomyResetStore.ShouldReset(who, "save-a", out _);
                     if (!KmhEconomyReset.Begin(who, "save-b", out string why)) return (false, "begin: " + why);
                     using (JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.SaveIdsFile ? "injected: disk full" : null))
-                        KmhEconomyReset.Run(who, "save-b");
+                        KmhEconomyReset.Run(who);
                     bool heldOpen = KmhEconomyReset.Resetting(who) && KmhEconomyReset.StalledForTest
                                  && !KmhAdmission.AllowsValueMutation(KmhIngress.ClientApi, out _);
                     KmhEconomyReset.ResumeStalled();

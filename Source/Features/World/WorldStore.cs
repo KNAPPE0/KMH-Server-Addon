@@ -116,6 +116,7 @@ namespace KMHServerAddon.Features.World
                         if (kv.Value != null && kv.Value.Count > 0) _pendingPayouts[kv.Key] = new Dictionary<string, long>(kv.Value, StringComparer.OrdinalIgnoreCase);
                 _recentDeliveries.Clear();
                 if (s.RecentDeliveries != null) _recentDeliveries.AddRange(s.RecentDeliveries);
+                _tallyUnsaved = false;
             }
             Diagnostics.ServerLog.Diag($"World: loaded {s.Events?.Count ?? 0} event(s), {s.Quests?.Count ?? 0} server quest(s)");
         }
@@ -143,6 +144,7 @@ namespace KMHServerAddon.Features.World
         {
             PersistedState s = new PersistedState();
             long seq;
+            bool hadTally;
             lock (_lock)
             {
                 s.Events.AddRange(KmhDeepCopy.OfList(_events));
@@ -151,9 +153,19 @@ namespace KMHServerAddon.Features.World
                 foreach (KeyValuePair<long, Dictionary<string, long>> kv in _pendingPayouts) s.PendingPayouts[kv.Key] = new Dictionary<string, long>(kv.Value);
                 s.RecentDeliveries.AddRange(_recentDeliveries);
                 seq = JsonFileStore.NextSequence();
+                hadTally = _tallyUnsaved;
+                _tallyUnsaved = false;
             }
-            return JsonFileStore.Save(KmhDataPaths.WorldFile, s, seq);
+            bool ok = JsonFileStore.Save(KmhDataPaths.WorldFile, s, seq);
+            if (!ok && hadTally) lock (_lock) _tallyUnsaved = true;
+            return ok;
         }
+
+        // A hunt or build tally is the client's running count, resent with its next rise, so it can wait for a save.
+        private static bool _tallyUnsaved;
+        internal static readonly TimeSpan TallySaveInterval = TimeSpan.FromSeconds(30);
+        internal static bool TallyUnsaved { get { lock (_lock) return _tallyUnsaved; } }
+        public static void SaveIfTallied() { if (TallyUnsaved) SaveToDisk(); }
 
         // One active event per type; new events replace old ones.
         public static WorldEventDto AddEvent(string type, string title, string description,
@@ -242,7 +254,7 @@ namespace KMHServerAddon.Features.World
         public static bool IsTaxHoliday()
             => FindActive(WorldEventDto.TaxHoliday, DateTime.UtcNow.Ticks) != null;
 
-        public static double MarketPayoutMultiplier()
+        private static double MarketPayoutMultiplier()
         {
             long now = DateTime.UtcNow.Ticks;
             WorldEventDto boom = FindActive(WorldEventDto.MarketBoom, now);
@@ -289,6 +301,7 @@ namespace KMHServerAddon.Features.World
             public bool Completed { get; set; }
             public ServerQuestDto Quest { get; set; }
             public Dictionary<string, long> Payouts { get; set; }
+            public bool SaveFailed { get; set; }
         }
 
         // reservedFromPool is the part that came from real house silver, and only that is ever refundable.
@@ -385,17 +398,23 @@ namespace KMHServerAddon.Features.World
             return outp;
         }
 
+        // For boot to finish an operation whose consequence never reached the director's journal.
+        public static List<ServerQuestDto> CompletedOperations()
+        {
+            var outp = new List<ServerQuestDto>();
+            lock (_lock)
+                foreach (ServerQuestDto x in _quests)
+                    if (x != null && x.State == ServerQuestDto.StateCompleted && x.TargetSiteTile >= 0
+                        && !string.IsNullOrEmpty(x.Consequence)
+                        && !string.Equals(x.Consequence, ServerQuestDto.ConsequenceNone, StringComparison.OrdinalIgnoreCase))
+                        outp.Add(Persistence.KmhDeepCopy.Of(x));
+            return outp;
+        }
+
         private static bool IsLiveOperation(ServerQuestDto x)
             => x != null && IsActive(x)
                && !string.IsNullOrEmpty(x.Consequence)
                && !string.Equals(x.Consequence, ServerQuestDto.ConsequenceNone, StringComparison.OrdinalIgnoreCase);
-
-        public static bool IsActiveQuest(long questId)
-        {
-            lock (_lock)
-                foreach (ServerQuestDto x in _quests) if (x != null && x.Id == questId) return IsActive(x);
-            return false;
-        }
 
         private static bool IsActive(ServerQuestDto q)
             => string.Equals(q.State, ServerQuestDto.StateActive, StringComparison.OrdinalIgnoreCase);
@@ -405,11 +424,11 @@ namespace KMHServerAddon.Features.World
         {
             QuestContribution r = new QuestContribution();
             if (string.IsNullOrEmpty(user) || cumulative < 0) return r;
-            bool save = false;
             lock (_lock)
             {
                 ServerQuestDto q = null;
-                foreach (ServerQuestDto x in _quests) if (x.Id == questId) { q = x; break; }
+                int at = -1;
+                for (int i = 0; i < _quests.Count; i++) if (_quests[i].Id == questId) { q = _quests[i]; at = i; break; }
                 if (q == null || !IsActive(q)) return r;
 
                 // Deliver quests use goods-backed AddDelivery only.
@@ -421,14 +440,29 @@ namespace KMHServerAddon.Features.World
                 q.Contributors.TryGetValue(user, out int prev);
                 int val = Math.Max(prev, capped);
                 if (val == prev) return r;
+                ServerQuestDto before = DeepCopy(q);
                 if (!q.ContributorFirstUtc.ContainsKey(user)) q.ContributorFirstUtc[user] = DateTime.UtcNow.Ticks;
                 q.Contributors[user] = val;
-                r.Changed = true; save = true;
+                r.Changed = true;
 
                 Dictionary<string, long> payouts = RecomputeAndMaybeComplete(q, user, val);
-                if (payouts != null) { r.Completed = true; r.Payouts = payouts; _pendingPayouts[q.Id] = new Dictionary<string, long>(payouts, StringComparer.OrdinalIgnoreCase); }
+                if (payouts != null)
+                {
+                    r.Completed = true; r.Payouts = payouts;
+                    // Owed only when policy pays: boot resumes every owed payout, so one written for a completion the
+                    // owner does not pay would be paid after a crash between this save and its drop.
+                    if (!WorldEngine.IsSelfReportedObjective(q.Objective) || WorldConfig.Current.WorldQuests.PayForSelfReported)
+                        _pendingPayouts[q.Id] = new Dictionary<string, long>(payouts, StringComparer.OrdinalIgnoreCase);
+                    // On disk before anything pays it: a reload of an unsaved win reopens the quest for a second winner.
+                    if (!SaveToDisk())
+                    {
+                        _quests[at] = before;
+                        _pendingPayouts.Remove(q.Id);
+                        return new QuestContribution { Quest = before, SaveFailed = true };
+                    }
+                }
+                else _tallyUnsaved = true;
             }
-            if (save) SaveToDisk();
             return r;
         }
 
@@ -437,9 +471,8 @@ namespace KMHServerAddon.Features.World
             public enum Outcome { Applied, Dropped }
             public Outcome State { get; set; } = Outcome.Dropped;
             public bool Completed { get; set; }
+            // What the objective took; the rest of the row goes back on its surplus marker (WorldEngine.FinishDeliveryRow).
             public int Amount { get; set; }
-            // Goods handed over that the objective had no room for. The caller owns giving them back.
-            public int Surplus { get; set; }
             public ServerQuestDto Quest { get; set; }
             public Dictionary<string, long> Payouts { get; set; }
             public bool SaveFailed { get; set; }
@@ -482,11 +515,10 @@ namespace KMHServerAddon.Features.World
                 q.Contributors.TryGetValue(user, out int prev);
                 // Room only: over-accepting inflates progress past the goal and buys a Frontier claim outright.
                 int amount = Math.Min(qty, Math.Max(0, RoomLeftFor(q, prev)));
-                if (amount <= 0) { r.Surplus = qty; return r; }
+                if (amount <= 0) return r;
 
                 ServerQuestDto before = DeepCopy(q);
                 r.Amount = amount;
-                r.Surplus = qty - amount;
                 if (!q.ContributorFirstUtc.ContainsKey(user)) q.ContributorFirstUtc[user] = DateTime.UtcNow.Ticks;
                 q.Contributors[user] = (int)Math.Min(int.MaxValue, (long)prev + amount);
                 r.State = DeliveryResult.Outcome.Applied;
@@ -552,8 +584,10 @@ namespace KMHServerAddon.Features.World
             return back;
         }
 
-        public static long CancelQuest(long questId)
+        // Hands back the quest it removed, so the caller can release whatever the quest's consequence held.
+        public static long CancelQuest(long questId, out ServerQuestDto removed)
         {
+            removed = null;
             lock (_lock)
             {
                 for (int i = 0; i < _quests.Count; i++)
@@ -564,6 +598,7 @@ namespace KMHServerAddon.Features.World
                         long refund = q.ReservedFromPool; // only real house silver returns; minted vanishes
                         _quests.RemoveAt(i);
                         SaveToDisk();
+                        removed = q;
                         return refund;
                     }
                 }

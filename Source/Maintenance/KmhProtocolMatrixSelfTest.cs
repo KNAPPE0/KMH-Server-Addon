@@ -32,11 +32,13 @@ namespace KMHServerAddon.Maintenance
                 r.Add(($"Protocol: {c.Name}", got == c.Want, $"{got} (wanted {c.Want})"));
             }
 
-            // Judged on the declared number alone: a verdict that hinged on hydration or a timeout could be raced.
-            r.Add(("Protocol: a mismatch is never resolved by waiting",
-                   KmhHandshakeHandler.Judge(V2, true) == KmhHandshakeHandler.Judge(V2, true)
-                   && KmhHandshakeHandler.Judge(V2, false) != KmhHandshakeHandler.HandshakeVerdict.Compatible,
-                   "deterministic, and no version but the current one is ever compatible"));
+            // Judged on the declared number alone: no version but the current one is compatible, whatever else holds.
+            var accepted = new List<int>();
+            for (int v = -1; v <= 12; v++)
+                if (KmhHandshakeHandler.Judge(v, true) == KmhHandshakeHandler.HandshakeVerdict.Compatible
+                    || KmhHandshakeHandler.Judge(v, false) == KmhHandshakeHandler.HandshakeVerdict.Compatible) accepted.Add(v);
+            r.Add(("Protocol: a mismatch is never resolved by waiting: only the current version is compatible",
+                   accepted.Count == 1 && accepted[0] == KmhProtocol.CurrentVersion, "accepted v" + string.Join(", v", accepted)));
 
             // Enforcement is what decides whether a refusal locks the player out; it must not decide compatibility.
             r.Add(("Protocol: enforcement changes the consequence, never the verdict",

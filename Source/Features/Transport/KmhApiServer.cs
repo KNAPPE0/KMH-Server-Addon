@@ -32,7 +32,7 @@ namespace KMHServerAddon.Features.Transport
         private static volatile bool _running;
 
         // The owning session is part of the credential, or a later connection could inherit a stale token's authority.
-        private struct TokenRecord { public string User; public ServerClient Owner; public long Exp; }
+        private struct TokenRecord { public string User; public ServerClient Owner; public long Minted; }
         private static readonly ConcurrentDictionary<string, TokenRecord> _tokens
             = new ConcurrentDictionary<string, TokenRecord>();
         // Indexed by username for lookup only; ApiConn.Owner is the authority, and every accessor checks it.
@@ -137,10 +137,8 @@ namespace KMHServerAddon.Features.Transport
             // A token is consumed on use, so reissuing an outstanding one keeps a session to a single live credential.
             foreach (var kv in _tokens)
                 if (ReferenceEquals(kv.Value.Owner, owner)) return kv.Key;
-            byte[] raw = new byte[24];
-            using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(raw);
-            string token = Convert.ToBase64String(raw);
-            _tokens[token] = new TokenRecord { User = username, Owner = owner, Exp = (DateTime.UtcNow + TokenTtl).Ticks };
+            string token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(24));
+            _tokens[token] = new TokenRecord { User = username, Owner = owner, Minted = DateTime.UtcNow.Ticks };
             return token;
         }
 
@@ -152,7 +150,7 @@ namespace KMHServerAddon.Features.Transport
             string user = exact.GetData<UserFile>()?.Username;
             if (string.IsNullOrEmpty(user)) return;
             if (!_conns.TryGetValue(user, out ApiConn c) || !ReferenceEquals(c.Owner, exact)) return;
-            _conns.TryRemove(new System.Collections.Generic.KeyValuePair<string, ApiConn>(user, c));
+            _conns.TryRemove(new KeyValuePair<string, ApiConn>(user, c));
             c.Close();
             ServerLog.Protocol($"API: closed {user}'s connection with the RWT session that owned it.");
         }
@@ -170,11 +168,13 @@ namespace KMHServerAddon.Features.Transport
             return _conns.TryGetValue(user, out ApiConn c) && ReferenceEquals(c.Owner, client) && !c.IsDead ? c : null;
         }
 
+        internal static long QueuedBytesFor(ServerClient client) => ConnFor(client)?.QueuedBytes ?? 0;
+
         // Until this runs, IsConnected keeps saying yes and every later send retries the same dead socket.
         private static void Invalidate(ApiConn conn)
         {
             if (conn == null || !conn.TryMarkDead()) return;
-            _conns.TryRemove(new System.Collections.Generic.KeyValuePair<string, ApiConn>(conn.Username, conn));
+            _conns.TryRemove(new KeyValuePair<string, ApiConn>(conn.Username, conn));
             conn.Close();
             ServerLog.Protocol($"API: dropped {conn.Username}'s connection after a failed write.");
         }
@@ -203,13 +203,14 @@ namespace KMHServerAddon.Features.Transport
         public static bool PeerSupportsDeflate(ServerClient client) => ConnFor(client)?.PeerDeflate == true;
 
         // Every peer on one frame budget gets the same cut, so a broadcast encodes the parts once and reuses them.
-        public static System.Collections.Generic.List<Framed> EncodeAll(System.Collections.Generic.List<KmhEnvelope> parts)
+        // Deflated per part for peers that inflate: raw base64 fragments ran ~10x the compressed size.
+        public static List<Framed> EncodeAll(List<KmhEnvelope> parts, bool deflate = false)
         {
             if (parts == null || parts.Count == 0) return null;
-            var outp = new System.Collections.Generic.List<Framed>(parts.Count);
+            var outp = new List<Framed>(parts.Count);
             foreach (KmhEnvelope p in parts)
             {
-                Framed f = Encode(p);
+                Framed f = Encode(p, deflate);
                 if (f == null) return null;
                 outp.Add(f);
             }
@@ -217,7 +218,7 @@ namespace KMHServerAddon.Features.Transport
         }
 
         // One connection resolved up front, or a mid-transfer reconnect splits the parts across two sockets.
-        public static SendResult SendFragments(ServerClient client, System.Collections.Generic.List<Framed> parts)
+        public static SendResult SendFragments(ServerClient client, List<Framed> parts)
         {
             if (parts == null || parts.Count == 0) return SendResult.SerializationFailure;
             ApiConn c = ConnFor(client);
@@ -350,7 +351,7 @@ namespace KMHServerAddon.Features.Transport
                 }
                 if (LooksLikeHttp(peek))
                 {
-                    if (Features.Media.KmhVideoRelay.SharesApiPort)
+                    if (Features.Media.KmhVideoRelay.Running)
                     {
                         // Admitted to the relay's limiter before this one is released, so no socket is held by neither.
                         if (!Features.Media.KmhVideoRelay.TryServeAccepted(client, peek, ip))
@@ -443,7 +444,7 @@ namespace KMHServerAddon.Features.Transport
                 NoteSharedIngress(ip, user);
                 ServerLog.Success($"API: {user} connected over the Colony Nexus transport.");
 
-                InflateBudget inflateBudget = new InflateBudget();
+                InflateBudget inflateBudget = InflateBudgetFor(owner);
                 while (_running && !ct.IsCancellationRequested)
                 {
                     KmhEnvelope env = await ReadFrameWithin(stream, null, _idleTimeoutMs, ct, inflateBudget).ConfigureAwait(false);
@@ -472,7 +473,7 @@ namespace KMHServerAddon.Features.Transport
             finally
             {
                 if (user != null && conn != null)
-                    _conns.TryRemove(new System.Collections.Generic.KeyValuePair<string, ApiConn>(user, conn));
+                    _conns.TryRemove(new KeyValuePair<string, ApiConn>(user, conn));
                 conn?.Close();
                 // null when the socket was handed to the video relay, which owns closing it from there.
                 if (client != null) { try { client.Close(); } catch { } Release(ip); }
@@ -493,6 +494,10 @@ namespace KMHServerAddon.Features.Transport
         internal static bool IsRegisteredFor(ServerClient owner) => ConnFor(owner) != null;
         internal static bool TryConsumeTokenForTest(string token, out string user, out ServerClient owner) => TryConsumeToken(token, out user, out owner);
         internal static int  OutstandingTokensForTest => _tokens.Count;
+        internal static void AgeTokensForTest(TimeSpan by)
+        {
+            foreach (var kv in _tokens) { TokenRecord r = kv.Value; r.Minted -= by.Ticks; _tokens[kv.Key] = r; }
+        }
         // An authenticated connection's read, which is the only one allowed to carry compressed frames.
         internal static Task<KmhEnvelope> ReadFrameForTest(NetworkStream stream, CancellationToken ct) => ReadFrame(stream, null, ct, new InflateBudget());
         internal static void SetRunningForTest(bool running) => _running = running;
@@ -503,9 +508,11 @@ namespace KMHServerAddon.Features.Transport
             username = null; owner = null;
             if (string.IsNullOrEmpty(token)) return false;
             if (!_tokens.TryRemove(token, out TokenRecord v)) return false;
-            if (DateTime.UtcNow.Ticks > v.Exp) return false;
             // The minting session may have ended while the client was dialing; a new session mints its own token.
             if (!KmhRouter.IsLive(v.Owner)) return false;
+            // Kept whatever its age: the ack mints one token, and a link that drops later has no other.
+            TimeSpan age = TimeSpan.FromTicks(DateTime.UtcNow.Ticks - v.Minted);
+            if (age > TokenTtl) ServerLog.Protocol($"API: {v.User} reconnected on a token {age.TotalMinutes:0} min old - kept, since its session is still live.");
             username = v.User; owner = v.Owner;
             return true;
         }
@@ -524,9 +531,8 @@ namespace KMHServerAddon.Features.Transport
 
         private static void ReapTokens()
         {
-            long now = DateTime.UtcNow.Ticks;
             foreach (var kv in _tokens)
-                if (now > kv.Value.Exp || !KmhRouter.IsLive(kv.Value.Owner)) _tokens.TryRemove(kv.Key, out _);
+                if (!KmhRouter.IsLive(kv.Value.Owner)) _tokens.TryRemove(kv.Key, out _);
         }
 
         // A KMH frame opens with a big-endian length whose first byte is 0 under 16 MB; HTTP opens with a method name.
@@ -577,29 +583,37 @@ namespace KMHServerAddon.Features.Transport
             return KmhEnvelope.TryParse(Encoding.UTF8.GetString(body));
         }
 
-        // Inflated bytes one connection may produce per window; past it the connection is dropped.
+        // Inflated bytes one RWT session may produce per window; past it the connection is dropped.
         internal sealed class InflateBudget
         {
             internal const long Bytes = 16L * 1024 * 1024;
             internal const long WindowMs = 10_000;
             private long _windowStart = Environment.TickCount64, _used;
 
+            // Locked: a replaced socket's read loop can still be draining while its successor reads.
             internal bool Take(int bytes)
             {
-                long now = Environment.TickCount64;
-                if (now - _windowStart > WindowMs) { _windowStart = now; _used = 0; }
-                _used += bytes;
-                return _used <= Bytes;
+                lock (this)
+                {
+                    long now = Environment.TickCount64;
+                    if (now - _windowStart > WindowMs) { _windowStart = now; _used = 0; }
+                    _used += bytes;
+                    return _used <= Bytes;
+                }
             }
         }
+
+        // Per session, or every reconnect on the same token would start a fresh budget.
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ServerClient, InflateBudget> _inflateBudgets
+            = new System.Runtime.CompilerServices.ConditionalWeakTable<ServerClient, InflateBudget>();
+
+        internal static InflateBudget InflateBudgetFor(ServerClient owner)
+            => owner == null ? new InflateBudget() : _inflateBudgets.GetValue(owner, _ => new InflateBudget());
 
         // Advertised in the ack and above the frame size, so a compressed catalog may unpack past one frame.
         internal const int MaxInflateBytes = 2 * 1024 * 1024;
 
         // Async reads ignore NetworkStream.ReadTimeout, so silence is bounded here.
-        private static Task<KmhEnvelope> ReadFrameWithin(NetworkStream stream, int timeoutMs, CancellationToken ct)
-            => ReadFrameWithin(stream, null, timeoutMs, ct);
-
         private static async Task<KmhEnvelope> ReadFrameWithin(NetworkStream stream, byte[] lenBytes, int timeoutMs, CancellationToken ct,
                                                                InflateBudget budget = null)
         {
@@ -699,10 +713,10 @@ namespace KMHServerAddon.Features.Transport
             public bool PeerDeflate;
 
             private int _dead;
-            public bool IsDead => System.Threading.Volatile.Read(ref _dead) != 0;
+            public bool IsDead => Volatile.Read(ref _dead) != 0;
 
             // True to exactly one caller, so a burst of failing writes drops and logs the connection once.
-            internal bool TryMarkDead() => System.Threading.Interlocked.Exchange(ref _dead, 1) == 0;
+            internal bool TryMarkDead() => Interlocked.Exchange(ref _dead, 1) == 0;
 
             public bool TrySend(KmhEnvelope env) => Send(env) == SendResult.Sent;
 

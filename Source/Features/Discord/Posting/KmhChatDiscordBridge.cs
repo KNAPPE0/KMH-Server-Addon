@@ -49,7 +49,7 @@ namespace KMHServerAddon.Features.Discord
             // Sender and body are flattened into one line, so an unflattened body could forge a second one.
             // Redacted here, before the batch is measured: redacting after could push a batch past Discord's limit and lose it.
             string safe = DiscordText.SafeRelayBody(DiscordBridge.Redact(body));
-            if (safe.Length > 1500) safe = safe.Substring(0, 1497) + "…";
+            safe = Util.KmhSafe.Clip(safe, 1500);
             // Discord shows no in-game badge, so a simulated playtest account says what it is in the line itself.
             string sim = Simulation.SimulatedAccounts.IsSimulated(from) ? " [SIM]" : "";
             return $"**{DiscordText.SafeName(from)}**{sim}: {safe}";
@@ -142,9 +142,12 @@ namespace KMHServerAddon.Features.Discord
         {
             if (!InboundEnabled)
             {
+                // Once per ten minutes with a count: per message, a busy channel would bury the log.
                 DiscordConfig c = DiscordBridge.Config;
-                ServerLog.Warn("Discord->Colony Nexus: inbound relay is OFF "
-                             + $"(enabled={c?.IsEnabled}, channel={c?.KmhChatChannelId}, fromDiscord={c?.KmhChatFromDiscordOn}) - message dropped.");
+                if (KmhLogThrottle.Allow("discord.kmhchat.inbound-off", TimeSpan.FromMinutes(10), DateTime.UtcNow.Ticks, out int quiet))
+                    ServerLog.Warn("Discord->Colony Nexus: inbound relay is OFF "
+                                 + $"(enabled={c?.IsEnabled}, channel={c?.KmhChatChannelId}, fromDiscord={c?.KmhChatFromDiscordOn}) - message dropped"
+                                 + (quiet > 0 ? $" ({quiet} more since the last notice)." : "."));
                 return;
             }
             text = Features.Chat.ChatDiscordText.Readable(text);
@@ -160,8 +163,8 @@ namespace KMHServerAddon.Features.Discord
             if (string.IsNullOrWhiteSpace(text))
                 text = Features.Chat.ChatImagePolicy.LooksLikeVideo(vetted) ? "(video)" : "(image)";
 
-            string linked = LinkedAccountsStore.FindUsernameByDiscordId(discordUserId);
-            if (Features.Moderation.BanGate.IsBannedAccount(linked))
+            string linked = DiscordIdentity.PlayerFor(discordUserId, DiscordIdentity.Display);
+            if (DiscordIdentity.AnyLinkedAccountBanned(discordUserId))
             {
                 ServerLog.Info("Discord->Colony Nexus: message from a banned account's linked Discord dropped.");
                 return;

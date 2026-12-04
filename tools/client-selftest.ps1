@@ -7,7 +7,9 @@ param(
     [string]$Flavor = "RT",
     [int]$MinSuites = 10,
     [int]$MinChecks = 1170,
-    [switch]$List
+    [switch]$List,
+    # Checks (as "Suite: name") that may stay skipped: opt-in checks needing local data, named by the caller.
+    [string[]]$AllowSkip = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -108,10 +110,12 @@ if ($List) { exit $code }
 # A missing probe path shrinks the run instead of failing it, so assert suite and check floors with nothing skipped.
 $summary = $output | Where-Object { $_ -match '^suites:' } | Select-Object -Last 1
 if (-not $summary) { Write-Host "  no suite summary - the run did not complete" -ForegroundColor Red; exit 4 }
-if ($summary -notmatch 'suites:\s*(\d+) run,\s*(\d+) skipped\s*\|\s*checks:\s*(\d+) pass,\s*(\d+) fail') {
+if ($summary -notmatch 'suites:\s*(\d+) run,\s*(\d+) skipped\s*\|\s*checks:\s*(\d+) pass,\s*(\d+) fail,\s*(\d+) skipped') {
     Write-Host "  could not read the suite summary: $summary" -ForegroundColor Red; exit 4
 }
-$suites = [int]$Matches[1]; $skipped = [int]$Matches[2]; $checks = [int]$Matches[3]
+$suites = [int]$Matches[1]; $skipped = [int]$Matches[2] + [int]$Matches[5]; $checks = [int]$Matches[3]
+$named = @($output | Where-Object { $_ -match '^\s+SKIP\s\s' } | ForEach-Object { ($_ -replace '^\s+SKIP\s\s', '').Trim() })
+$skipped -= @($named | Where-Object { $n = $_; @($AllowSkip | Where-Object { $_ -and $n.StartsWith($_, [StringComparison]::Ordinal) }).Count -gt 0 }).Count
 
 if ($suites -lt $MinSuites -or $checks -lt $MinChecks -or $skipped -gt 0) {
     Write-Host ("  gate: expected at least $MinSuites suite(s) and $MinChecks check(s) with none skipped; " +

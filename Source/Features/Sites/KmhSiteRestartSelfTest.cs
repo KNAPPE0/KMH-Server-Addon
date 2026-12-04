@@ -18,15 +18,7 @@ namespace KMHServerAddon.Features.Sites
         private static int Tile() => System.Threading.Interlocked.Add(ref _nextTile, 10);
         private static string User(string tag) => $"selftest_sr{tag}_" + Guid.NewGuid().ToString("N").Substring(0, 8);
 
-        private static int SteelOf(string user)
-        {
-            int n = 0;
-            var snap = TreasuryStore.GetSnapshotFor(user);
-            if (snap?.Items != null)
-                foreach (KeyValuePair<string, int> kv in snap.Items)
-                    if (Util.ItemKey.Matches(kv.Key, Steel, "", 0)) n += kv.Value;
-            return n;
-        }
+        private static int SteelOf(string user) => TreasuryStore.UnitsOfForTest(user, Steel);
 
         private static int Stored(int tile, string def)
         {
@@ -50,13 +42,29 @@ namespace KMHServerAddon.Features.Sites
             foreach (string p in players) KmhTransactionRepository.RecoverPendingForTest(p);
         }
 
-        private static Action<string> Die(string phase) => ph => { if (ph == phase) throw new OperationCanceledException("selftest: process died at " + ph); };
+        // The cuts armed for the current run; a crash test proves nothing unless one of them fired.
+        private static readonly List<Diagnostics.KmhSelfTestResult.CrashPoint> _armed = new List<Diagnostics.KmhSelfTestResult.CrashPoint>();
+
+        private static Action<string> Die(string phase)
+        {
+            var cut = new Diagnostics.KmhSelfTestResult.CrashPoint(phase);
+            if (phase != "none") _armed.Add(cut);
+            return cut.At;
+        }
 
         private static void ClearHooks()
         {
             SiteStore.AtCyclePhaseForTest = null; SiteStore.AtPayoutPhaseForTest = null;
             SiteStore.AtCollectPhaseForTest = null; SiteStore.AtPurchasePhaseForTest = null;
             RoadworksStore.AtStartPhaseForTest = null; RoadworksStore.AtPayoutPhaseForTest = null;
+            _armed.Clear();
+        }
+
+        private static void EndCut()
+        {
+            bool armed = _armed.Count > 0, fired = _armed.Exists(c => c.Fired);
+            ClearHooks();
+            if (armed && !fired) throw new InvalidOperationException("the run never reached its cut, so nothing was interrupted");
         }
 
         // A due site with one working colonist from another account, so the cycle pays an owner and a worker.
@@ -100,7 +108,7 @@ namespace KMHServerAddon.Features.Sites
                     SiteStore.AtCyclePhaseForTest = Die(phase);
                     SiteStore.AtPayoutPhaseForTest = Die(phase);
                     try { SiteStore.RunRewardCycle(); } catch (OperationCanceledException) { }
-                    ClearHooks();
+                    EndCut();
                     long cycleAt = SiteStore.SiteForTest(tile)?.LastRewardUtcTicks ?? 0;
                     // The guild going away before recovery: its tax leg falls back to the player it was taken from.
                     if (disbandFirst) Guilds.GuildStore.Leave(o, out _);
@@ -111,7 +119,7 @@ namespace KMHServerAddon.Features.Sites
                     // A second cycle right away finds nothing due, so recovery never stands in for a fresh cycle.
                     SiteStore.RunRewardCycle();
                     return (TreasuryStore.GetPersonalSilver(o), TreasuryStore.GetPersonalSilver(w),
-                            TreasuryStore.GetGuildSilver(g), timerKept, SiteStore.OwedCountForTest);
+                            TreasuryStore.GetGuildSilver(g), timerKept, SiteStore.OwedCount);
                 }
                 finally
                 {
@@ -129,8 +137,66 @@ namespace KMHServerAddon.Features.Sites
                 bool ok = baseline.Owner > 0 && baseline.Worker > 0 && baseline.Guild > 0 && baseline.TimerKept && baseline.Owed == 0;
                 return (ok, $"owner {baseline.Owner}, worker {baseline.Worker}, guild tax {baseline.Guild}, owed left {baseline.Owed}");
             });
+            Check("Site restart: a cycle clears what it paid in one write, so a reload right after finds nothing owed", () =>
+            {
+                string o = User("o"), w = User("w");
+                int tile = Tile(), tile2 = Tile();
+                try
+                {
+                    ProducingSite(tile, o, w, "Silver", 200);
+                    ProducingSite(tile2, o, w, "Silver", 100);
+                    if (!SiteStore.SaveToDisk()) return (false, "save");
+                    long SiteWrites()
+                    {
+                        foreach (Persistence.JsonFileStore.StoreStats s in Persistence.JsonFileStore.StatsSnapshot())
+                            if (string.Equals(s.File, System.IO.Path.GetFileName(Persistence.KmhDataPaths.SitesFile), StringComparison.OrdinalIgnoreCase)) return s.Saves;
+                        return 0;
+                    }
+                    long before = SiteWrites();
+                    SiteStore.RunRewardCycle();
+                    long writes = SiteWrites() - before;
+                    Restart();
+                    int owedOnDisk = SiteStore.OwedCount;
+                    bool paid = TreasuryStore.GetPersonalSilver(o) > 0 && TreasuryStore.GetPersonalSilver(w) > 0;
+                    bool ok = paid && owedOnDisk == 0 && writes == 2;
+                    return (ok, $"paid={paid} owedAfterReload={owedOnDisk} siteFileWrites={writes} for 4 payouts (timers + one clear)");
+                }
+                finally
+                {
+                    SiteStore.RemoveSiteForTest(tile); SiteStore.RemoveSiteForTest(tile2); SiteStore.SaveToDisk();
+                    TreasuryStore.PurgeOwnerForTest(o); TreasuryStore.PurgeOwnerForTest(w);
+                }
+            });
+
+            // S-D7: a colonist joining between the cycle's two locks was never credited, so a failed save takes nothing from them.
+            Check("Site restart: a cycle whose save fails takes back exactly the XP it gave, from the rows it credited", () =>
+            {
+                string o = User("o"), w = User("w"), late = User("l");
+                int tile = Tile();
+                try
+                {
+                    ProducingSite(tile, o, w, "Silver", 200);
+                    if (!SiteStore.SaveToDisk()) return (false, "save");
+                    SiteEntry s = SiteStore.SiteForTest(tile);
+                    WorkerProgressDto first = s.WorkerProgress[SiteWorkerKey.For(w, 4242)];
+                    string lateKey = SiteWorkerKey.For(late, 4343);
+                    var joined = new WorkerProgressDto { PawnLoadId = 4343, Username = late, Destination = SiteEntry.DestTreasury, Xp = 50 };
+                    SiteStore.AtCyclePhaseForTest = ph => { if (ph == "planned") { s.Workers.Add(lateKey); s.WorkerProgress[lateKey] = joined; } };
+                    using (JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.SitesFile ? "selftest" : null))
+                        SiteStore.RunRewardCycle();
+                    bool ok = first.Xp == 0 && first.CyclesCompleted == 0 && joined.Xp == 50 && joined.CyclesCompleted == 0;
+                    return (ok, $"credited row xp={first.Xp} cycles={first.CyclesCompleted}; late joiner xp={joined.Xp} cycles={joined.CyclesCompleted}");
+                }
+                finally
+                {
+                    ClearHooks();
+                    SiteStore.RemoveSiteForTest(tile); SiteStore.SaveToDisk();
+                    TreasuryStore.PurgeOwnerForTest(o); TreasuryStore.PurgeOwnerForTest(w);
+                }
+            });
+
             foreach (bool restart in new[] { false, true })
-                foreach (string phase in new[] { "recorded", "credited", "cleared" })
+                foreach (string phase in new[] { "recorded", "credited", "cleared", "settled" })
                     Check($"Site restart: a production cycle cut at '{phase}'{(restart ? ", reloaded from disk" : "")} pays every share exactly once", () =>
                     {
                         var got = Cycle(phase, restart, false);
@@ -155,10 +221,10 @@ namespace KMHServerAddon.Features.Sites
                             SiteStore.InsertSiteForTest(tile, o, 4);
                             SiteStore.SiteForTest(tile).StoredItems = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { [Steel] = 50, ["Silver"] = 30 };
                             if (!SiteStore.SaveToDisk()) return (false, "save");
-                            SiteStore.AtCollectPhaseForTest = ph => { if (phase == "collected" && ph == "recorded") throw new OperationCanceledException("selftest"); };
+                            SiteStore.AtCollectPhaseForTest = phase == "collected" ? Die("recorded") : null;
                             SiteStore.AtPayoutPhaseForTest = Die(phase);
                             try { SiteStore.CollectStorage(o, tile); } catch (OperationCanceledException) { }
-                            ClearHooks();
+                            EndCut();
                             if (restart) Restart();
                             Recover(); Recover();
                             bool ok = SteelOf(o) == 50 && TreasuryStore.GetPersonalSilver(o) == 30
@@ -206,11 +272,11 @@ namespace KMHServerAddon.Features.Sites
                     if (!SiteStore.SaveToDisk()) return (false, "save");
                     SiteStore.AtPayoutPhaseForTest = Die("recorded");
                     try { SiteStore.CollectStorage(a, tile); } catch (OperationCanceledException) { }
-                    ClearHooks();
+                    EndCut();
                     Guilds.GuildStore.Leave(a, out _);
                     Restart();
                     Recover(); Recover();
-                    bool ok = Stored(tile, Steel) == 40 && !TreasuryStore.HasVaultForTest(g) && SteelOf(a) == 0 && SiteStore.OwedCountForTest == 0;
+                    bool ok = Stored(tile, Steel) == 40 && !TreasuryStore.HasVaultForTest(g) && SteelOf(a) == 0 && SiteStore.OwedCount == 0;
                     return (ok, $"storage={Stored(tile, Steel)} orphanVault={TreasuryStore.HasVaultForTest(g)} founder={SteelOf(a)}");
                 }
                 finally { SiteStore.BindGuildForTest(tile, null); SiteStore.RemoveSiteForTest(tile); SiteStore.SaveToDisk(); Guilds.GuildStore.Leave(a, out _); TreasuryStore.PurgeOwnerForTest(a); TreasuryStore.PurgeOwnerForTest(g); }
@@ -229,7 +295,7 @@ namespace KMHServerAddon.Features.Sites
                         SubProtocol.KmhRouter.OutboundForTest = (cl, kind, data) => { };
                         SiteStore.AtPayoutPhaseForTest = Die(phase);
                         try { SiteStore.DeliverForTest(who, Tile(), Steel, 25); } catch (OperationCanceledException) { }
-                        ClearHooks();
+                        EndCut();
                         SiteStore.OnlineClientForTest = null;
                         Restart();
                         Recover(); Recover();
@@ -264,7 +330,7 @@ namespace KMHServerAddon.Features.Sites
                         if (cost <= 0) return (false, "repairs are free in this config - the charge path cannot be measured");
                         SiteStore.AtPurchasePhaseForTest = Die(phase);
                         try { SiteStore.RepairSite(o, tile); } catch (OperationCanceledException) { }
-                        ClearHooks();
+                        EndCut();
                         Restart();
                         Recover(o); Recover(o);
                         long silver = TreasuryStore.GetPersonalSilver(o);
@@ -274,6 +340,36 @@ namespace KMHServerAddon.Features.Sites
                     }
                     finally { SiteStore.RemoveSiteForTest(tile); SiteStore.SaveToDisk(); TreasuryStore.PurgeOwnerForTest(o); }
                 });
+
+            Check("Site restart: a repair whose settle never reached the ledger stays paid for after a later sites save", () =>
+            {
+                string o = User("p");
+                int tile = Tile();
+                IDisposable ledgerDown = null;
+                try
+                {
+                    SiteStore.InsertSiteForTest(tile, o, 4);
+                    SiteStore.SiteForTest(tile).Stability = 50;
+                    if (!SiteStore.SaveToDisk() || !TreasuryStore.DepositSilver(o, 5000, "selftest seed")) return (false, "seed");
+                    int cost = SiteStability.RepairCost(50, SitesConfig.Current.Costs.RepairPerPoint);
+                    if (cost <= 0) return (false, "repairs are free in this config - the charge path cannot be measured");
+                    SiteStore.AtPurchasePhaseForTest = ph =>
+                    {
+                        if (ph == "saved") ledgerDown = JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.TransactionLedgerFile ? "selftest" : null);
+                    };
+                    (bool ok, string why) res = SiteStore.RepairSite(o, tile);
+                    ClearHooks();
+                    ledgerDown?.Dispose(); ledgerDown = null;
+                    if (!SiteStore.SaveToDisk()) return (false, "second sites save");
+                    Restart();
+                    Recover(o); Recover(o);
+                    long silver = TreasuryStore.GetPersonalSilver(o);
+                    int stability = SiteStore.SiteForTest(tile)?.Stability ?? -1;
+                    bool ok = res.ok && silver == 5000 - cost && stability == SiteStability.Healthy;
+                    return (ok, $"repaired={res.ok} silver {silver} (cost {cost}), stability {stability}");
+                }
+                finally { ledgerDown?.Dispose(); ClearHooks(); SiteStore.RemoveSiteForTest(tile); SiteStore.SaveToDisk(); TreasuryStore.PurgeOwnerForTest(o); }
+            });
 
             Check("Site restart: a building the sites file cannot write is refunded at once and never built", () =>
             {
@@ -293,6 +389,57 @@ namespace KMHServerAddon.Features.Sites
                     return (ok, $"refused={!res.ok1} silver={TreasuryStore.GetPersonalSilver(o)} buildings={SiteStore.SiteForTest(tile)?.Buildings.Count}");
                 }
                 finally { SiteStore.RemoveSiteForTest(tile); SiteStore.SaveToDisk(); TreasuryStore.PurgeOwnerForTest(o); }
+            });
+
+            // An owner editing Sites.json or Roadworks.json by hand can leave a list as null; the next add or walk threw.
+            Check("Site restart: a hand-edited null building list or road route is repaired when the files load", () =>
+            {
+                string o = User("p");
+                int tile = Tile();
+                long project = 0;
+                try
+                {
+                    SiteStore.InsertSiteForTest(tile, o, 4);
+                    if (!SiteStore.SaveToDisk()) return (false, "seed");
+                    var sites = Newtonsoft.Json.Linq.JObject.Parse(System.IO.File.ReadAllText(KmhDataPaths.SitesFile));
+                    bool siteEdited = false;
+                    foreach (Newtonsoft.Json.Linq.JToken s in sites.GetValue("sites", StringComparison.OrdinalIgnoreCase))
+                        if ((int?)s["tile"] == tile)
+                        {
+                            s["buildings"] = null;
+                            s["stored_items"] = null;
+                            s["workers"] = new Newtonsoft.Json.Linq.JArray(Newtonsoft.Json.Linq.JValue.CreateNull());
+                            siteEdited = true;
+                        }
+                    System.IO.File.WriteAllText(KmhDataPaths.SitesFile, sites.ToString());
+
+                    bool roadEdited = false;
+                    if (RoadworksStore.SaveToDisk() && System.IO.File.Exists(KmhDataPaths.RoadworksFile))
+                    {
+                        var roads = Newtonsoft.Json.Linq.JObject.Parse(System.IO.File.ReadAllText(KmhDataPaths.RoadworksFile));
+                        project = long.MaxValue - tile;
+                        ((Newtonsoft.Json.Linq.JArray)(roads["projects"] ??= new Newtonsoft.Json.Linq.JArray()))
+                            .Add(new Newtonsoft.Json.Linq.JObject { ["id"] = project, ["owner"] = o, ["route"] = null, ["state"] = null });
+                        System.IO.File.WriteAllText(KmhDataPaths.RoadworksFile, roads.ToString());
+                        roadEdited = true;
+                    }
+                    SiteStore.LoadFromDisk();
+                    RoadworksStore.LoadFromDisk();
+                    SiteEntry site = SiteStore.SiteForTest(tile);
+                    bool buildings = site?.Buildings != null && site.StoredItems != null && site.Workers?.Count == 0;
+                    // Case-blind as the type makes it: a repair that lost the comparer would split one item in two.
+                    bool comparer = site?.StoredItems != null && new SiteEntry().StoredItems.Comparer.Equals(site.StoredItems.Comparer);
+                    RoadProject loaded = RoadworksStore.ProjectForTest(project);
+                    // A null state is a corrupt row, never revived as a live build that spends the site's output.
+                    bool route = loaded?.Route != null && loaded.State == null;
+                    bool ok = siteEdited && roadEdited && buildings && comparer && route;
+                    return (ok, $"edited site={siteEdited} road={roadEdited}; lists repaired={buildings}, comparer kept={comparer}, route repaired and state left={route}");
+                }
+                finally
+                {
+                    SiteStore.RemoveSiteForTest(tile); SiteStore.SaveToDisk();
+                    if (project != 0) { RoadworksStore.RemoveForTest(project, new string[0]); RoadworksStore.SaveToDisk(); }
+                }
             });
 
             if (!SitesConfig.Current.AllowRoadworks)
@@ -319,7 +466,7 @@ namespace KMHServerAddon.Features.Sites
                         if (!SiteStore.SaveToDisk() || !TreasuryStore.DepositSilver(o, 2_000_000, "selftest seed")) return (false, "seed");
                         RoadworksStore.AtStartPhaseForTest = Die(phase);
                         try { RoadworksStore.TryStartProject(o, tile, RoadTiers.Trail, Route(tile + 1000, 4), out _, out _); } catch (OperationCanceledException) { }
-                        ClearHooks();
+                        EndCut();
                         Restart();
                         Recover(o); Recover(o);
                         long silver = TreasuryStore.GetPersonalSilver(o);
@@ -344,7 +491,7 @@ namespace KMHServerAddon.Features.Sites
                         if (!RoadworksStore.TryStartProject(o, tile, RoadTiers.Trail, Route(tile + 2000, 4), out RoadProject p, out string why)) return (false, "start: " + why);
                         RoadworksStore.AtPayoutPhaseForTest = Die(phase);
                         try { RoadworksStore.CancelProject(o, p.Id, out _, out _); } catch (OperationCanceledException) { }
-                        ClearHooks();
+                        EndCut();
                         Restart();
                         Recover(o); Recover(o);
                         bool ok = TreasuryStore.GetPersonalSilver(o) == 2_000_000 && RoadworksStore.UnpaidOwedForTest(o) == (0, 0);
@@ -373,7 +520,7 @@ namespace KMHServerAddon.Features.Sites
                     SiteStore.AtCyclePhaseForTest = Die(phase);
                     SiteStore.AtPayoutPhaseForTest = Die(phase);
                     try { SiteStore.RunRewardCycle(); } catch (OperationCanceledException) { }
-                    ClearHooks();
+                    EndCut();
                     Restart();
                     Recover(o); Recover(o);
                     RoadProject after = RoadworksStore.ProjectForTest(p.Id);
@@ -406,7 +553,7 @@ namespace KMHServerAddon.Features.Sites
                     if (!SiteStore.SaveToDisk()) return (false, "save");
                     SiteStore.AtCyclePhaseForTest = Die("recorded");
                     try { SiteStore.RunRewardCycle(); } catch (OperationCanceledException) { }
-                    ClearHooks();
+                    EndCut();
                     int dropped = SiteStore.DropOwedFor(o);
                     SiteStore.SaveToDisk();
                     Restart();

@@ -48,11 +48,7 @@ namespace KMHServerAddon.Maintenance
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             // Compares every field, so a payload field added without being carried is caught here, not by a player.
             static List<string> Differences(KmhThingPayload a, KmhThingPayload b)
@@ -95,6 +91,32 @@ namespace KMHServerAddon.Maintenance
                 bool ok = t.GearCount == 1 && diff.Count == 0;
                 return (ok, ok ? "def, stuff, quality, hit points, taint, rot, blob, warnings - all identical"
                               : "changed in transit: " + string.Join("; ", diff));
+            });
+
+            Check("Mail: an inbox or outbox view carries no saved-state blob and only a short inert label", () =>
+            {
+                string from = User("s"), to = User("r");
+                KmhThingPayload rich = Rich("fp-armour-view");
+                rich.DisplayLabel = "<color=red>" + new string('x', 400) + "</color>";
+                if (!TreasuryStore.DepositPayload(from, rich, "selftest seed")) return (false, "seed");
+                long id = MailStore.Send(from, to, "s", "b", 0, null,
+                    new Dictionary<string, int> { { "fp-armour-view", 1 } }, out _, out _, out string why);
+                if (id == 0) return (false, "send: " + why);
+                Features.Mail.Dto.MailMessage inbox = MailStore.BuildView(to).Inbox.Find(m => m.Id == id);
+                Features.Mail.Dto.MailMessage outbox = MailStore.BuildView(from).Outgoing.Find(m => m.Id == id);
+                KmhThingPayload shown = inbox?.AttachedPayloads?.Count > 0 ? inbox.AttachedPayloads[0] : null;
+                KmhThingPayload sent = outbox?.AttachedPayloads?.Count > 0 ? outbox.AttachedPayloads[0] : null;
+                bool stripped = shown != null && sent != null && shown.ScribeXml == "" && sent.ScribeXml == ""
+                             && shown.DisplayLabel.Length <= KmhItemSafety.MaxNoteLabel && shown.DisplayLabel.IndexOf('<') < 0;
+                bool claimed = MailStore.Claim(to, id, out _, out _, out string cwhy);
+                string blob = Stored(to, "fp-armour-view")?.ScribeXml;
+                MailStore.SaveToDisk();
+                string savedAfterClaim = MailStore.SavedBlobForTest(id);
+                TreasuryStore.PurgeOwnerForTest(from); TreasuryStore.PurgeOwnerForTest(to);
+                bool ok = stripped && claimed && blob == rich.ScribeXml && savedAfterClaim == "";
+                return (ok, $"inboxBlob={shown?.ScribeXml?.Length} outboxBlob={sent?.ScribeXml?.Length} label={shown?.DisplayLabel?.Length} "
+                          + $"claimed={claimed}{(claimed ? "" : " (" + cwhy + ")")} deliveredBlob={blob?.Length}/{rich.ScribeXml.Length} "
+                          + $"savedBlobAfterClaim={savedAfterClaim?.Length.ToString() ?? "none"}");
             });
 
             Check("Mail: the deep blob is carried byte for byte, not re-serialised", () =>
@@ -244,6 +266,23 @@ namespace KMHServerAddon.Maintenance
                               + $"left {whileSent}, after recall {afterRecall}; 6+6 of 10 withdraw refused {bundleRefused}; merged to {merged.Count} key(s)");
                 }
                 finally { TreasuryStore.PurgeOwnerForTest(from); TreasuryStore.PurgeOwnerForTest(to); }
+            });
+
+            // The notices and the SDK event once summed the request's own map, so a dropped negative entry skewed both.
+            Check("Mail: a sent mail reports what was escrowed, not the counts the client asked for", () =>
+            {
+                string from = User("s"), to = User("r");
+                try
+                {
+                    if (!TreasuryStore.DepositItem(from, "Steel", 10, "selftest seed")) return (false, "seed");
+                    long id = MailStore.Send(from, to, "s", "b", 0, new Dictionary<string, int> { { "Steel", 3 }, { "Plasteel", -2 } }, null,
+                                             out _, out _, out string why);
+                    MailStore.AttachTotals t = MailStore.TotalsOf(id);
+                    bool wired = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Mail.MailHandler", "OnSend").Contains("TotalsOf");
+                    bool ok = id != 0 && t.ItemUnits == 3 && t.Silver == 0 && wired;
+                    return (ok, id == 0 ? "send: " + why : $"escrowed units={t.ItemUnits} (asked 3 and -2) handler reads the escrow={wired}");
+                }
+                finally { TreasuryStore.PurgeOwnerForTest(from); TreasuryStore.PurgeOwnerForTest(to); Features.Mail.MailStore.PurgeUser(from); Features.Mail.MailStore.PurgeUser(to); }
             });
 
             return r;

@@ -54,7 +54,6 @@ namespace KMHServerAddon.Features.Economy
         private static readonly Dictionary<string, long> _lastDeposit  = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, long> _lastWithdraw = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, Queue<long>> _recent = new Dictionary<string, Queue<long>>(StringComparer.OrdinalIgnoreCase);
-        private static readonly HashSet<string> _warnedUnsupported = new HashSet<string>(StringComparer.Ordinal);
 
         private const long HugeSilverThreshold = 5_000_000;
 
@@ -121,10 +120,7 @@ namespace KMHServerAddon.Features.Economy
         }
 
         private static void WarnUnsupportedOnce(string what)
-        {
-            lock (_lock) { if (!_warnedUnsupported.Add(what)) return; }
-            ServerLog.Warn($"Economy: {what} is set, but that physical system isn't implemented yet - treating treasury access as Remote until it ships. Use a different mode to enforce now.");
-        }
+            => ServerLog.WarnOnce("economy-mode:" + what, $"Economy: {what} is set, but that physical system isn't implemented yet - treating treasury access as Remote until it ships. Use a different mode to enforce now.");
 
         // Read here but recorded only on success, so a denied action never starts the timer.
         public static bool OnCooldown(string username, bool isWithdraw, out int remainingSec)

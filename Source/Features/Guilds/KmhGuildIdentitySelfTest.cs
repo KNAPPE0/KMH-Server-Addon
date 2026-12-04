@@ -14,11 +14,7 @@ namespace KMHServerAddon.Features.Guilds
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
             string Id() => Guid.NewGuid().ToString("N").Substring(0, 8);
             string NewUser(string tag) => "__kmh_gid_" + tag + "_" + Id();
             string NewGuild() => "selftest gid " + Id();
@@ -117,6 +113,30 @@ namespace KMHServerAddon.Features.Guilds
                     return (ok, $"creditByIdentity={byIdentity} creditByName={byName} vaultRebuilt={vaultAfter} handedBack={Personal(a)}");
                 }
                 finally { GuildStore.AfterVaultHandBackForTest = null; TreasuryStore.PurgeOwnerForTest(a); TreasuryStore.PurgeOwnerForTest(g); GuildStore.Leave(a, out _); }
+            });
+
+            Check("Identity: a guild re-created under a disbanding name waits until the old vault is handed back", () =>
+            {
+                string a = NewUser("a"), m = NewUser("m"), g = NewGuild();
+                bool recreated = true; string recreateWhy = "";
+                try
+                {
+                    if (!GuildStore.CreateGuildAndJoinAsAdmin(a, g, out string why)) return (false, "create: " + why);
+                    TreasuryStore.DepositGuildSilver(g, 40, a, "seed");
+                    GuildStore.BeforeVaultHandBackForTest = name =>
+                    {
+                        if (name == g) recreated = GuildStore.CreateGuildAndJoinAsAdmin(m, g, out recreateWhy);
+                    };
+                    GuildStore.Leave(a, out _);
+                    bool ok = !recreated && Personal(a) == 40;
+                    return (ok, $"recreatedMidHandBack={recreated} ('{recreateWhy}') handedBack={Personal(a)}");
+                }
+                finally
+                {
+                    GuildStore.BeforeVaultHandBackForTest = null;
+                    GuildStore.Leave(m, out _);
+                    TreasuryStore.PurgeOwnerForTest(a); TreasuryStore.PurgeOwnerForTest(m); TreasuryStore.PurgeOwnerForTest(g);
+                }
             });
 
             Check("Identity: production racing a disband on four threads loses nothing and leaves no orphan vault", () =>
@@ -306,6 +326,48 @@ namespace KMHServerAddon.Features.Guilds
                 finally { GuildStore.AfterVaultHandBackForTest = null; TreasuryStore.PurgeOwnerForTest(a); TreasuryStore.PurgeOwnerForTest(donor); TreasuryStore.PurgeOwnerForTest(g); GuildStore.Leave(a, out _); }
             });
 
+            Check("Identity: an owed payout the guild took part of before disbanding pays its fallback only the rest", () =>
+            {
+                string a = NewUser("a"), b = NewUser("b"), g = NewGuild();
+                try
+                {
+                    if (!GuildStore.CreateGuildAndJoinAsAdmin(a, g, out string why)) return (false, "create: " + why);
+                    // A full stack in the guild vault: the payout's silver lands, its steel cannot.
+                    if (!TreasuryStore.DepositGuildItemOnce(g, "Steel", int.MaxValue - 1, "selftest-full-" + Id(), "seed")) return (false, "seed");
+                    var p = new Transactions.KmhOwedPayout
+                    {
+                        Marker = "selftest-owed-" + Id(), Guild = g, GuildIdentity = GuildIdentity.Of(g), Fallback = b, Silver = 100,
+                        Items = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase) { ["Steel"] = 5 }, Note = "selftest",
+                    };
+                    var first = Transactions.KmhOwedPayouts.PayToVault(p);
+                    if (!GuildStore.Leave(a, out why)) return (false, "disband: " + why);
+                    var second = Transactions.KmhOwedPayouts.PayToVault(p);
+                    long fallbackSilver = Personal(b);
+                    int fallbackSteel = TreasuryStore.UnitsOfForTest(b, "Steel");
+                    bool ok = first == Transactions.KmhPayResult.Failed && second == Transactions.KmhPayResult.Paid && fallbackSilver == 0 && fallbackSteel == 5;
+                    return (ok, $"first={first} second={second}; fallback got {fallbackSilver} silver (the guild already took 100) and {fallbackSteel} steel");
+                }
+                finally { GuildStore.Leave(a, out _); TreasuryStore.PurgeOwnerForTest(a); TreasuryStore.PurgeOwnerForTest(b); TreasuryStore.PurgeOwnerForTest(g); }
+            });
+
+            Check("Identity: a guild's own site takes the extra workers its guild bought, as a member's site does", () =>
+            {
+                string a = NewUser("a"), g = NewGuild();
+                int tile = NewTile();
+                try
+                {
+                    if (!GuildStore.CreateGuildAndJoinAsAdmin(a, g, out string why)) return (false, "create: " + why);
+                    GuildSite(tile, g);
+                    int before = SiteStore.MaxWorkersLive(SiteStore.SiteForTest(tile));
+                    if (!TreasuryStore.DepositGuildSilver(g, 200_000, a, "selftest seed")) return (false, "seed vault");
+                    bool bought = GuildStore.BuyPerk(a, "site_max_workers", out why, out _, out _);
+                    int after = SiteStore.MaxWorkersLive(SiteStore.SiteForTest(tile));
+                    bool ok = bought && after > before && after == before + GuildStore.SiteMaxWorkersBonusFor(g);
+                    return (ok, $"bought={bought} ({why}) cap {before} -> {after}");
+                }
+                finally { GuildStore.Leave(a, out _); Drop(tile, a, g); }
+            });
+
             Check("Identity: silver returned to a guild that disbanded meanwhile is held for an admin, not used to rebuild the vault", () =>
             {
                 string actor = NewUser("x"), g = NewGuild();
@@ -317,6 +379,27 @@ namespace KMHServerAddon.Features.Guilds
                     return (ok, $"returned={returned} holds={Recovery.RecoveryStore.HeldCountFor(actor) - before} vault={TreasuryStore.HasVaultForTest(g)}");
                 }
                 finally { Recovery.RecoveryStore.ClearUser(actor); TreasuryStore.PurgeOwnerForTest(g); }
+            });
+
+            Check("Identity: silver returned to a guild whose name a new guild took meanwhile is held, and the economy keeps running", () =>
+            {
+                string actor = NewUser("x"), founder = NewUser("f"), g = NewGuild();
+                bool wasDegraded = Maintenance.KmhMaintenanceGate.PersistenceDegraded;
+                try
+                {
+                    if (!GuildStore.CreateGuildAndJoinAsAdmin(founder, g, out string why)) return (false, "create: " + why);
+                    int before = Recovery.RecoveryStore.HeldCountFor(actor);
+                    bool returned = TreasuryStore.ReturnGuildSilver(g, 25, actor, "selftest refund", "selftest-return-" + Guid.NewGuid().ToString("N"), "an-earlier-incarnation");
+                    bool held = Recovery.RecoveryStore.HeldCountFor(actor) == before + 1 && TreasuryStore.GetGuildSilver(g) == 0;
+                    bool running = !Maintenance.KmhMaintenanceGate.PersistenceDegraded;
+                    return (returned && held && running, $"returned={returned} held={held} newGuildVault={TreasuryStore.GetGuildSilver(g)} economyRunning={running}");
+                }
+                finally
+                {
+                    Maintenance.KmhMaintenanceGate.SetPersistenceDegraded(wasDegraded);
+                    GuildStore.Leave(founder, out _);
+                    Recovery.RecoveryStore.ClearUser(actor); TreasuryStore.PurgeOwnerForTest(founder); TreasuryStore.PurgeOwnerForTest(g);
+                }
             });
 
             Check("Identity: an unsaved create publishes no identity, and an unsaved disband keeps the guild's own", () =>

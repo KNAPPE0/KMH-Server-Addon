@@ -31,9 +31,10 @@ namespace KMHServerAddon.Transactions
                 // Pruned before the index sees it; dropped rows' keys carry over so those operations stay un-repeatable.
                 long now = DateTime.UtcNow.Ticks;
                 var carried = new Dictionary<string, long>(s.SpentKeys ?? new Dictionary<string, long>(StringComparer.Ordinal), StringComparer.Ordinal);
-                foreach (KmhTransaction dropping in KmhTxPrune.SelectForPrune(s.Transactions, MaxFinishedKept))
+                List<KmhTransaction> doomed = KmhTxPrune.SelectForPrune(s.Transactions, MaxFinishedKept);
+                foreach (KmhTransaction dropping in doomed)
                     if (!string.IsNullOrEmpty(dropping.RequestKey)) carried[dropping.RequestKey] = now;
-                int dropped = KmhTxPrune.PruneFinished(s.Transactions, MaxFinishedKept);
+                int dropped = KmhTxPrune.Remove(s.Transactions, doomed);
                 if (dropped > 0)
                     Diagnostics.ServerLog.Info($"Transactions: pruned {dropped} settled transaction(s) beyond the newest {MaxFinishedKept}.");
                 _index.Load(s.Transactions, carried);
@@ -83,6 +84,21 @@ namespace KMHServerAddon.Transactions
         public static List<KmhTransaction> All()               { lock (_lock) return new List<KmhTransaction>(_index.All); }
         public static int Count                                { get { lock (_lock) return _index.Count; } }
 
+        // Value in flight is still value while an open row names it: silver and a def's units for either player.
+        internal static (long Silver, int Items) OwedToForTest(string a, string b, string def)
+        {
+            long silver = 0; int items = 0;
+            foreach (KmhTransaction t in Pending())
+            {
+                if (t.Player != a && t.Player != b && t.CounterPlayer != a && t.CounterPlayer != b) continue;
+                silver += t.EscrowSilver + t.CounterSilver;
+                foreach (KeyValuePair<string, int> kv in t.EscrowItems) if (Util.ItemKey.Matches(kv.Key, def, "", 0)) items += kv.Value;
+                foreach (KeyValuePair<string, int> kv in t.CounterItems) if (Util.ItemKey.Matches(kv.Key, def, "", 0)) items += kv.Value;
+                items += Items.KmhPayloadEscrow.TotalUnits(t.EscrowPayloads) + Items.KmhPayloadEscrow.TotalUnits(t.CounterPayloads);
+            }
+            return (silver, items);
+        }
+
         // Moves only the states that are safe to move and reports the rest, rather than guessing at escrowed value.
         public static void RecoverOnBoot() => RecoverPending(null);
 
@@ -130,6 +146,14 @@ namespace KMHServerAddon.Transactions
         // Ends a stuck row the way the stores' evidence says it ended, for every party it names.
         private static Outcome FinishOrUnwind(KmhTransaction t)
         {
+            // A deposit held through maintenance lands through its own handler, as the drain would have landed it.
+            if (t.TargetKind == TargetHeldDeposit)
+                switch (Features.Treasury.TreasuryHandler.LandHeldRow(t))
+                {
+                    case true:  return Outcome.StoreOwned;
+                    case false: return Outcome.Rejected;
+                    default:    return Outcome.NeedsRefund;
+                }
             // A store still holding the value this row names proves how the move ended; paying the row too pays twice.
             // A world delivery the quest recorded keeps what it credited; one it never recorded is refunded below.
             if (t.TargetKind == TargetWorldDelivery && Features.World.WorldStore.RecordedDelivery(t.Id, out int credited))
@@ -145,6 +169,14 @@ namespace KMHServerAddon.Transactions
             // A sale past its Delivered write names every leg it still owes, so it is finished, never refunded.
             if (t.TargetKind == TargetMarketBuy && t.State == KmhTxState.Delivered)
                 return Features.Marketplace.MarketplaceStore.CompletePurchase(t) ? Outcome.StoreOwned : Outcome.NeedsRefund;
+            // A sold lot gone from disk owes the taxes its row names, on the live settlement's keys, so they land once.
+            if (t.TargetKind == TargetAuction && t.HouseTax + t.GuildTax > 0 && !Features.Auctions.AuctionStore.Exists(t.TargetId))
+            {
+                new Features.Economy.SaleSplit { BuyerCharge = t.HouseTax + t.GuildTax, ServerTax = t.HouseTax, GuildTax = t.GuildTax,
+                                                 GuildName = t.TaxGuild, GuildIdentity = t.TaxGuildIdentity }
+                    .Settle(t.CounterPlayer, $"auction #{t.TargetId} sold", t.Id);
+                t.HouseTax = 0; t.GuildTax = 0;
+            }
             switch (StoreEvidence(t))
             {
                 case StoreFinding.OwnsGoods:  PayHouseFee(t); Settle(t); return Outcome.StoreOwned;
@@ -192,13 +224,18 @@ namespace KMHServerAddon.Transactions
             // A site change or a road project saved naming its row is what the charge bought; one never saved is refunded.
             if (t.TargetKind == TargetSitePurchase && Features.Sites.SiteStore.HoldsPurchase(t.Id)) return StoreFinding.OwnsGoods;
             if (t.TargetKind == TargetRoadStart && Features.Roadworks.RoadworksStore.HoldsStart(t.Id)) return StoreFinding.OwnsGoods;
+            // A buy whose charge failed put its units back in the listing; paying the seller as well would copy them.
+            if (t.Type == KmhTxType.Purchase && Features.Marketplace.MarketplaceStore.ReleasedBuy(t.Id)) return StoreFinding.StillHolds;
             if (t.TargetId <= 0) return StoreFinding.None;
             switch (t.TargetKind)
             {
                 case TargetListing:    return Features.Marketplace.MarketplaceStore.Exists(t.TargetId) ? StoreFinding.StillHolds : StoreFinding.None;
                 case TargetAuction:    return Features.Auctions.AuctionStore.Exists(t.TargetId) ? StoreFinding.StillHolds : StoreFinding.None;
-                // The displaced bidder still leading means the new bid never landed, so they are owed nothing.
-                case TargetAuctionBid: return Features.Auctions.AuctionStore.HighBidderIs(t.TargetId, t.CounterPlayer)
+                // The displaced bid still leading means the new one never landed. Matched by bid, not bidder: a player
+                // who raised their own bid still leads, and matching the name destroyed the bid they raised from.
+                case TargetAuctionBid: return (!string.IsNullOrEmpty(t.RefundOfId)
+                                                  ? Features.Auctions.AuctionStore.LeadTxIs(t.TargetId, t.RefundOfId)
+                                                  : Features.Auctions.AuctionStore.HighBidderIs(t.TargetId, t.CounterPlayer))
                                             ? StoreFinding.StillHolds : StoreFinding.None;
                 // A bid the auction saved as its lead is the auction's silver now; one it never saved is refunded.
                 case TargetAuctionLead: return Features.Auctions.AuctionStore.LeadTxIs(t.TargetId, t.Id)
@@ -212,6 +249,8 @@ namespace KMHServerAddon.Transactions
         internal const string TargetQuestPost = "quest-post", TargetMailSend = "mail-send", TargetWorldDelivery = "world-delivery";
         internal const string TargetMarketBuy = "market-buy";
         internal const string TargetSitePurchase = "site-purchase", TargetRoadStart = "road-start";
+        // Validating and holding no take marker, so an older build that cannot land it closes it without paying anything.
+        internal const string TargetHeldDeposit = "held-deposit";
 
         private static void AdoptDelivery(KmhTransaction t)
         {
@@ -357,13 +396,15 @@ namespace KMHServerAddon.Transactions
         // Rides the counterparty leg: the primary leg is gated on a vault debit, which a non-vault authority never makes.
         internal static KmhTransaction OpenReturn(string toPlayer, KmhTxType type, string summary, long targetId,
                                                   long silver, IDictionary<string, int> items,
-                                                  IEnumerable<Items.KmhThingPayload> payloads, string targetKind = "")
+                                                  IEnumerable<Items.KmhThingPayload> payloads, string targetKind = "",
+                                                  string refundOf = "")
         {
             if (string.IsNullOrEmpty(toPlayer)) return null;
             KmhTransaction t = KmhTransaction.Create(toPlayer, "marketplace", type, summary ?? "");
             t.Destination   = "personal_treasury";
             t.TargetId      = targetId;
             t.TargetKind    = targetKind ?? "";
+            t.RefundOfId    = refundOf ?? "";
             t.CounterPlayer = toPlayer;
             t.CounterSilver = silver < 0 ? 0 : silver;
             FillLeg(t.CounterItems, t.CounterPayloads, items, payloads);
@@ -393,7 +434,7 @@ namespace KMHServerAddon.Transactions
                 else FinishOrUnwind(t);
                 if (!KmhTxStateMachine.IsTerminal(t.State))
                 {
-                    ServerLog.Error($"Reset of '{player}': transaction {t.Id} with {(Eq(t.Player, player) ? t.CounterPlayer : t.Player)} "
+                    ServerLog.Error($"Reset of '{player}': transaction {t.Id} with {(Util.KmhSafe.Eq(t.Player, player) ? t.CounterPlayer : t.Player)} "
                                   + "could not be finished or returned yet - the reset waits for it.");
                     continue;
                 }
@@ -404,9 +445,7 @@ namespace KMHServerAddon.Transactions
         }
 
         private static bool HasOtherParty(KmhTransaction t)
-            => !string.IsNullOrEmpty(t.CounterPlayer) && !Eq(t.Player, t.CounterPlayer);
-
-        private static bool Eq(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+            => !string.IsNullOrEmpty(t.CounterPlayer) && !Util.KmhSafe.Eq(t.Player, t.CounterPlayer);
 
         public static int PendingCountFor(string player)
         {
@@ -417,8 +456,7 @@ namespace KMHServerAddon.Transactions
         }
 
         private static bool NamesPlayer(KmhTransaction t, string player)
-            => t != null && (string.Equals(t.Player, player, StringComparison.OrdinalIgnoreCase)
-                          || string.Equals(t.CounterPlayer, player, StringComparison.OrdinalIgnoreCase));
+            => t != null && (Util.KmhSafe.Eq(t.Player, player) || Util.KmhSafe.Eq(t.CounterPlayer, player));
 
         // Legs emptied as well as closed: a terminal row still naming goods is one bad iteration from paying them twice.
         internal static void Abort(KmhTransaction t)
@@ -504,10 +542,12 @@ namespace KMHServerAddon.Transactions
                 foreach (KeyValuePair<string, long> kv in _index.SpentKeys) state.SpentKeys[kv.Key] = kv.Value;
                 // Prunes the copy, not the live index: dropping rows from under a caller mid-session would surprise it.
                 long now = DateTime.UtcNow.Ticks;
-                foreach (KmhTransaction dropping in KmhTxPrune.SelectForPrune(state.Transactions, MaxFinishedKept))
+                List<KmhTransaction> doomed = KmhTxPrune.SelectForPrune(state.Transactions, MaxFinishedKept);
+                foreach (KmhTransaction dropping in doomed)
                     if (!string.IsNullOrEmpty(dropping.RequestKey)) state.SpentKeys[dropping.RequestKey] = now;
-                KmhTxPrune.PruneFinished(state.Transactions, MaxFinishedKept);
-                return JsonFileStore.Save(KmhDataPaths.TransactionLedgerFile, state);
+                KmhTxPrune.Remove(state.Transactions, doomed);
+                // Rewritten whole 2-5 times per trade, so it is written without indentation (27% fewer bytes); readers parse JSON either way.
+                return JsonFileStore.SaveCompact(KmhDataPaths.TransactionLedgerFile, state, JsonFileStore.NextSequence());
             }
             catch (Exception ex) { ServerLog.Warn($"Transaction ledger: save failed ({ex.Message})."); return false; }
         }

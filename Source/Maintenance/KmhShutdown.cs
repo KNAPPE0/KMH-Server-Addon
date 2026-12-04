@@ -1,4 +1,6 @@
 using System;
+using System.Runtime.InteropServices;
+using System.Threading;
 using KMHServerAddon.Diagnostics;
 
 namespace KMHServerAddon.Maintenance
@@ -6,34 +8,74 @@ namespace KMHServerAddon.Maintenance
     // Order matters: flushing stores while the scheduler still settles auctions writes half-settled state.
     internal static class KmhShutdown
     {
+        // Each of the three waits before the flush; the launcher's wait for this process is built on it.
+        internal const int StepWaitSeconds = 10;
+
         private static readonly object _lock = new object();
         private static bool _begun;
+        private static readonly ManualResetEventSlim _done = new ManualResetEventSlim();
+
+        // .NET 10 on Linux exits on these without raising ProcessExit.
+        internal static readonly PosixSignal[] StopSignals = { PosixSignal.SIGTERM, PosixSignal.SIGINT };
+        private static PosixSignalRegistration[] _signalHooks;   // held: a collected registration unhooks itself
 
         public static bool InProgress => _begun;
+        internal static int SignalHooksHeld => _signalHooks?.Length ?? 0;
 
         public static void Begin()
         {
+            bool first;
             lock (_lock)
             {
-                if (_begun) return;
+                first = !_begun;
                 _begun = true;
             }
+            // A second stop (two signals, or the exit after one) must not end the process under the first one's flush.
+            if (!first) { _done.Wait(TimeSpan.FromSeconds(60)); return; }
+            try { Flush(); }
+            finally { _done.Set(); }
+        }
 
+        public static void HookStopSignals(Action stop) => HookStopSignals(stop, OperatingSystem.IsWindows());
+
+        internal static void HookStopSignals(Action stop, bool windows)
+        {
+            if (windows) return;   // a Windows stop arrives as the launcher exiting, which already ends in ProcessExit
+            lock (_lock)
+                _signalHooks ??= Array.ConvertAll(StopSignals,
+                    s => PosixSignalRegistration.Create(s, ctx => OnStopSignal(ctx, stop, Environment.Exit)));
+        }
+
+        internal static void OnStopSignal(PosixSignalContext ctx, Action stop, Action<int> exit)
+        {
+            ctx.Cancel = true;
+            try { stop(); } catch { }
+            exit(0);
+        }
+
+        internal static int FlushesForTest;
+
+        private static void Flush()
+        {
+            Interlocked.Increment(ref FlushesForTest);
             // Admin and recovery stay privileged so the steps below are not gated against themselves.
             KmhMaintenanceGate.Enter(KmhMaintenanceReason.Shutdown);
 
-            if (!KmhScheduler.StopAndDrain(TimeSpan.FromSeconds(10)))
-                ServerLog.Warn("Shutdown: a scheduler job was still running after 10s - flushing anyway.");
+            if (!KmhScheduler.StopAndDrain(TimeSpan.FromSeconds(StepWaitSeconds)))
+                ServerLog.Warn($"Shutdown: a scheduler job was still running after {StepWaitSeconds}s - flushing anyway.");
+
+            // Approved deposits held through maintenance, whose goods already left a colony.
+            Features.Treasury.TreasuryHandler.LandHeld();
 
             // The gate stops new moves; one admitted before it may be between its writes and must finish first.
-            if (!KmhValueOps.WaitForIdle(TimeSpan.FromSeconds(10)))
-                ServerLog.Warn($"Shutdown: {KmhValueOps.InFlight} value move(s) still running after 10s - flushing anyway.");
+            if (!KmhValueOps.WaitForIdle(TimeSpan.FromSeconds(StepWaitSeconds)))
+                ServerLog.Warn($"Shutdown: {KmhValueOps.InFlight} value move(s) still running after {StepWaitSeconds}s - flushing anyway.");
 
             // Before the config flush below, or a heartbeat in flight can persist a sequence after it.
             try
             {
-                if (!Features.Global.KmhGlobalService.StopAndWait(TimeSpan.FromSeconds(10)))
-                    ServerLog.Warn("Shutdown: a Global heartbeat was still in flight after 10s - flushing anyway.");
+                if (!Features.Global.KmhGlobalService.StopAndWait(TimeSpan.FromSeconds(StepWaitSeconds)))
+                    ServerLog.Warn($"Shutdown: a Global heartbeat was still in flight after {StepWaitSeconds}s - flushing anyway.");
             }
             catch (Exception ex) { ServerLog.Warn($"Shutdown: Global heartbeat stop failed: {ex.Message}"); }
 
@@ -71,9 +113,20 @@ namespace KMHServerAddon.Maintenance
             {
                 if (!_begun) return;
                 _begun = false;
+                _done.Reset();
             }
             KmhMaintenanceGate.Release();
             KmhScheduler.UnparkForTest();
+        }
+
+        internal static void UnhookStopSignalsForTest()
+        {
+            lock (_lock)
+            {
+                if (_signalHooks == null) return;
+                foreach (PosixSignalRegistration h in _signalHooks) h.Dispose();
+                _signalHooks = null;
+            }
         }
     }
 }

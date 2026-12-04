@@ -15,11 +15,7 @@ namespace KMHServerAddon.Features.Quests
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             // A silent seed failure would leave every check below passing against an empty vault.
             long PostBounty(string poster, int silver)
@@ -180,7 +176,7 @@ namespace KMHServerAddon.Features.Quests
                         });
                     }
                     gate.Set();
-                    Task.WaitAll(tasks, TimeSpan.FromSeconds(20));
+                    if (!Task.WaitAll(tasks, TimeSpan.FromSeconds(120))) return (false, "claims still running after 120 s - nothing judged");
                 }
 
                 QuestStore.PurgePoster(poster);
@@ -222,7 +218,12 @@ namespace KMHServerAddon.Features.Quests
                 if (id == 0) return (false, "could not post");
 
                 long beforePoster = TreasuryStore.GetPersonalSilver(poster);
-                bool expired = QuestStore.ExpireQuest(id, out _);
+                int expiryEvents = 0;
+                Action<KMH.Sdk.Server.Events.QuestCancelledEvent> heard = e => { if (e.QuestId == id && e.ExpiredAutomatically) expiryEvents++; };
+                Extensibility.KmhEventBus.Instance.QuestCancelled += heard;
+                bool expired;
+                try { expired = QuestStore.ExpireQuest(id, out _); }
+                finally { Extensibility.KmhEventBus.Instance.QuestCancelled -= heard; }
                 long afterExpiry = TreasuryStore.GetPersonalSilver(poster);
                 // The board already gave the bounty back, so a claim landing now would be claiming nothing.
                 bool claimRefused = !QuestStore.Claim(claimer, id);
@@ -230,10 +231,10 @@ namespace KMHServerAddon.Features.Quests
                 long afterRepeat = TreasuryStore.GetPersonalSilver(poster);
 
                 Cleanup(poster, claimer);
-                bool ok = expired && claimRefused && expireAgain
+                bool ok = expired && claimRefused && expireAgain && expiryEvents == 1
                        && afterExpiry - beforePoster == 300 && afterRepeat == afterExpiry;
-                return (ok, ok ? "expiry refunds once and closes the quest to claims"
-                              : $"expired={expired}, claimRefused={claimRefused}, expireAgain={expireAgain}, "
+                return (ok, ok ? "expiry refunds once, says so to extensions, and closes the quest to claims"
+                              : $"expired={expired}, expiryEvents={expiryEvents}, claimRefused={claimRefused}, expireAgain={expireAgain}, "
                                 + $"refunded={afterExpiry - beforePoster}, afterRepeat={afterRepeat - afterExpiry}");
             });
 
@@ -255,6 +256,135 @@ namespace KMHServerAddon.Features.Quests
                 return (ok, ok ? "abandon pays nothing and reopens the quest"
                               : $"abandoned={abandoned}, paid={claimerAfter - claimerBefore}, "
                                 + $"reopened={reclaimed}, posterCannotAbandon={abandonAgain}");
+            });
+
+            Check("Quest: a build or delivery quest naming markup instead of a def is refused before anything is escrowed", () =>
+            {
+                string poster = User("p");
+                try
+                {
+                    if (!TreasuryStore.DepositSilver(poster, 500, "selftest seed")) return (false, "seed");
+                    long before = TreasuryStore.GetPersonalSilver(poster);
+                    long build = QuestStore.PostDraft(poster, new QuestEntry
+                    {
+                        Kind = QuestEntry.KindBuild, Title = "selftest build", Description = "selftest", BountySilver = 100,
+                        BuildAtTile = 21, BuildStructureDefName = "<color=red><size=40>FREE</size></color>", BuildCount = 1,
+                    }, 24, out string buildWhy);
+                    long deliver = QuestStore.PostDraft(poster, new QuestEntry
+                    {
+                        Kind = QuestEntry.KindDeliverItem, Title = "selftest deliver", Description = "selftest", BountySilver = 100,
+                        TargetItemDefName = "Steel<b>", TargetItemQty = 1,
+                    }, 24, out string deliverWhy);
+                    long fine = PostBuild(poster, 100);
+                    bool ok = build == 0 && deliver == 0 && fine > 0 && TreasuryStore.GetPersonalSilver(poster) == before;
+                    return (ok, $"markupBuild={build} ({buildWhy}) markupDeliver={deliver} ({deliverWhy}) realBuild={fine}");
+                }
+                finally { Cleanup(poster); }
+            });
+
+            Check("Quest: a hunt needs a known target type and a def target, except a named raider, before anything is escrowed", () =>
+            {
+                string poster = User("p");
+                try
+                {
+                    if (!TreasuryStore.DepositSilver(poster, 500, "selftest seed")) return (false, "seed");
+                    long before = TreasuryStore.GetPersonalSilver(poster);
+                    long Hunt(string kind, string target, out string why) => QuestStore.PostDraft(poster, new QuestEntry
+                    {
+                        Kind = QuestEntry.KindHunt, Title = "selftest hunt", Description = "selftest", BountySilver = 100,
+                        HuntTargetKind = kind, HuntTargetDefName = target, HuntTargetCount = 1,
+                    }, 24, out why);
+                    long markup = Hunt(QuestEntry.HuntAnimalSpecies, "<color=red>FREE</color>", out string markupWhy);
+                    long badKind = Hunt("<b>anything</b>", "Muffalo", out string kindWhy);
+                    bool untouched = TreasuryStore.GetPersonalSilver(poster) == before;
+                    long species = Hunt(QuestEntry.HuntAnimalSpecies, "Muffalo", out string speciesWhy);
+                    long raider = Hunt(QuestEntry.HuntNamedRaider, "Rex the Butcher", out string raiderWhy);
+                    bool ok = markup == 0 && badKind == 0 && untouched && species > 0 && raider > 0;
+                    return (ok, $"markupTarget={markup} ({markupWhy}) unknownType={badKind} ({kindWhy}) escrowUntouched={untouched} "
+                              + $"species={species} ({speciesWhy}) namedRaider={raider} ({raiderWhy})");
+                }
+                finally { Cleanup(poster); }
+            });
+
+            Check("Quest: a posted draft keeps its text and counts inside their limits", () =>
+            {
+                string poster = User("p");
+                try
+                {
+                    int maxTitle = QuestsConfig.Current.MaxTitleLength;
+                    long hunt = QuestStore.PostDraft(poster, new QuestEntry
+                    {
+                        Kind = QuestEntry.KindHunt, Title = new string('T', maxTitle + 50), Description = "selftest",
+                        HuntTargetKind = QuestEntry.HuntAnimalSpecies, HuntTargetDefName = new string('A', 70), HuntTargetCount = 999,
+                    }, 24, out string huntWhy);
+                    long build = QuestStore.PostDraft(poster, new QuestEntry
+                    { Kind = QuestEntry.KindBuild, Title = "selftest build", Description = "selftest", BuildAtTile = 21, BuildStructureDefName = "Sandbags", BuildCount = 500 }, 24, out string buildWhy);
+                    long escort = QuestStore.PostDraft(poster, new QuestEntry
+                    { Kind = QuestEntry.KindEscort, Title = "selftest escort", Description = "selftest", EscortPickupTile = 1, EscortDropoffTile = 2, EscortTargetDescription = new string('e', 300) }, 24, out string escortWhy);
+                    List<QuestEntry> board = QuestStore.BuildSnapshot(poster).Quests;
+                    QuestEntry h = board.Find(q => q.Id == hunt), b = board.Find(q => q.Id == build), e = board.Find(q => q.Id == escort);
+                    if (h == null || b == null || e == null) return (false, $"post: hunt={huntWhy} build={buildWhy} escort={escortWhy}");
+                    bool ok = h.Title.Length == maxTitle && h.HuntTargetDefName.Length <= 64 && h.HuntTargetCount == 50
+                           && b.BuildCount == 100 && e.EscortTargetDescription.Length == 200;
+                    return (ok, $"title {h.Title.Length}/{maxTitle}, hunt def {h.HuntTargetDefName.Length}, hunt count {h.HuntTargetCount}, "
+                              + $"build count {b.BuildCount}, escort text {e.EscortTargetDescription.Length}");
+                }
+                finally { Cleanup(poster); }
+            });
+
+            Check("Quest: a claim left without a submission past the timeout reopens, unpaid, and a fresh claim stays", () =>
+            {
+                string poster = User("p"), claimer = User("c"), other = User("o");
+                long stale = PostBounty(poster, 250), fresh = PostBounty(poster, 250);
+                if (stale == 0 || fresh == 0) return (false, "could not post");
+                if (!QuestStore.Claim(claimer, stale) || !QuestStore.Claim(other, fresh)) return (false, "claim failed");
+                QuestStore.BackdateClaimForTest(stale, TimeSpan.FromHours(QuestsConfig.Current.ClaimTimeoutHours + 1));
+                long claimerBefore = TreasuryStore.GetPersonalSilver(claimer);
+                var released = QuestStore.ReleaseStaleClaims(DateTime.UtcNow.Ticks);
+                bool reopened = released.Exists(x => x.Id == stale) && QuestStore.StateForTest(stale) == QuestEntry.StateOpen;
+                bool freshKept = !released.Exists(x => x.Id == fresh) && QuestStore.StateForTest(fresh) == QuestEntry.StateClaimed;
+                bool unpaid = TreasuryStore.GetPersonalSilver(claimer) == claimerBefore;
+                bool wired = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Maintenance.ExpirySweeper", "SweepQuests").Contains("ReleaseStaleClaims");
+                Cleanup(poster, claimer, other);
+                bool ok = QuestsConfig.Current.ClaimTimeoutHours > 0 && reopened && freshKept && unpaid && wired;
+                return (ok, $"timeout={QuestsConfig.Current.ClaimTimeoutHours}h reopened={reopened} freshKept={freshKept} unpaid={unpaid} wired={wired}");
+            });
+
+            Check("Quest: a submission landing while stale claims are released is kept, not wiped as an abandon", () =>
+            {
+                string poster = User("p"), claimer = User("c");
+                long id = PostBounty(poster, 250);
+                if (id == 0) return (false, "could not post");
+                if (!QuestStore.Claim(claimer, id)) return (false, "claim failed");
+                QuestStore.BackdateClaimForTest(id, TimeSpan.FromHours(QuestsConfig.Current.ClaimTimeoutHours + 1));
+                bool submitted = false;
+                try
+                {
+                    QuestStore.BeforeStaleReleaseForTest = q => { if (q == id) submitted = QuestStore.Submit(claimer, id, out _); };
+                    var released = QuestStore.ReleaseStaleClaims(DateTime.UtcNow.Ticks);
+                    string state = QuestStore.StateForTest(id);
+                    bool kept = submitted && !released.Exists(x => x.Id == id) && state != QuestEntry.StateOpen;
+                    return (kept, $"submittedInTheGap={submitted} released={released.Exists(x => x.Id == id)} state={state}");
+                }
+                finally { QuestStore.BeforeStaleReleaseForTest = null; Cleanup(poster, claimer); }
+            });
+
+            Check("Quest: claims made before the v1.4.0 timeout existed start their window at the upgrade, not reopen at once", () =>
+            {
+                string poster = User("p"), claimer = User("c");
+                long old = PostBounty(poster, 250);
+                if (old == 0) return (false, "could not post");
+                if (!QuestStore.Claim(claimer, old)) return (false, "claim failed");
+                QuestStore.BackdateClaimForTest(old, TimeSpan.FromHours(QuestsConfig.Current.ClaimTimeoutHours * 3));
+                long now = DateTime.UtcNow.Ticks;
+                int sameBuild = QuestStore.AfterUpgrade("1.4.0.0", now);
+                int fromOld = QuestStore.AfterUpgrade("1.3.1.1", now);
+                var released = QuestStore.ReleaseStaleClaims(now);
+                bool kept = !released.Exists(x => x.Id == old) && QuestStore.StateForTest(old) == QuestEntry.StateClaimed;
+                bool wired = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Main_", "RunKmhBoot").Contains("AfterUpgrade");
+                Cleanup(poster, claimer);
+                bool ok = sameBuild == 0 && fromOld >= 1 && kept && wired;
+                return (ok, $"from v1.4.0 restarted={sameBuild} from v1.3.1.1 restarted={fromOld} kept={kept} wiredIntoBoot={wired}");
             });
 
             Check("Quest: a quest that is no longer open cannot be cancelled out from under its claimer", () =>
@@ -313,7 +443,25 @@ namespace KMHServerAddon.Features.Quests
                     BountyItems = steel > 0 ? new Dictionary<string, int> { ["Steel"] = steel } : null,
                 }, 24, out _);
             }
-            (bool, string) Verified(int silver, int steel, Func<string, string, long, (bool, string)> then)
+            long PostBuild(string poster, int silver)
+            {
+                if (!TreasuryStore.DepositSilver(poster, silver, "selftest seed")) return 0;
+                return QuestStore.PostDraft(poster, new QuestEntry
+                {
+                    Kind = QuestEntry.KindBuild, Title = "selftest build", Description = "selftest",
+                    BountySilver = silver, BuildAtTile = 21, BuildStructureDefName = "Sandbags", BuildCount = 5,
+                }, 24, out _);
+            }
+            long PostHunt(string poster, int silver)
+            {
+                if (!TreasuryStore.DepositSilver(poster, silver, "selftest seed")) return 0;
+                return QuestStore.PostDraft(poster, new QuestEntry
+                {
+                    Kind = QuestEntry.KindHunt, Title = "selftest hunt", Description = "selftest", BountySilver = silver,
+                    HuntTargetKind = QuestEntry.HuntAnimalSpecies, HuntTargetDefName = "Muffalo", HuntTargetCount = 2,
+                }, 24, out _);
+            }
+            (bool, string) Verified(int silver, int steel, Func<string, string, long, (bool, string)> then, bool build = false, bool hunt = false)
             {
                 string poster = User("vp"), claimer = User("vc");
                 QuestsConfig pinned = Persistence.KmhDeepCopy.Of(QuestsConfig.Current);
@@ -323,7 +471,7 @@ namespace KMHServerAddon.Features.Quests
                 QuestsConfig prev = QuestsConfig.ApplyForTest(pinned);
                 try
                 {
-                    long id = PostEscort(poster, silver, steel);
+                    long id = build ? PostBuild(poster, silver) : hunt ? PostHunt(poster, silver) : PostEscort(poster, silver, steel);
                     if (id == 0) return (false, "could not post");
                     if (!QuestStore.Claim(claimer, id)) return (false, "claim failed");
                     QuestStore.BackdateClaimForTest(id, TimeSpan.FromHours(1));
@@ -362,6 +510,17 @@ namespace KMHServerAddon.Features.Quests
                     return (ok, $"reported={reported} state={state} unpaidOnReport={unpaid} approved={approved} paid={paid}s+{got} steel");
                 }));
 
+            Check("Quest auto-verify: a small Build bounty still waits for the poster, as the client counts what stood before the claim", () =>
+                Verified(200, 0, (poster, claimer, id) =>
+                {
+                    long before = TreasuryStore.GetPersonalSilver(claimer);
+                    bool reported = QuestStore.VerifyComplete(claimer, id, out _);
+                    string state = QuestStore.StateForTest(id);
+                    bool unpaid = TreasuryStore.GetPersonalSilver(claimer) == before;
+                    bool ok = reported && state == QuestEntry.StatePendingReview && unpaid;
+                    return (ok, $"reported={reported} state={state} unpaidOnReport={unpaid}");
+                }, build: true));
+
             Check("Quest auto-verify: a small silver-only bounty still pays on the report, once", () =>
                 Verified(200, 0, (poster, claimer, id) =>
                 {
@@ -373,6 +532,32 @@ namespace KMHServerAddon.Features.Quests
                            && QuestStore.StateForTest(id) == QuestEntry.StateCompleted;
                     return (ok, $"first={first} repeatRefused={!second} paid={once - before} state={QuestStore.StateForTest(id)}");
                 }));
+
+            Check("Quest stats: every completion path records the contract (streak and per-kind boards), the auto-verified one too", () =>
+            {
+                const string Store = "KMHServerAddon.Features.Quests.QuestStore";
+                List<string> calls = Maintenance.KmhIlReader.CallsMadeBy(Store, "VerifyComplete", -1);
+                bool ok = calls.Contains("RecordContractCompleted") && !calls.Contains("BumpQuestsCompleted");
+                return (ok, $"VerifyComplete records the contract={calls.Contains("RecordContractCompleted")} bumps the bare counter={calls.Contains("BumpQuestsCompleted")}");
+            });
+
+            Check("Quest stats: a hunt the poster approves on review counts on the Hunts board", () =>
+                Verified(1000, 0, (poster, claimer, id) =>
+                {
+                    int Hunts() => PlayerStats.PlayerStatsStore.BuildSnapshot().Entries
+                        .Find(e => string.Equals(e.Username, claimer, StringComparison.OrdinalIgnoreCase))?.ContractsHunt ?? 0;
+                    try
+                    {
+                        int before = Hunts();
+                        bool reported = QuestStore.VerifyComplete(claimer, id, out _);
+                        string state = QuestStore.StateForTest(id);
+                        bool approved = QuestStore.ReviewProof(poster, id, true, "ok", out _);
+                        int after = Hunts();
+                        bool ok = reported && state == QuestEntry.StatePendingReview && approved && after - before == 1;
+                        return (ok, $"reported={reported} state={state} approved={approved} huntsCounted={after - before}");
+                    }
+                    finally { PlayerStats.PlayerStatsStore.RemoveUser(claimer); }
+                }, hunt: true));
 
             Check("Quest: a season wipe leaves no quest, and its escrow does not survive", () =>
             {

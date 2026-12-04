@@ -108,7 +108,10 @@ namespace KMHServerAddon.AdminCommands
         private static void OrphansCmd(string[] args, string actorName, Action<string> reply)
         {
             string sub = LowerArg1(args);
-            using (Maintenance.KmhValueOps.Scope op = sub == "" ? null : Maintenance.KmhValueOps.Begin(Maintenance.KmhIngress.Admin, out _))
+            // With guilds not yet loaded every guild vault looks orphaned, so a hand-on is refused, not run on half the data.
+            Maintenance.KmhValueOps.Scope op = null;
+            if (sub != "" && (op = Maintenance.KmhValueOps.Begin(Maintenance.KmhIngress.Admin, out string refusal)) == null) { reply(refusal); return; }
+            using (op)
             {
                 if (sub == "rebind-site")
                 {
@@ -156,13 +159,29 @@ namespace KMHServerAddon.AdminCommands
         {
             "give-silver", "drain-house", "treasury-reset", "cancel", "quest", "recover", "purge", "wipe-economy",
             "reset-player-economy", "wipe-player", "reset-cleanup", "remove-player-guilds", "freeze",
+            "event", "worldquest", "wq",
         };
+
+        // Normalised as FireEvent does, or a name padded with a non-ASCII space skips the gate yet still fires.
+        internal static bool EventMintsValue(string type)
+        {
+            type = (type ?? "").Trim().ToLowerInvariant();
+            return type == Features.World.Dto.WorldEventDto.HouseStipend || type == Features.World.Dto.WorldEventDto.BountyTarget;
+        }
+
+        internal static bool CountsAsValueOpForTest(string sub) => CountedAdminCommands.Contains(sub);
 
         public static void Dispatch(string[] args, bool isAdmin, string actorName, Action<string> reply,
                                     bool fromConsole = false)
         {
             string sub = args != null && args.Length > 0 ? args[0].ToLowerInvariant() : "help";
-            using (CountedAdminCommands.Contains(sub) ? Maintenance.KmhValueOps.Begin(Maintenance.KmhIngress.Admin, out _) : null)
+            bool counted = CountedAdminCommands.Contains(sub);
+            // A start that died while loading leaves empty stores, and a value move saves one over its file.
+            if (counted && !Maintenance.KmhAdmission.AllowsValueMutation(Maintenance.KmhIngress.Admin, out string refusal)) { reply(refusal); return; }
+            // Refused, not run uncounted: an uncounted move would land half in a backup's copy.
+            Maintenance.KmhValueOps.Scope op = null;
+            if (counted && (op = Maintenance.KmhValueOps.Begin(Maintenance.KmhIngress.Admin, out string busy)) == null) { reply(busy); return; }
+            using (op)
                 DispatchCommand(sub, args, isAdmin, actorName, reply, fromConsole);
         }
 
@@ -203,10 +222,11 @@ namespace KMHServerAddon.AdminCommands
                 case "cancel":         Admin(isAdmin, "cancel",  reply, () => CancelCmd(args, reply));    break;
                 // Approving pays a poster's escrow to the claimer, who may be the admin's own alt; rejecting and refunding return it.
                 case "quest":          Admin(isAdmin, "quest",   reply, () => { if (LowerArg1(args) != "approve" || OwnerOrConsole(actorName, fromConsole, "Approving another player's bounty", reply)) QuestSettleCmd(args, actorName, reply); }); break;
-                case "recover":        Admin(isAdmin, "recover", reply, () => { if (LowerArg1(args) != "drop" || OwnerOrConsole(actorName, fromConsole, "Giving held value to another player", reply)) KmhRecoveryCommands.Run(args, reply); }); break;
+                // A refund prices held goods from the owner's pin, so it and the pin are the owner's call together.
+                case "recover":        Admin(isAdmin, "recover", reply, () => { string s = LowerArg1(args); if ((s != "drop" && s != "refund") || OwnerOrConsole(actorName, fromConsole, "Giving held value to another player", reply)) KmhRecoveryCommands.Run(args, reply); }); break;
                 case "validate":       Admin(isAdmin, "validate", reply, () => KmhValidateCommands.Run(args, reply)); break;
                 case "support-bundle": Admin(isAdmin, "support-bundle", reply, () => Maintenance.KmhSupportBundle.Create(reply)); break;
-                case "reports":        Admin(isAdmin, "reports", reply, () => KmhReportCommands.Run(args, reply)); break;
+                case "reports":        Admin(isAdmin, "reports", reply, () => { if (!KmhReportCommands.SendsOffServer(args) || OwnerOrConsole(actorName, fromConsole, "Sending player reports to Colony Nexus Global", reply)) KmhReportCommands.Run(args, reply, actorName); }); break;
                 case "perf":           Admin(isAdmin, "perf",    reply, () => KmhPerfCommand.Run(reply)); break;
                 case "ledger":         Admin(isAdmin, "ledger",  reply, () => Ledger(args, reply));       break;
                 case "leaderboard":    Admin(isAdmin, "leaderboard", reply, () => KmhLeaderboardCommand.Run(args, reply)); break;
@@ -220,7 +240,8 @@ namespace KMHServerAddon.AdminCommands
                 case "migrationreport": Admin(isAdmin, "migration-report", reply, () => { foreach (string l in Maintenance.KmhMigrationReport.ReadLatest()) reply(l); }); break;
                 case "maintenance":    Admin(isAdmin, "maintenance", reply, () => MaintenanceCmd(args, reply)); break;
                 case "contributions":  Admin(isAdmin, "contributions", reply, () => ContributionsCmd(args, reply)); break;
-                case "catalog":        Admin(isAdmin, "catalog", reply, () => CatalogCmd(args, reply)); break;
+                case "catalog":        Admin(isAdmin, "catalog", reply, () => { if (args.Length < 3 || OwnerOrConsole(actorName, fromConsole, "Pinning an item's trusted value", reply)) CatalogCmd(args, actorName, reply); }); break;
+                case "treasury-store": Admin(isAdmin, "treasury-store", reply, () => TreasuryStoreCmd(args, actorName, fromConsole, reply)); break;
                 case "transport-test":
                 case "transporttest":  Admin(isAdmin, "transport-test", reply, () => Maintenance.KmhTransportSecurityTest.Run(reply)); break;
                 case "rebuild-standings": Admin(isAdmin, "rebuild-standings", reply, () => RebuildStandings(reply)); break;
@@ -247,12 +268,15 @@ namespace KMHServerAddon.AdminCommands
                 case "give-silver":    Admin(isAdmin, "give-silver",    reply, () => { if (OwnerOrConsole(actorName, fromConsole, "Granting silver", reply)) GiveSilver(args, actorName, reply); });  break;
                 case "treasury-reset": Admin(isAdmin, "treasury-reset", reply, () => TreasuryReset(args, actorName, fromConsole, reply)); break;
                 case "reload-discord": Admin(isAdmin, "reload-discord", reply, () => ReloadDiscord(actorName, reply));     break;
+                case "discord":        Admin(isAdmin, "discord",        reply, () => Features.Discord.DiscordHealth.TestCommand(args, reply)); break;
+                case "links":          Admin(isAdmin, "links",          reply, () => Features.LinkedAccounts.DiscordIdentity.LinksCommand(args, reply)); break;
                 case "reload-economy": Admin(isAdmin, "reload-economy", reply, () => ReloadEconomy(reply));                break;
                 case "reload-world":   Admin(isAdmin, "reload-world",   reply, () => ReloadWorld(reply));                  break;
                 case "reload-features": Admin(isAdmin, "reload-features", reply, () => ReloadFeatures(reply));             break;
                 case "drain-house":    Admin(isAdmin, "drain-house",    reply, () => { if (OwnerOrConsole(actorName, fromConsole, "Draining the house pool", reply)) DrainHouse(args, reply); }); break;
                 case "enforce":        Enforce(args, isAdmin, reply);          break;
-                case "event":          Admin(isAdmin, "event",          reply, () => EventCmd(args, actorName, reply));    break;
+                // A stipend pays every online vault and a bounty mints its pot, so both are owner-only like give-silver.
+                case "event":          Admin(isAdmin, "event",          reply, () => { if (!EventMintsValue(LowerArg1(args)) || OwnerOrConsole(actorName, fromConsole, "Firing a stipend or bounty event", reply)) EventCmd(args, actorName, reply); }); break;
                 case "worldquest":
                 // A new quest's reward is minted past the house pool, and a credited delivery pays for goods never handed in.
                 case "wq":             Admin(isAdmin, "worldquest",     reply, () => { string s = LowerArg1(args); if (s == "" || s == "help" || s == "list" || s == "end" || OwnerOrConsole(actorName, fromConsole, "Creating or crediting a world quest", reply)) WorldQuestCmd(args, actorName, reply); }); break;
@@ -422,12 +446,12 @@ namespace KMHServerAddon.AdminCommands
 
         private static void Backup(string[] args, Action<string> reply)
         {
-            Maintenance.KmhDataFlush.FlushAll();
-            string reason = args != null && args.Length > 1 ? string.Join("-", args[1..]) : "manual";
+            // TryCreate flushes every store itself, under the backup's gate; a flush here only wrote everything twice.
+            // Always "manual-...", so typed text cannot file this copy under another kind's retention.
+            string reason = Persistence.KmhDataBackup.ManualReason + (args != null && args.Length > 1 ? "-" + string.Join("-", args[1..]) : "");
             if (Persistence.KmhDataBackup.TryCreate(reason, out string dir, out string err))
             {
-                int pruned = Persistence.KmhDataBackup.Prune(Maintenance.MaintenanceConfig.Current.BackupRetention);
-                reply($"Backup created: {System.IO.Path.GetFileName(dir)}" + (pruned > 0 ? $" ({pruned} old pruned)" : ""));
+                reply($"Backup created: {System.IO.Path.GetFileName(dir)}");
                 reply($"Location: {Persistence.KmhDataPaths.BackupRoot}");
                 ServerLog.Info($"kmh backup: {dir}");
             }
@@ -580,7 +604,8 @@ namespace KMHServerAddon.AdminCommands
                     break;
                 case "treasury":
                     reply($"=== Treasury === house pool {Util.SilverFmt.Format(Features.Marketplace.MarketplaceStore.HousePoolBalance())}, " +
-                          $"server reported wealth {Util.SilverFmt.Format(Features.PlayerStats.PlayerStatsStore.TotalReportedWealth())}.");
+                          $"server reported wealth {Util.SilverFmt.Format(Features.PlayerStats.PlayerStatsStore.TotalReportedWealth())}, "
+                          + Features.Treasury.TreasuryStore.SavedGearLine() + ".");
                     break;
                 case "standings":
                     reply($"=== Standings === {Features.PlayerStats.PlayerStatsStore.DiagLine()}");
@@ -710,11 +735,9 @@ namespace KMHServerAddon.AdminCommands
             {
                 if (args.Length < 5) { reply("Usage: kmh policy set <system> <key> <value>"); return; }
                 if (Policy.KmhPolicyStore.Set(args[2], args[3], args[4], out string err))
-                {
-                    Policy.KmhPolicyStore.SaveToDisk();
-                    reply($"Stored {args[2]}.{args[3]} = {args[4]} - recorded only, not yet enforced. "
-                        + "The live economy uses Config/Economy.json.");
-                }
+                    reply(Policy.KmhPolicyStore.SaveToDisk()
+                        ? $"Stored {args[2]}.{args[3]} = {args[4]} - recorded only, not yet enforced. The live economy uses Config/Economy.json."
+                        : $"Set {args[2]}.{args[3]} = {args[4]} for this run, but Policies.json could not be written - it is lost on restart.");
                 else reply($"Could not set: {err}");
                 return;
             }
@@ -722,7 +745,7 @@ namespace KMHServerAddon.AdminCommands
             {
                 if (args.Length < 3) { reply("Usage: kmh policy reset <system> [key]"); return; }
                 bool done = args.Length >= 4 ? Policy.KmhPolicyStore.Clear(args[2], args[3]) : Policy.KmhPolicyStore.ClearSystem(args[2]);
-                if (done) { Policy.KmhPolicyStore.SaveToDisk(); reply("Override cleared."); }
+                if (done) reply(Policy.KmhPolicyStore.SaveToDisk() ? "Override cleared." : "Override cleared for this run, but Policies.json could not be written - it comes back on restart.");
                 else reply("No matching override.");
                 return;
             }
@@ -742,21 +765,33 @@ namespace KMHServerAddon.AdminCommands
                     : $"No 'maintenance on' to release ({Maintenance.KmhMaintenanceGate.Describe()}) - a reset, restore or backup holding it lets go when it finishes.");
                 return;
             }
-            reply(Maintenance.KmhMaintenanceGate.Describe());
+            int held = Features.Treasury.TreasuryHandler.ParkedDeposits;
+            reply(Maintenance.KmhMaintenanceGate.Describe() + (held > 0
+                ? $" {held} deposit(s) held until it ends: a stop lands them, and after a crash they land when the server starts again." : ""));
         }
 
-        private static void CatalogCmd(string[] args, Action<string> reply)
+        private static void CatalogCmd(string[] args, string actorName, Action<string> reply)
         {
             string def = Arg1(args);
             if (def.Length == 0) { reply("Usage: kmh catalog <def> [value|unpin]"); return; }
 
             if (args.Length >= 3)
             {
+                (long was, bool wasPinned) = Features.ItemLabels.ItemLabelCache.ValueInfo(def);
                 if (string.Equals(args[2], "unpin", StringComparison.OrdinalIgnoreCase))
-                { Features.ItemLabels.ItemLabelCache.OwnerSetValue(def, 0); reply($"{def}: unpinned (reverts to client-vouched)."); return; }
-                if (long.TryParse(args[2], out long v) && v > 0)
-                { Features.ItemLabels.ItemLabelCache.OwnerSetValue(def, v); reply($"{def}: pinned to {Util.SilverFmt.Format(v)} (client pushes ignored)."); return; }
-                reply("Value must be a positive number, or 'unpin'."); return;
+                {
+                    if (!Features.ItemLabels.ItemLabelCache.OwnerSetValue(def, 0)) { reply(CatalogNotSaved(def)); return; }
+                    ServerLog.Warn($"catalog: {actorName} unpinned {def} (was {was}{(wasPinned ? " pinned" : "")}).");
+                    reply($"{def}: unpinned (reverts to client-vouched)."); return;
+                }
+                // Same ceiling as a client's value, so a pin cannot price one item past what any vault holds.
+                if (long.TryParse(args[2], out long v) && v > 0 && v <= Features.ItemLabels.ItemLabelCache.MaxClientValue)
+                {
+                    if (!Features.ItemLabels.ItemLabelCache.OwnerSetValue(def, v)) { reply(CatalogNotSaved(def)); return; }
+                    ServerLog.Warn($"catalog: {actorName} pinned {def} to {v} (was {was}{(wasPinned ? " pinned" : "")}).");
+                    reply($"{def}: pinned to {Util.SilverFmt.Format(v)} (client pushes ignored)."); return;
+                }
+                reply($"Value must be a number from 1 to {Util.SilverFmt.Format(Features.ItemLabels.ItemLabelCache.MaxClientValue)}, or 'unpin'."); return;
             }
 
             (long value, bool pinned) = Features.ItemLabels.ItemLabelCache.ValueInfo(def);
@@ -764,6 +799,9 @@ namespace KMHServerAddon.AdminCommands
                 ? $"{def}: {Util.SilverFmt.Format(value)}{(pinned ? " (owner-pinned)" : " (client-vouched)")}"
                 : $"{def}: no trusted value recorded yet.");
         }
+
+        private static string CatalogNotSaved(string def)
+            => $"{def}: NOT changed - ItemLabels.json could not be written (see the log). Fix KMH-Data, then try again.";
 
         private static void ContributionsCmd(string[] args, Action<string> reply)
         {
@@ -858,11 +896,18 @@ namespace KMHServerAddon.AdminCommands
                     Features.Comms.CommsStartup.BeginBatch();
 
                     // Features and Discord come from the table; listing them here too restarts the Discord bridge twice.
+                    // Each area on its own, and the batch always closed: one throw left every later hello held until restart.
                     int n = 0;
-                    foreach (KmhConfigReload.Entry e in KmhConfigReload.All())
-                        if (e.Reload != null && KmhConfigReload.Run(e.Area, reply, out _)) n++;
-                    KmhCleanupCommands.ReloadMarketplace(reply);
-                    Features.Comms.CommsStartup.EndBatch();
+                    try
+                    {
+                        foreach (KmhConfigReload.Entry e in KmhConfigReload.All())
+                        {
+                            try { if (e.Reload != null && KmhConfigReload.Run(e.Area, reply, out _)) n++; }
+                            catch (Exception ex) { reply($"{e.Area}: reload failed ({ex.Message}) - the rest carry on."); }
+                        }
+                        KmhCleanupCommands.ReloadMarketplace(reply);
+                    }
+                    finally { Features.Comms.CommsStartup.EndBatch(); }
 
                     System.Collections.Generic.List<string> changed =
                         Features.Comms.CommsPresentation.Diff(before, Features.Comms.CommsPresentation.Fields());
@@ -1199,6 +1244,9 @@ namespace KMHServerAddon.AdminCommands
             if (sub == "cancel")
             {
                 if (args.Length < 3 || !long.TryParse(args[2], out long id)) { reply("Usage: kmh roadworks cancel <id>"); return; }
+                // A refund is a value move: counted so a backup or reset waits, refused on stores the start did not load.
+                using Maintenance.KmhValueOps.Scope op = Maintenance.KmhValueOps.Begin(Maintenance.KmhIngress.Admin, out string refusal);
+                if (op == null) { reply(refusal); return; }
                 string owner = Features.Roadworks.RoadworksStore.OwnerOfProject(id);
                 if (string.IsNullOrEmpty(owner)) { reply($"No such project #{id}."); return; }
                 // Same path a player's own cancel takes, so the refund and escrow accounting cannot drift.
@@ -1261,6 +1309,66 @@ namespace KMHServerAddon.AdminCommands
             else reply($"Deposit failed for '{target}'. Check the username and server log.");
         }
 
+        internal static string LegacyExportBlocker(long nowTicks)
+        {
+            if (!Maintenance.KmhMaintenanceGate.IsActive)
+                return "Export refused: run 'kmh maintenance on' first, so nothing moves after the export is written (a downgrade reads only that file).";
+            int parked = Features.Treasury.TreasuryHandler.ParkedDeposits;
+            if (parked > 0)
+                return $"Export refused: {parked} approved deposit(s) arrived during maintenance and land when it ends. Run 'kmh maintenance off', "
+                     + "then 'kmh maintenance on' and export again.";
+            int unlanded = Features.Treasury.TreasuryHandler.OpenHeldRows();
+            if (unlanded > 0)
+                return $"Export refused: {unlanded} held deposit(s) from before a crash have not landed yet - see 'kmh recover list'.";
+            int open = Features.Treasury.TreasuryHandler.OpenApprovals(nowTicks);
+            if (open > 0)
+                return $"Export refused: {open} approved deposit(s) can still land (their goods may already have left a colony). They close within "
+                     + $"{Features.Treasury.TreasuryHandler.LateWindow.TotalMinutes:0} minutes - run it again then.";
+            return null;
+        }
+
+        // Older builds read only the single treasury file: export before a downgrade, import after one.
+        private static void TreasuryStoreCmd(string[] args, string actorName, bool fromConsole, Action<string> reply)
+        {
+            string sub = LowerArg1(args, "status");
+            if (sub == "status")
+            {
+                reply(Features.Treasury.TreasuryStore.SavedGearLine());
+                reply("Usage: kmh treasury-store <status|export-legacy|import-legacy confirm>");
+                return;
+            }
+            if (sub != "export-legacy" && sub != "import-legacy") { reply("Usage: kmh treasury-store <status|export-legacy|import-legacy confirm>"); return; }
+            if (!OwnerOrConsole(actorName, fromConsole, "Exporting or adopting a single-file treasury", reply)) return;
+            if (sub == "export-legacy")
+            {
+                // A downgrade reads only this file, so it is written only once nothing can still move.
+                string notYet = LegacyExportBlocker(DateTime.UtcNow.Ticks);
+                if (notYet != null) { reply(notYet); return; }
+                if (Features.Treasury.TreasuryStore.ExportLegacy(out string path, out string err))
+                    reply($"Wrote {System.IO.Path.GetFileName(path)} in the Treasury folder - an older build reads it renamed to Treasury.json. "
+                        + "Maintenance stays on: stop the server now. If you are not downgrading after all, 'kmh maintenance off' resumes trading.");
+                else reply($"Export failed: {err}.");
+                return;
+            }
+            if (!IsConfirm(args))
+            {
+                reply("dry-run: adopts Treasury/Treasury.json as the whole treasury and sets the current vault store aside. "
+                    + "Run 'kmh treasury-store import-legacy confirm' to do it.");
+                return;
+            }
+            if (!Persistence.KmhDataBackup.TryCreate("pre-treasury-import", out string dir, out string berr))
+            { reply($"Import aborted - backup failed: {berr}"); return; }
+            string backup = System.IO.Path.GetFileName(dir);
+            using (Maintenance.KmhValueOps.Barrier gate = Maintenance.KmhValueOps.Quiesce(
+                       Maintenance.KmhMaintenanceReason.DataRepair, TimeSpan.FromSeconds(10), out string busy))
+            {
+                if (gate == null) { reply($"Import aborted - {busy}. Nothing changed (backup {backup})."); return; }
+                bool ok = Features.Treasury.TreasuryStore.ImportLegacy(out string message);
+                ServerLog.Warn($"treasury-store import-legacy by {actorName}: {message} (backup {backup})");
+                reply(message + (ok ? " Delete DAMAGED.txt if this cleared it, then restart." : "") + $" Backup: {backup}.");
+            }
+        }
+
         // One player goes through the journaled wipe-economy, since a vault cleared alone leaves escrow and payouts to recover.
         private static void TreasuryReset(string[] args, string actorName, bool fromConsole, Action<string> reply)
         {
@@ -1314,6 +1422,8 @@ namespace KMHServerAddon.AdminCommands
             }
         }
 
+        private const string EnforceUnsaved = "Could not save Enforcement.json - enforcement is unchanged. Check free disk space and permissions on KMH-Data.";
+
         private static void Enforce(string[] args, bool isAdmin, Action<string> reply)
         {
             Features.Enforcement.EnforcementConfig cfg = Features.Enforcement.EnforcementConfig.Current;
@@ -1324,7 +1434,7 @@ namespace KMHServerAddon.AdminCommands
                 case "on":
                 case "enable":
                     if (!isAdmin) { reply("'enforce on' requires admin."); return; }
-                    cfg.Enabled = true; cfg.Save();
+                    if (!cfg.SetEnabled(true)) { reply(EnforceUnsaved); return; }
                     // Only the hash goes out; a client whose hash differs pulls the profile itself.
                     Features.Enforcement.EnforcementHandler.BroadcastSnapshot();
                     if (Features.Enforcement.EnforcementProfile.HasProfile)
@@ -1336,7 +1446,7 @@ namespace KMHServerAddon.AdminCommands
                 case "off":
                 case "disable":
                     if (!isAdmin) { reply("'enforce off' requires admin."); return; }
-                    cfg.Enabled = false; cfg.Save();
+                    if (!cfg.SetEnabled(false)) { reply(EnforceUnsaved); return; }
                     Features.Enforcement.EnforcementHandler.BroadcastSnapshot();
                     Features.Enforcement.EnforcementHandler.SendRestoreToAll();
                     reply("Config enforcement DISABLED. Clients restore their personal configs.");
@@ -1399,12 +1509,12 @@ namespace KMHServerAddon.AdminCommands
             if (op == "add")
             {
                 if (cfg.AddSafe(mod)) { Features.Enforcement.EnforcementHandler.BroadcastSnapshot(); reply($"Added '{mod}' to the safe-mods list."); }
-                else reply($"'{mod}' is already on the safe-mods list.");
+                else reply(cfg.IsSafe(mod) ? $"'{mod}' is already on the safe-mods list." : EnforceUnsaved);
             }
             else if (op == "remove" || op == "rm")
             {
                 if (cfg.RemoveSafe(mod)) { Features.Enforcement.EnforcementHandler.BroadcastSnapshot(); reply($"Removed '{mod}' from the safe-mods list."); }
-                else reply($"'{mod}' was not on the safe-mods list.");
+                else reply(cfg.IsSafe(mod) ? EnforceUnsaved : $"'{mod}' was not on the safe-mods list.");
             }
             else reply("Usage: enforce safe add|remove|list <mod>");
         }

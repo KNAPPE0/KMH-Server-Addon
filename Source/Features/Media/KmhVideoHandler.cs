@@ -17,7 +17,7 @@ namespace KMHServerAddon.Features.Media
             public readonly List<(ServerClient Client, string WatchUrl)> Waiting = new List<(ServerClient, string)>();
             public string Video = "", Title = "";
             public DateTime Started = DateTime.UtcNow, Finished;
-            public bool Done;
+            public bool Done, Running;
 
             // FetchUrl is the rebuilt link the helper is given.
             public string Key = "", User = "", FetchUrl = "", VideoId = "";
@@ -70,7 +70,7 @@ namespace KMHServerAddon.Features.Media
                 if (Jobs.TryGetValue(key, out Job existing))
                 {
                     if (existing.Done) answered = existing;
-                    else if (DateTime.UtcNow - existing.Started < JobLife) { existing.Waiting.Add((client, watchUrl)); joined = true; }
+                    else if (Joinable(existing.Running, existing.Started, DateTime.UtcNow)) { existing.Waiting.Add((client, watchUrl)); joined = true; }
                     else
                     {
                         // Giving up on it silently leaves whoever asked first waiting for an answer that never comes.
@@ -99,6 +99,9 @@ namespace KMHServerAddon.Features.Media
 
             Pump();
         }
+
+        // A running fetch can outlast JobLife, and a second fetch would write the same file.
+        internal static bool Joinable(bool running, DateTime started, DateTime now) => running || now - started < JobLife;
 
         internal const int MaxJobsPerPlayer = 3;
         internal static readonly int[] Heights = { 144, 240, 360, 480, 720, 1080 };
@@ -170,11 +173,12 @@ namespace KMHServerAddon.Features.Media
                         }
                     }
                     if (job == null) return;
+                    job.Running = true;
                     _running++;
                 }
                 _ = Task.Run(() =>
                 {
-                    try { Work(job.Key, job.User, job.FetchUrl, job.VideoId, job.Height, job.MaxSeconds); }
+                    try { Work(job); }
                     finally
                     {
                         lock (Gate) _running--;
@@ -184,8 +188,10 @@ namespace KMHServerAddon.Features.Media
             }
         }
 
-        private static void Work(string key, string username, string fetchUrl, string videoId, int height, int maxSeconds)
+        private static void Work(Job job)
         {
+            string username = job.User, fetchUrl = job.FetchUrl, videoId = job.VideoId;
+            int height = job.Height, maxSeconds = job.MaxSeconds;
             string token = "", title = "", reason = "";
             try
             {
@@ -228,24 +234,38 @@ namespace KMHServerAddon.Features.Media
                 ServerLog.Warn($"Video server: fetch threw - {ex.Message}");
                 reason = "the video server hit an error";
             }
-            Finish(key, token, title, reason);
+            if (reason.Length > 0) ServerLog.Info($"Video server: {videoId} at {height}p for {username} not played - {reason}");
+            FinishJob(job, token, title, reason);
         }
 
         internal static void Finish(string key, string video, string title, string reason)
         {
+            Job job;
+            lock (Gate) Jobs.TryGetValue(key, out job);
+            if (job != null) FinishJob(job, video, title, reason);
+        }
+
+        // By instance, so a replaced job never answers for or removes its successor.
+        private static void FinishJob(Job job, string video, string title, string reason)
+        {
             var tell = new List<(ServerClient Client, string WatchUrl)>();
             lock (Gate)
             {
-                if (Jobs.TryGetValue(key, out Job job))
+                job.Running = false;
+                tell.AddRange(job.Waiting);
+                job.Waiting.Clear();
+                if (Jobs.TryGetValue(job.Key, out Job current) && ReferenceEquals(current, job))
                 {
-                    tell.AddRange(job.Waiting);
-                    job.Waiting.Clear();
-                    if (reason.Length > 0) Jobs.Remove(key);
+                    if (reason.Length > 0) Jobs.Remove(job.Key);
                     else { job.Video = video; job.Title = title; job.Finished = DateTime.UtcNow; job.Done = true; }
                 }
             }
             foreach ((ServerClient waiter, string theirs) in tell) Reply(waiter, theirs, video, title, reason);
         }
+
+        internal static object JobForTest(string key) { lock (Gate) return Jobs.TryGetValue(key, out Job j) ? j : null; }
+        internal static int WaitersForTest(string key) { lock (Gate) return Jobs.TryGetValue(key, out Job j) ? j.Waiting.Count : -1; }
+        internal static void FinishForTest(object job, string reason) => FinishJob((Job)job, "", "", reason);
 
         private static void Sweep()
         {
@@ -285,15 +305,7 @@ namespace KMHServerAddon.Features.Media
             if (string.IsNullOrEmpty(id)) return "";
             int cut = id.IndexOfAny(new[] { '/', '?', '&', '#' });
             if (cut >= 0) id = id.Substring(0, cut);
-            if (id.Length != 11) return "";
-            // ASCII only: a Unicode digit passes IsLetterOrDigit then maps to '_', so two ids would share one cache file.
-            foreach (char c in id)
-            {
-                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-                       || c == '-' || c == '_';
-                if (!ok) return "";
-            }
-            return id;
+            return KmhVideoHelper.IsVideoId(id) ? id : "";
         }
 
         private static void Reply(ServerClient client, string watchUrl, string video, string title, string reason)

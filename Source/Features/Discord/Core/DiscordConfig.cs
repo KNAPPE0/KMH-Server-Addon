@@ -9,8 +9,13 @@ namespace KMHServerAddon.Features.Discord
 {
     internal class DiscordConfig
     {
-        public int              SchemaVersion   { get; set; } = 1;
+        // 2 made trusting Discord's Administrator flag an explicit setting; a v1 file keeps trusting it.
+        internal const int CurrentSchema = 2;
+
+        public int              SchemaVersion   { get; set; } = CurrentSchema;
         public bool             Enabled         { get; set; } = true;
+        // The /kmh link code flow, for players without a verified Colony Nexus Discord link; off leaves only that link.
+        public bool             LegacyCodeLinking { get; set; } = true;
         public BotSettings      Bot             { get; set; } = new BotSettings();
         public BrandingSettings Branding        { get; set; } = new BrandingSettings();
         public ChannelSettings  Channels        { get; set; } = new ChannelSettings();
@@ -21,7 +26,6 @@ namespace KMHServerAddon.Features.Discord
         public KmhChatSettings  KmhChat         { get; set; } = new KmhChatSettings();
         public WorldChatSettings WorldChat      { get; set; } = new WorldChatSettings();
         public CoordinatorSettings Coordinator  { get; set; } = new CoordinatorSettings();
-        public bool             UseBundledIcons { get; set; } = true;
 
         internal class BotSettings
         {
@@ -54,6 +58,9 @@ namespace KMHServerAddon.Features.Discord
         {
             public string[] Moderators    { get; set; } = Array.Empty<string>();
             public string[] ConsoleAccess { get; set; } = Array.Empty<string>();
+
+            // Anyone with Administrator in the configured Discord counts as a moderator; the owner's explicit choice.
+            public bool     TrustGuildAdministrators { get; set; } = false;
 
             // Needs Manage Roles, and the bot's own role sitting above the roles it creates.
             public bool     SyncGuildRoles { get; set; } = false;
@@ -129,6 +136,9 @@ namespace KMHServerAddon.Features.Discord
         [JsonIgnore] public string CommandPrefix => "!";
         [JsonIgnore] public bool   RequireMentionForCommands => Bot?.RequireMention ?? false;
         [JsonIgnore] public bool   SyncGuildRolesOn          => Roles?.SyncGuildRoles ?? false;
+        // An install that ran an older build trusted every Administrator, so its unmigrated v1 file still does; nothing else.
+        [JsonIgnore] public bool   TrustGuildAdministratorsOn
+            => (Roles?.TrustGuildAdministrators ?? false) || (SchemaVersion < CurrentSchema && PredatingInstall);
 
         [JsonIgnore] public ulong[] AllowedGuildIds
         {
@@ -246,8 +256,140 @@ namespace KMHServerAddon.Features.Discord
             // It holds the bot token: owner-only like the signing key, or every account on the machine could read it.
             if (File.Exists(KmhDataPaths.DiscordConfigFile)) Global.KmhServerKey.Restrict(KmhDataPaths.DiscordConfigFile);
             if (JsonFileStore.TryLoad(KmhDataPaths.DiscordConfigFile, out DiscordConfig cfg) && cfg != null)
+            {
+                // An old file may predate the key; without it, it is v1, never the current schema's defaults.
+                if (!JsonFileStore.FileHasKey(KmhDataPaths.DiscordConfigFile, nameof(SchemaVersion))) cfg.SchemaVersion = 1;
                 return cfg;
+            }
             return new DiscordConfig();
+        }
+
+        // The config schema whose migration step decides Administrator trust; fixed, so a later schema never moves it.
+        internal const int TrustDecidedAtSchema = 8;
+
+        // Decided once per boot; only an install that ran under the old rule had every Administrator trusted.
+        internal static bool PredatingInstall { get; set; }
+
+        // From the config-schema stamp, which rises only after every config migration succeeded and not with the build
+        // stamp each boot refreshes. A fresh install starts at the current schema; pre-stamp data at 0.
+        internal static bool InstallPredates(int stampedConfigSchema, bool stampUnreadable)
+            => stampUnreadable || stampedConfigSchema < TrustDecidedAtSchema;
+
+        // Runs before the boot backfill, which would write the new default (off) into an existing file and silently
+        // end the Administrator trust its owner had. False while the file is still v1, so the backfill leaves it alone.
+        internal static bool MigrateSchema()
+        {
+            PredatingInstall = InstallPredates(KmhDataMeta.AppliedConfigSchema, KmhDataMeta.IdentityUnreadable);
+            return MigrateSchemaIn(KmhDataPaths.DiscordConfigFile, () =>
+                   Persistence.KmhDataBackup.TryCreate("premigration-discord-v1", out string dir, out _)
+                   && Persistence.KmhDataBackup.Verify(dir, out _), PredatingInstall, KmhDataMeta.IdentityUnreadable);
+        }
+
+        // Config schema 8's step: the stamp cannot pass it while a DiscordConfig.json that loads is undecided, so a failed
+        // first upgrade is decided again, as an older install, on the next start. The migration's own backup covers it.
+        internal static (int, string) DecideTrustStep(List<string> report) => DecideTrustStepIn(KmhDataPaths.DiscordConfigFile, PredatingInstall, report);
+
+        internal static (int, string) DecideTrustStepIn(string path, bool predatingInstall, List<string> report)
+        {
+            if (!File.Exists(path)) return (0, null);
+            string json;
+            try { json = File.ReadAllText(path); }
+            catch (Exception ex) { return (0, $"DiscordConfig.json could not be read ({ex.GetType().Name})"); }
+            // The owner's file to fix: reported and left alone, deciding nothing, so it grants nothing; the upgrade goes on.
+            if (Unloadable(json) is string why)
+            {
+                UnloadableAtUpgrade = why;
+                string text = $"DiscordConfig.json does not load ({why}) and was left as it is. Discord runs on its defaults, and Discord "
+                            + "Administrators are moderators only if Roles.TrustGuildAdministrators is set to true once it loads: "
+                            + "a repaired file without that key gets false, the safe default";
+                ServerLog.Warn("Discord config: " + text + ".");
+                report.Add(text);
+                return (0, null);
+            }
+            Newtonsoft.Json.Linq.JObject o = Newtonsoft.Json.Linq.JObject.Parse(json);
+            if (o["SchemaVersion"]?.Type == Newtonsoft.Json.Linq.JTokenType.Integer && (int)o["SchemaVersion"] >= CurrentSchema) return (0, null);
+            if (!MigrateSchemaIn(path, () => true, predatingInstall))
+                return (0, "DiscordConfig.json could not be upgraded to schema 2, so its Administrator trust is decided at the next start");
+            report.Add($"DiscordConfig.json: Roles.TrustGuildAdministrators decided once, for an install {(predatingInstall ? "that ran an older build" : "new to this build")}");
+            return (1, null);
+        }
+
+        // Why the schema 8 step found DiscordConfig.json unloadable this boot, for the doctor; null when it loaded.
+        internal static string UnloadableAtUpgrade { get; set; }
+
+        // Set the boot a schema 1 file reaches an install past its trust decision (repaired after it did not load, or copied
+        // in): it gets the safe default, false, and the owner is told, since an older server may have relied on true.
+        internal static string TrustOffByDefault { get; set; }
+
+        internal const string SafeDefaultText =
+            "DiscordConfig.json was upgraded to schema 2 after this install's one-time Administrator decision (it did not load "
+          + "then, or was copied in from elsewhere), so Roles.TrustGuildAdministrators was written as false, the safe default: "
+          + "Discord Administrators are NOT moderators here, only Roles.Moderators. If they should be, set it to true and restart";
+
+        // Null when the file loads as this type. By position only: an exception's own text can quote a value, the token too.
+        internal static string Unloadable(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return "the file is empty";
+            try { return JsonFileStore.FromJson<DiscordConfig>(json) == null ? "the file holds no settings" : null; }
+            catch (JsonReaderException ex) { return At(ex.Path, ex.LineNumber, ex.LinePosition); }
+            catch (JsonSerializationException ex) { return At(ex.Path, ex.LineNumber, ex.LinePosition); }
+            catch (Exception ex) { return ex.GetType().Name; }
+        }
+
+        private static string At(string path, int line, int position)
+            => $"at {(string.IsNullOrEmpty(path) ? "the top" : path)}, line {line}, position {position}";
+
+        // Adds the trust only where the key is missing and the install predates it; an explicit value is never changed.
+        internal static bool MigrateSchemaIn(string path, Func<bool> backup, bool predatingInstall, bool stampUnreadable = false)
+        {
+            if (!File.Exists(path)) return true;
+            // An unreadable stamp proves no age either way, so the file waits for a readable one rather than being decided.
+            if (stampUnreadable) return false;
+            string json;
+            try { json = File.ReadAllText(path); }
+            catch (Exception ex)
+            {
+                ServerLog.Warn($"Discord config: DiscordConfig.json could not be read for its schema upgrade ({ex.GetType().Name}); it is left as it is.");
+                return false;
+            }
+            // A decision written into a file nothing loads would take effect the day it is repaired.
+            if (Unloadable(json) is string why)
+            {
+                ServerLog.Warn($"Discord config: DiscordConfig.json does not load ({why}); it is left as it is, with no Administrator trust decided.");
+                return false;
+            }
+            Newtonsoft.Json.Linq.JObject o = Newtonsoft.Json.Linq.JObject.Parse(json);
+            int schema = o["SchemaVersion"]?.Type == Newtonsoft.Json.Linq.JTokenType.Integer ? (int)o["SchemaVersion"] : 1;
+            if (schema >= CurrentSchema) return true;
+
+            if (backup == null || !backup())
+            {
+                ServerLog.Error("Discord config: REFUSING to upgrade DiscordConfig.json to schema 2 - no backup could be taken first. "
+                              + "Nothing changed; it is upgraded on a later start.");
+                return false;
+            }
+            if (!(o["Roles"] is Newtonsoft.Json.Linq.JObject roles)) o["Roles"] = roles = new Newtonsoft.Json.Linq.JObject();
+            bool added = roles["TrustGuildAdministrators"] == null && predatingInstall;
+            bool safeDefault = roles["TrustGuildAdministrators"] == null && !predatingInstall;
+            if (roles["TrustGuildAdministrators"] == null) roles["TrustGuildAdministrators"] = predatingInstall;
+            o["SchemaVersion"] = CurrentSchema;
+            if (!JsonFileStore.Save(path, o))
+            {
+                ServerLog.Error("Discord config: DiscordConfig.json could not be written for its schema upgrade; it stays at schema 1.");
+                return false;
+            }
+            Global.KmhServerKey.Restrict(path);
+            if (safeDefault)
+            {
+                TrustOffByDefault = SafeDefaultText;
+                ServerLog.Warn("Discord config: " + SafeDefaultText + ".");
+                return true;
+            }
+            ServerLog.Info(added
+                ? "Discord config: upgraded to schema 2. Roles.TrustGuildAdministrators is true, so Discord Administrators stay moderators "
+                + "as before - set it to false to rely on Roles.Moderators only."
+                : $"Discord config: upgraded to schema 2; Roles.TrustGuildAdministrators is {roles["TrustGuildAdministrators"]}.");
+            return true;
         }
 
         public static void EnsureGenerated()
@@ -275,8 +417,12 @@ namespace KMHServerAddon.Features.Discord
           + "on -> Copy ID), then fill in the channel ids you want each feed to post to (blank = off). Admin actions, "
           + "console logs and /kmh console input all use the Admin channel. KmhChat bridges the Colony Nexus chat and is "
           + "separate from Channels.Chat, which bridges RWT chat. Roles.Moderators and Roles.ConsoleAccess take role "
-          + "ids, not names. The leaderboard image, the market board, the activity logs and the Admin status are single "
-          + "messages edited live, and each starts afresh when the day turns over at Live.DayStartsAtUtcHour (UTC). "
-          + "Restart the server after editing.";
+          + "ids, not names. Roles.TrustGuildAdministrators makes everyone with Discord's Administrator permission in "
+          + "your Discord a moderator as well; leave it false to rely on Roles.Moderators. Players link Discord once on "
+          + "their Colony Nexus Account page and accept it on this server when they join; LegacyCodeLinking keeps the "
+          + "older /kmh link code working beside that. The leaderboard image, the market board, the activity logs and "
+          + "the Admin status are single messages edited live, and each starts afresh when the day turns over at "
+          + "Live.DayStartsAtUtcHour (UTC). 'kmh doctor' checks every id here against your Discord and 'kmh discord test' "
+          + "posts a test line. Restart the server after editing.";
     }
 }

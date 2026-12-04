@@ -41,6 +41,8 @@ namespace KMHServerAddon.Features.Identity
         private static StaffConfig _current;
         public static StaffConfig Current => _current ?? (_current = LoadOrDefault());
 
+        internal static StaffConfig ApplyForTest(StaffConfig cfg) { StaffConfig prev = _current; _current = cfg; return prev; }
+
         public static StaffConfig LoadOrDefault()
         {
             StaffConfig cfg = JsonFileStore.TryLoad(KmhDataPaths.StaffConfigFile, Moves, out StaffConfig loaded) && loaded != null
@@ -163,11 +165,7 @@ namespace KMHServerAddon.Features.Identity
         }
 
         // Create only; new fields arrive through the shared boot backfill.
-        public static void EnsureGenerated()
-        {
-            if (!System.IO.File.Exists(KmhDataPaths.StaffConfigFile))
-                JsonFileStore.Save(KmhDataPaths.StaffConfigFile, new StaffConfig());
-        }
+        public static void EnsureGenerated() => JsonFileStore.SaveIfMissing(KmhDataPaths.StaffConfigFile, () => new StaffConfig());
     }
 
     internal sealed class StaffBadge

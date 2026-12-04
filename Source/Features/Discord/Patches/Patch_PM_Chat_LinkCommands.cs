@@ -12,8 +12,10 @@ namespace KMHServerAddon.Features.Discord.Patches
         private const string CmdUnlink = "/kmh unlink";
 
         [HarmonyPrefix]
-        private static bool Prefix(ServerClient client, byte[] bytes)
+        internal static bool Prefix(ServerClient client, byte[] bytes)
         {
+            if (Features.Enforcement.EnforcementAdmission.WasRefused(client)) return false;
+
             PKT_Chat pkt;
             try { pkt = Serializer.ConvertBytesToObject<PKT_Chat>(bytes); }
             catch { return true; }
@@ -59,24 +61,46 @@ namespace KMHServerAddon.Features.Discord.Patches
                 Reply(client, reply);
                 return;
             }
+            if (after.Equals("use", StringComparison.OrdinalIgnoreCase))
+            {
+                DiscordIdentity.Reoffer(client, username, out string offered);
+                Reply(client, offered);
+                return;
+            }
             if (after.StartsWith("status", StringComparison.OrdinalIgnoreCase))
             {
-                if (LinkedAccountsStore.TryGetLink(username, out string display) && !string.IsNullOrEmpty(display))
-                {
-                    Reply(client, $"Your Colony Nexus account is linked to Discord: {display}");
-                }
-                else
+                GlobalDiscordLink verified = LinkedAccountsStore.GlobalLinkFor(username);
+                bool legacy = LinkedAccountsStore.TryGetLink(username, out string display) && !string.IsNullOrEmpty(display);
+                if (verified != null && verified.IsAccepted)
+                    Reply(client, verified.IsSuspended
+                        ? $"Your verified Discord link here ({DiscordIdentity.Shown(verified.DiscordUsername, verified.Snowflake)}) is paused: Colony Nexus Global no longer confirms it for this server. Resume it with: /kmh link use"
+                        : $"This server knows you as Discord {DiscordIdentity.Shown(verified.DiscordUsername, verified.Snowflake)}, verified by Colony Nexus Global.");
+                else if (verified != null)
+                    Reply(client, $"Your Colony Nexus Discord link is not used on this server ({verified.Consent}). Use it with: /kmh link use");
+                if (legacy)
+                    Reply(client, $"Linked on this server with a code: {display}" + (DiscordIdentity.LegacyAllowed ? "" : " (not used - this server no longer links with codes)"));
+                if (verified == null && !legacy)
                 {
                     Reply(client, "Your Colony Nexus account is not currently linked to Discord.");
-                    Reply(client, "Run /kmh link to get a code, then use it on Discord with !kmh-link.");
+                    Reply(client, DiscordIdentity.LegacyAllowed
+                        ? "Connect Discord on the Account page, or run /kmh link for a code and use it on Discord with !kmh-link."
+                        : "Connect Discord on the Account page; the server asks you once when you join.");
                 }
+                return;
+            }
+            if (!DiscordIdentity.LegacyAllowed)
+            {
+                Reply(client, LinkedAccountsHandler.LegacyOffNotice);
                 return;
             }
 
             string code = DiscordLinkFlow.IssueCodeFor(username);
             int    mins = (int)DiscordLinkFlow.TimeToLive.TotalMinutes;
             Reply(client, $"Your link code: {code}");
-            Reply(client, $"In Discord, DM the bot: !kmh-link {code}");
+            // Through the coordinator a DM names no server, so only this server's own channels can take the code.
+            Reply(client, DiscordBridge.Config?.CoordinatorMode == true
+                ? $"In Discord, post in one of this server's channels: !kmh-link {code}"
+                : $"In Discord, DM the bot: !kmh-link {code}");
             Reply(client, $"Then type /kmh link confirm here. The code expires in {mins} minutes and can only be used once.");
             Reply(client, "(See your current link any time with: /kmh link status)");
         }
@@ -90,11 +114,14 @@ namespace KMHServerAddon.Features.Discord.Patches
                 return;
             }
             // Read before unlinking, because the announce below still needs the display name.
-            if (!LinkedAccountsStore.TryGetLink(username, out string previousDisplay))
+            bool legacy = LinkedAccountsStore.TryGetLink(username, out string previousDisplay);
+            GlobalDiscordLink verified = LinkedAccountsStore.GlobalLinkFor(username);
+            if (!legacy && verified?.IsAccepted != true)
             {
                 Reply(client, "You don't currently have a Discord link.");
                 return;
             }
+            if (!legacy) previousDisplay = DiscordIdentity.ShowName(verified.DiscordUsername);
             bool saved = LinkedAccountsStore.Unlink(username);
             LinkedAccountsHandler.BroadcastSnapshot();
             DiscordBridge.AnnounceLink(username, previousDisplay, "unlink");
@@ -102,12 +129,16 @@ namespace KMHServerAddon.Features.Discord.Patches
             Reply(client, "Your Discord link has been removed." + (saved ? "" : LinkedAccountsStore.UnlinkNotSavedNote));
         }
 
-        internal static void TellAboutPendingLink(string username, string display)
+        // who is DiscordLinkFlow.Describe: the unique @username and id, never a display name.
+        internal static void TellAboutPendingLink(string username, string who)
         {
             foreach (ServerClient c in Network.ServerClients.Keys)
                 if (c?.IsVerified == true && string.Equals(c.GetData<UserFile>()?.Username, username, StringComparison.OrdinalIgnoreCase))
-                    Reply(c, $"Discord user '{display}' used your link code. If that is you, type /kmh link confirm. If not, ignore it: nothing is linked until you confirm.");
+                    Reply(c, PendingLinkPrompt(who));
         }
+
+        internal static string PendingLinkPrompt(string who)
+            => $"Discord {who} used your link code. Only if that is your own Discord account, type /kmh link confirm. If not, ignore it: nothing is linked until you confirm.";
 
         private static void Reply(ServerClient client, string text)
         {

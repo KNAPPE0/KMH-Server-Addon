@@ -276,6 +276,9 @@ class P
         RecoverIfIncomplete();
         Check("recovery restored the owner's ORIGINAL values from the pinned backup", OriginalValuesIntact(root),
               "Economy/Sites/Chat/World/Media all carry the owner's marker again");
+        string crashMeta = Path.Combine(root, "KMH-Data", ".kmh-meta.json");
+        Check($"the schema stamp went back with them, so the next boot migrates again instead of keeping old files under v{Schema}",
+              File.Exists(crashMeta) && !File.ReadAllText(crashMeta).Contains(Stamp), "stamp rewound");
         Check("the journal is cleared once recovery has run",
               !File.Exists(Path.Combine(root, "KMH-Data", "Migrations", "journal.json")), "cleared");
     }

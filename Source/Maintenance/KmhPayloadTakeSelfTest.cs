@@ -31,20 +31,16 @@ namespace KMHServerAddon.Maintenance
 
         private static bool PendingOnDisk(string takeMarker)
         {
-            string json = System.IO.File.ReadAllText(Persistence.KmhDataPaths.TreasuryFile);
-            foreach (Newtonsoft.Json.Linq.JToken m in Newtonsoft.Json.Linq.JToken.Parse(json).SelectTokens("$..pending_takes[*].marker"))
-                if ((string)m == takeMarker) return true;
+            foreach (string f in System.IO.Directory.GetFiles(Persistence.KmhDataPaths.TreasuryVaultDir, "*.json"))
+                foreach (Newtonsoft.Json.Linq.JToken m in Newtonsoft.Json.Linq.JToken.Parse(System.IO.File.ReadAllText(f)).SelectTokens("$..pending_takes[*].marker"))
+                    if ((string)m == takeMarker) return true;
             return false;
         }
 
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             string Who() => "selftest_take_" + Guid.NewGuid().ToString("N").Substring(0, 8);
 
@@ -73,6 +69,51 @@ namespace KMHServerAddon.Maintenance
                 finally { TreasuryStore.PurgeOwnerForTest(who); }
             });
 
+            Check("Payload take: a full-state listing whose save and refund both fail keeps its row, and boot returns the item", () =>
+            {
+                string who = Who();
+                try
+                {
+                    if (!TreasuryStore.DepositPayload(who, Sword("fp1"), "selftest")) return (false, "deposit");
+                    // The take lands; from the listing's own save on, the disk refuses both it and the refund.
+                    bool down = false;
+                    long id;
+                    using (Persistence.JsonFileStore.FailWritesForTest(p =>
+                    {
+                        if (p == Persistence.KmhDataPaths.MarketplaceFile) down = true;
+                        return down && (p == Persistence.KmhDataPaths.MarketplaceFile || Persistence.KmhDataPaths.IsTreasuryStorePath(p))
+                            ? "selftest: disk full" : null;
+                    }))
+                        id = Features.Marketplace.MarketplaceStore.PostPayload(who, "fp1", 1, 500, "public", 0, out _);
+
+                    // The process dies before any retry: the vault and the ledger come back from disk, then boot recovers.
+                    TreasuryStore.LoadFromDisk();
+                    Transactions.KmhTransactionRepository.LoadFromDisk();
+                    Transactions.KmhTransactionRepository.RecoverPendingForTest(who);
+                    Transactions.KmhPayloadTakeRecovery.RecoverOnBoot(who);
+                    int back = PayloadCount(who);
+                    bool ok = id == 0 && down && back == 1;
+                    return (ok, $"refused={id == 0} saveFailed={down} swords in the vault after boot={back}" + (back == 0 ? " - THE ITEM WAS DESTROYED" : ""));
+                }
+                finally { TreasuryStore.PurgeOwnerForTest(who); }
+            });
+
+            Check("Payload take: a full-state post whose row cannot be written hands the item straight back", () =>
+            {
+                string who = Who();
+                try
+                {
+                    if (!TreasuryStore.DepositPayload(who, Sword("fp1"), "selftest")) return (false, "deposit");
+                    (long id, string why) posted;
+                    using (Persistence.JsonFileStore.FailWritesForTest(p => p == Persistence.KmhDataPaths.TransactionLedgerFile ? "selftest: disk full" : null))
+                        posted = Features.Auctions.AuctionStore.PostPayload(who, "fp1", 1, 100, 10, 0, 24, "public");
+                    bool back = PayloadCount(who) == 1, released = PendingTakeCount(who) == 0;
+                    bool ok = posted.id == 0 && back && released;
+                    return (ok, $"refused={posted.id == 0} ({posted.why}) swordBack={back} takeReleased={released}");
+                }
+                finally { TreasuryStore.PurgeOwnerForTest(who); }
+            });
+
             Check("Payload take: a crash before the row is written returns the goods, once", () =>
             {
                 string who = Who();
@@ -81,14 +122,14 @@ namespace KMHServerAddon.Maintenance
                     if (!TreasuryStore.DepositPayload(who, Sword("fp1"), "selftest")) return (false, "deposit");
                     Take(who, out _);
 
-                    Transactions.KmhPayloadTakeRecovery.RecoverOnBoot();
+                    Transactions.KmhPayloadTakeRecovery.RecoverOnBoot(who);
                     bool back    = PayloadCount(who) == 1;
                     bool cleared = PendingTakeCount(who) == 0;
                     var restored = TreasuryStore.GetSnapshotFor(who)?.ItemPayloads;
                     bool intact  = back && restored[0].Quality == 5 && restored[0].HitPoints == 180;
 
                     // Recovery runs on every boot, and a second one must not mint a second sword.
-                    Transactions.KmhPayloadTakeRecovery.RecoverOnBoot();
+                    Transactions.KmhPayloadTakeRecovery.RecoverOnBoot(who);
                     bool stillOne = PayloadCount(who) == 1;
 
                     bool ok = back && cleared && intact && stillOne;
@@ -109,7 +150,7 @@ namespace KMHServerAddon.Maintenance
 
                     // Row landed, vault entry not cleared: returning them too is how one crash becomes two swords.
                     bool stillHeld = PendingTakeCount(who) == 1;
-                    Transactions.KmhPayloadTakeRecovery.RecoverOnBoot();
+                    Transactions.KmhPayloadTakeRecovery.RecoverOnBoot(who);
                     bool notReturned = PayloadCount(who) == 0;
                     bool cleared     = PendingTakeCount(who) == 0;
 
@@ -132,7 +173,7 @@ namespace KMHServerAddon.Maintenance
                     if (!Transactions.KmhTransactionRepository.CommitTake(post, escrow)) return (false, "CommitTake");
 
                     bool cleared;
-                    using (Persistence.JsonFileStore.FailWritesForTest(p => p == Persistence.KmhDataPaths.TreasuryFile ? "injected: disk full" : null))
+                    using (Persistence.JsonFileStore.FailWritesForTest(p => Persistence.KmhDataPaths.IsTreasuryStorePath(p) ? "injected: disk full" : null))
                         cleared = TreasuryStore.ClearPendingTake(who, post.TakeMarker);
                     bool clearedInMemory = PendingTakeCount(who) == 0;
                     bool pendingOnDisk = PendingOnDisk(post.TakeMarker);
@@ -158,8 +199,11 @@ namespace KMHServerAddon.Maintenance
                                                     "selftest inline refund");
                     bool backOnce = PayloadCount(who) == 1;
 
-                    // Recovery replays the same goods on the same refund key, which must not pay them out again.
+                    // Recovery replays the same goods on the same refund key, which must not pay them out again; then
+                    // the real recoveries run over this player too.
                     TreasuryStore.DepositEscrowOnce(who, post.RefundMarker, 0, null, escrow, "selftest replay");
+                    Transactions.KmhTransactionRepository.RecoverPendingForTest(who);
+                    Transactions.KmhPayloadTakeRecovery.RecoverOnBoot(who);
                     bool stillOnce = PayloadCount(who) == 1;
 
                     bool ok = backOnce && stillOnce;

@@ -32,7 +32,7 @@ namespace KMH.Sdk.Server
         /// <summary>Veto hooks decide whether a pending action is allowed; Events only observe what already happened.</summary>
         Hooks.IKmhHooks     Hooks           { get; }
 
-        /// <summary>Creates a sanitized per-extension storage folder under kmh-data/extensions/.</summary>
+        /// <summary>Creates a sanitized per-extension storage folder under KMH-Data/extensions/.</summary>
         IExtensionStorage StorageFor(string extensionName);
 
         /// <summary>Registers a namespaced wire-kind handler to avoid KMH/extension collisions.</summary>

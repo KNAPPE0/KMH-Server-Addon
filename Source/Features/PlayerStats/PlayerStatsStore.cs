@@ -62,6 +62,15 @@ namespace KMHServerAddon.Features.PlayerStats
             lock (_lock) return _entries.ContainsKey(username);
         }
 
+        // The stored spelling, so padding or casing never makes a second key for one player.
+        public static string KnownName(string username)
+        {
+            string n = (username ?? "").Trim();
+            if (n.Length == 0 || n.Length > Util.KmhSafe.MaxUsernameLength) return null;
+            lock (_lock)
+                return _entries.TryGetValue(n, out PlayerLeaderboardEntry e) ? (string.IsNullOrEmpty(e?.Username) ? n : e.Username) : null;
+        }
+
         // Most recently here first: whoever a player wants to @ was on last night, not named with an A.
         public static List<string> UsernamesByLastSeen()
         {
@@ -103,7 +112,12 @@ namespace KMHServerAddon.Features.PlayerStats
             {
                 if (!_entries.TryGetValue(username, out PlayerLeaderboardEntry e)) return 0;
                 long now = DateTime.UtcNow.Ticks;
-                credited = Believable(claimed, e.LastSeenUtcTicks, now);
+                // Moved only by credited time: rounding up per report paid a fast-reporting client ~12x real time.
+                // Idle time banks at most one report's worth.
+                bool known = _activeAnchor.TryGetValue(username, out long anchor);
+                if (known) anchor = Math.Max(anchor, now - TimeSpan.FromSeconds(MaxReportSeconds).Ticks);
+                credited = Believable(claimed, known ? anchor : 0, now);
+                _activeAnchor[username] = known ? Math.Min(now, anchor + TimeSpan.FromSeconds(credited).Ticks) : now;
                 e.ActiveSeconds += credited;
                 e.LastSeenUtcTicks = now;
                 _statsPending++;
@@ -111,13 +125,15 @@ namespace KMHServerAddon.Features.PlayerStats
             }
         }
 
+        private static readonly Dictionary<string, long> _activeAnchor = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
         // First report of a session has no elapsed window to measure against, so it is allowed one report's worth.
         internal static long Believable(int claimed, long lastSeenTicks, long nowTicks)
         {
             if (claimed <= 0) return 0;
-            long elapsed = lastSeenTicks <= 0 || nowTicks <= lastSeenTicks
+            long elapsed = lastSeenTicks <= 0
                 ? MaxReportSeconds
-                : (long)TimeSpan.FromTicks(nowTicks - lastSeenTicks).TotalSeconds + 1;
+                : nowTicks <= lastSeenTicks ? 0 : (long)TimeSpan.FromTicks(nowTicks - lastSeenTicks).TotalSeconds;
             long allowed = Math.Min(elapsed, MaxReportSeconds);
             return Math.Min(claimed, allowed);
         }
@@ -133,16 +149,16 @@ namespace KMHServerAddon.Features.PlayerStats
         }
 
         // Open connections, so time on this server is measured here rather than taken from what a client reports.
-        private static readonly Dictionary<string, long> _sessions
-            = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, (long Anchor, object Owner)> _sessions
+            = new Dictionary<string, (long, object)>(StringComparer.OrdinalIgnoreCase);
 
         // A clock jump, not a session. Nobody holds one connection for a week.
         internal const long MaxSessionRollSeconds = 7 * 24 * 60 * 60;
 
-        public static void BeginSession(string username)
+        public static void BeginSession(string username, object owner = null)
         {
             if (string.IsNullOrWhiteSpace(username)) return;
-            lock (_lock) _sessions[username] = DateTime.UtcNow.Ticks;
+            lock (_lock) _sessions[username] = (DateTime.UtcNow.Ticks, owner);
         }
 
         public static HashSet<string> OnlineNow()
@@ -151,17 +167,19 @@ namespace KMHServerAddon.Features.PlayerStats
         }
 
         // Rolled on every heartbeat, so a crash loses a minute of credit, not a night.
-        public static long RollSession(string username, bool ending)
+        public static long RollSession(string username, bool ending, object owner = null)
         {
             if (string.IsNullOrWhiteSpace(username)) return 0;
             lock (_lock)
             {
-                if (!_sessions.TryGetValue(username, out long anchor)) return 0;
+                if (!_sessions.TryGetValue(username, out var session)) return 0;
+                // RWT logs a rejoin in before the old disconnect runs, which must not end the new session.
+                if (owner != null && session.Owner != null && !ReferenceEquals(owner, session.Owner)) return 0;
                 long now = DateTime.UtcNow.Ticks;
-                long credited = Rollable(anchor, now);
+                long credited = Rollable(session.Anchor, now);
                 if (credited > 0 && _entries.TryGetValue(username, out PlayerLeaderboardEntry e))
                 { e.ConnectedSeconds += credited; _statsPending++; }
-                if (ending) _sessions.Remove(username); else _sessions[username] = now;
+                if (ending) _sessions.Remove(username); else _sessions[username] = (now, session.Owner);
                 return credited;
             }
         }
@@ -229,7 +247,7 @@ namespace KMHServerAddon.Features.PlayerStats
                 _entries.Clear(); _colonists.Clear(); _rosters.Clear(); _fallen.Clear();
                 // Re-anchor rather than drop: whoever is connected keeps accruing, but only from the reset onward.
                 long now = DateTime.UtcNow.Ticks;
-                foreach (string u in new List<string>(_sessions.Keys)) _sessions[u] = now;
+                foreach (string u in new List<string>(_sessions.Keys)) _sessions[u] = (now, _sessions[u].Owner);
             }
             SaveToDisk();
             SaveColonistsToDisk();
@@ -245,6 +263,7 @@ namespace KMHServerAddon.Features.PlayerStats
                         | _fallen.RemoveAll(f => string.Equals(f.Username, username, StringComparison.OrdinalIgnoreCase)) > 0;
                 // Or their next heartbeat re-adds them and credits time from before the removal.
                 _sessions.Remove(username);
+                _activeAnchor.Remove(username);
             }
             if (removed) { SaveToDisk(); SaveColonistsToDisk(); }
             return removed;
@@ -277,7 +296,7 @@ namespace KMHServerAddon.Features.PlayerStats
                 pending = _statsPending; _statsPending = 0;
                 seq = JsonFileStore.NextSequence();
             }
-            bool ok = JsonFileStore.Save(KmhDataPaths.PlayerStatsFile, state, seq);
+            bool ok = JsonFileStore.SaveCompact(KmhDataPaths.PlayerStatsFile, state, seq);
             Written(KmhDataPaths.PlayerStatsFile, ok, pending, ref _statsPending);
             return ok;
         }
@@ -296,10 +315,15 @@ namespace KMHServerAddon.Features.PlayerStats
         }
 
         // Display-only vanity stats: clamped non-negative but otherwise trusted, because nothing here gates a reward.
-        public static void ApplyColonyReport(string username, ColonyReport r)
+        public static void ApplyColonyReport(string username, ColonyReport r) => ApplyColonyReportChanged(username, r);
+
+        // True when the colonist file has something new to write. That file holds every player's card, roster and
+        // fallen, so a report repeating what it said last time no longer rewrites all of it.
+        internal static bool ApplyColonyReportChanged(string username, ColonyReport r)
         {
-            if (string.IsNullOrWhiteSpace(username) || r == null) return;
+            if (string.IsNullOrWhiteSpace(username) || r == null) return false;
             EnsurePlayer(username);
+            bool colonistsChanged;
             lock (_lock)
             {
                 if (_entries.TryGetValue(username, out PlayerLeaderboardEntry e))
@@ -323,18 +347,27 @@ namespace KMHServerAddon.Features.PlayerStats
                     e.Settlements        = SanitizeSettlements(r.Settlements);
                     e.LastReportUtcTicks = DateTime.UtcNow.Ticks;
                 }
-                if (r.Colonist != null) _colonists[username] = Sanitize(r.Colonist);
-                else                    _colonists.Remove(username);
-                ApplyRosterLocked(username, r, DateTime.UtcNow.Ticks);
+                ColonistProfile card = r.Colonist != null ? Sanitize(r.Colonist) : null;
+                _colonists.TryGetValue(username, out ColonistProfile hadCard);
+                if (card != null) _colonists[username] = card;
+                else              _colonists.Remove(username);
+                bool rosterChanged = ApplyRosterLocked(username, r, DateTime.UtcNow.Ticks);
+                colonistsChanged = rosterChanged || !SameJson(hadCard, card);
             }
             MarkStats();
-            MarkColonists();
+            if (colonistsChanged) MarkColonists();
             Diagnostics.ServerLog.Verbose(
                 $"PlayerStats: stored colony report from {username} - wealth {r.Wealth}, colony '{r.ColonyName}', " +
                 $"{(r.Roster?.Count ?? 0)} colonist(s), top '{r.TopColonistName}'");
+            return colonistsChanged;
         }
 
-        private static void ApplyRosterLocked(string username, ColonyReport r, long nowTicks)
+        private static bool SameJson(object a, object b)
+            => a == null || b == null ? a == b
+             : Newtonsoft.Json.JsonConvert.SerializeObject(a) == Newtonsoft.Json.JsonConvert.SerializeObject(b);
+
+        // True when the stored roster or this player's fallen changed.
+        private static bool ApplyRosterLocked(string username, ColonyReport r, long nowTicks)
         {
             List<ColonistEntry> roster = SanitizeRoster(r.Roster);
             string saveId = Cap(r.SaveId, 64);
@@ -357,7 +390,10 @@ namespace KMHServerAddon.Features.PlayerStats
                 });
             }
             TrimFallenLocked(username);
-            _rosters[username] = new RosterState { SaveId = saveId, PawnsLost = lost, Colonists = roster };
+            var now = new RosterState { SaveId = saveId, PawnsLost = lost, Colonists = roster };
+            _rosters[username] = now;
+            // A death raises pawns_lost and a return re-enters the roster, so the fallen never change while this stays equal.
+            return !SameJson(before, now);
         }
 
         private static bool SameSave(FallenRecord f, string username, string saveId)
@@ -455,31 +491,53 @@ namespace KMHServerAddon.Features.PlayerStats
             lock (_lock) { return _colonists.TryGetValue(username, out ColonistProfile d) ? d : null; }
         }
 
-        public static ColonistRosterSnapshot BuildColonistRoster()
+        public static ColonistRosterSnapshot BuildColonistRoster() => BuildColonistRoster(int.MaxValue);
+
+        // Newest fallen first, so a cap keeps the most recent.
+        internal static ColonistRosterSnapshot BuildColonistRoster(int maxFallen)
         {
-            ColonistRosterSnapshot snap = new ColonistRosterSnapshot();
+            lock (_lock) return RosterLocked(null, maxFallen);
+        }
+
+        // What clients are sent, without copying the rest: hidden owners are left out and the fallen stop at maxFallen.
+        // The rule is asked outside the lock, as it reads other stores; an owner new since then waits for the next build.
+        internal static ColonistRosterSnapshot BuildColonistRosterFor(Func<string, bool> hidden, int maxFallen)
+        {
+            var owners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             lock (_lock)
             {
-                foreach (KeyValuePair<string, RosterState> kv in _rosters)
-                {
-                    string owner  = kv.Key;
-                    string colony = _entries.TryGetValue(owner, out PlayerLeaderboardEntry pe) ? pe.ColonyName : "";
-                    foreach (ColonistEntry c in kv.Value?.Colonists ?? new List<ColonistEntry>())
-                        snap.Colonists.Add(new ColonistEntry
-                        {
-                            Owner = owner, Colony = colony ?? "", Id = c.Id ?? "", Name = c.Name, Title = c.Title,
-                            Age = c.Age, Days = c.Days, Kills = c.Kills,
-                            SkShooting = c.SkShooting, SkMelee = c.SkMelee, SkMedicine = c.SkMedicine,
-                            SkCrafting = c.SkCrafting, SkConstruction = c.SkConstruction,
-                        });
-                }
-                for (int i = _fallen.Count - 1; i >= 0; i--)
-                {
-                    FallenRecord f = _fallen[i];
-                    ColonistEntry c = KmhDeepCopy.Of(f.Colonist) ?? new ColonistEntry();
-                    c.Owner = f.Username;
-                    snap.Fallen.Add(new FallenColonistEntry { Colonist = c, ColonyDay = f.ColonyDay, DiedUtcTicks = f.DiedUtcTicks });
-                }
+                foreach (string o in _rosters.Keys) owners.Add(o ?? "");
+                foreach (FallenRecord f in _fallen) owners.Add(f.Username ?? "");
+            }
+            var shown = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string o in owners) if (!hidden(o)) shown.Add(o);
+            lock (_lock) return RosterLocked(shown, maxFallen);
+        }
+
+        private static ColonistRosterSnapshot RosterLocked(HashSet<string> shown, int maxFallen)
+        {
+            ColonistRosterSnapshot snap = new ColonistRosterSnapshot();
+            foreach (KeyValuePair<string, RosterState> kv in _rosters)
+            {
+                string owner  = kv.Key;
+                if (shown != null && !shown.Contains(owner ?? "")) continue;
+                string colony = _entries.TryGetValue(owner, out PlayerLeaderboardEntry pe) ? pe.ColonyName : "";
+                foreach (ColonistEntry c in kv.Value?.Colonists ?? new List<ColonistEntry>())
+                    snap.Colonists.Add(new ColonistEntry
+                    {
+                        Owner = owner, Colony = colony ?? "", Id = c.Id ?? "", Name = c.Name, Title = c.Title,
+                        Age = c.Age, Days = c.Days, Kills = c.Kills,
+                        SkShooting = c.SkShooting, SkMelee = c.SkMelee, SkMedicine = c.SkMedicine,
+                        SkCrafting = c.SkCrafting, SkConstruction = c.SkConstruction,
+                    });
+            }
+            for (int i = _fallen.Count - 1; i >= 0 && snap.Fallen.Count < maxFallen; i--)
+            {
+                FallenRecord f = _fallen[i];
+                if (shown != null && !shown.Contains(f.Username ?? "")) continue;
+                ColonistEntry c = KmhDeepCopy.Of(f.Colonist) ?? new ColonistEntry();
+                c.Owner = f.Username;
+                snap.Fallen.Add(new FallenColonistEntry { Colonist = c, ColonyDay = f.ColonyDay, DiedUtcTicks = f.DiedUtcTicks });
             }
             return snap;
         }
@@ -539,6 +597,9 @@ namespace KMHServerAddon.Features.PlayerStats
             c.Conditions   = CapStrings(c.Conditions, 80);
             c.RecentCombat = CapStrings(c.RecentCombat, 120);
 
+            // An explicit null overrides the initializer and breaks every viewer's profile window.
+            c.Skills     = c.Skills ?? new List<ColonistSkill>();
+            c.Capacities = c.Capacities ?? new List<ColonistCapacity>();
             if (c.Skills != null)
             {
                 if (c.Skills.Count > MaxListItems) c.Skills = c.Skills.GetRange(0, MaxListItems);
@@ -612,7 +673,8 @@ namespace KMHServerAddon.Features.PlayerStats
         {
             ColonistState s = Restore(loaded);
             colonists.Clear();
-            foreach (KeyValuePair<string, ColonistProfile> kv in s.Colonists) colonists[kv.Key] = kv.Value;
+            // Older builds stored null lists, which break a viewer when relayed.
+            foreach (KeyValuePair<string, ColonistProfile> kv in s.Colonists) if (kv.Value != null) colonists[kv.Key] = Sanitize(kv.Value);
             rosters.Clear();
             foreach (KeyValuePair<string, RosterState> kv in s.Rosters) rosters[kv.Key] = kv.Value;
             fallen.Clear();
@@ -640,9 +702,27 @@ namespace KMHServerAddon.Features.PlayerStats
                 pending = _colonistsPending; _colonistsPending = 0;
                 seq = JsonFileStore.NextSequence();
             }
-            bool ok = JsonFileStore.Save(KmhDataPaths.ColonistsFile, s, seq);
+            bool ok = JsonFileStore.SaveCompact(KmhDataPaths.ColonistsFile, s, seq);
             Written(KmhDataPaths.ColonistsFile, ok, pending, ref _colonistsPending);
             return ok;
+        }
+
+        internal static List<string> Usernames()
+        {
+            lock (_lock)
+            {
+                List<string> names = new List<string>(_entries.Count);
+                foreach (PlayerLeaderboardEntry e in _entries.Values) if (!string.IsNullOrEmpty(e?.Username)) names.Add(e.Username);
+                return names;
+            }
+        }
+
+        // Every derived field is joined in after the lock, so whatever a stored row holds for one is overwritten.
+        internal static PlayerLeaderboardEntry Copy(PlayerLeaderboardEntry e)
+        {
+            PlayerLeaderboardEntry c = e.ShallowClone();
+            c.Settlements = SanitizeSettlements(e.Settlements);
+            return c;
         }
 
         // Clones with guild + discord-link joined in live: affiliation is never persisted here, so it can't go stale.
@@ -652,53 +732,7 @@ namespace KMHServerAddon.Features.PlayerStats
             lock (_lock)
             {
                 s.Entries = new List<PlayerLeaderboardEntry>(_entries.Count);
-                foreach (PlayerLeaderboardEntry e in _entries.Values)
-                {
-                    s.Entries.Add(new PlayerLeaderboardEntry
-                    {
-                        Username          = e.Username,
-                        FirstSeenUtcTicks = e.FirstSeenUtcTicks,
-                        LastSeenUtcTicks  = e.LastSeenUtcTicks,
-                        ActiveSeconds     = e.ActiveSeconds,
-                        ConnectedSeconds  = e.ConnectedSeconds,
-                        SilverDonated     = e.SilverDonated,
-                        SalesEarned       = e.SalesEarned,
-                        PurchasesSpent    = e.PurchasesSpent,
-                        QuestsCompleted   = e.QuestsCompleted,
-                        QuestsPosted      = e.QuestsPosted,
-                        MarketplaceSales  = e.MarketplaceSales,
-                        SitesBuilt        = e.SitesBuilt,
-                        FrontierCaptures  = e.FrontierCaptures,
-                        WorkerXp          = e.WorkerXp,
-                        ColonyName         = e.ColonyName,
-                        ColonyAgeDays      = e.ColonyAgeDays,
-                        TimePlayedHours    = e.TimePlayedHours,
-                        Wealth             = e.Wealth,
-                        Settlements        = SanitizeSettlements(e.Settlements),
-                        Kills              = e.Kills,
-                        TopColonistName       = e.TopColonistName,
-                        TopColonistTitle      = e.TopColonistTitle,
-                        TopColonistKills      = e.TopColonistKills,
-                        LastReportUtcTicks = e.LastReportUtcTicks,
-                        ContractsBounty  = e.ContractsBounty,
-                        ContractsDeliver = e.ContractsDeliver,
-                        ContractsHunt    = e.ContractsHunt,
-                        ContractsDefend  = e.ContractsDefend,
-                        ContractsFailed  = e.ContractsFailed,
-                        ContractStreak   = e.ContractStreak,
-                        ItemsSold        = e.ItemsSold,
-                        ItemsBought      = e.ItemsBought,
-                        LargestSale      = e.LargestSale,
-                        Population       = e.Population,
-                        KillsHumanlike   = e.KillsHumanlike,
-                        KillsMechanoid   = e.KillsMechanoid,
-                        KillsAnimal      = e.KillsAnimal,
-                        RaidsSurvived    = e.RaidsSurvived,
-                        PawnsLost        = e.PawnsLost,
-                        DevelopmentScore = e.DevelopmentScore,
-                        DefenseScore     = e.DefenseScore,
-                    });
-                }
+                foreach (PlayerLeaderboardEntry e in _entries.Values) s.Entries.Add(Copy(e));
             }
             // Joined outside the lock - GuildStore/LinkedAccountsStore/SiteStore hold their own, and these never nest.
             List<Sites.Dto.SiteEntry> sites = SitesForJoin();

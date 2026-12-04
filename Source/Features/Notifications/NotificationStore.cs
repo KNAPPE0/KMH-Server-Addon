@@ -66,16 +66,40 @@ namespace KMHServerAddon.Features.Notifications
             return n;
         }
 
+        private static bool _ackUnsaved;
+
         public static bool SaveToDisk()
         {
             PersistedState s = new PersistedState();
+            long seq;
             lock (_lock)
+            {
                 foreach (KeyValuePair<string, List<NotificationDto>> kv in _byUser)
                     s.Users[kv.Key] = KmhDeepCopy.OfList(kv.Value);
-            return JsonFileStore.Save(KmhDataPaths.NotificationsFile, s);
+                seq = JsonFileStore.NextSequence();
+                _ackUnsaved = false;
+            }
+            bool ok = JsonFileStore.SaveCompact(KmhDataPaths.NotificationsFile, s, seq);
+            if (!ok) lock (_lock) _ackUnsaved = true;
+            return ok;
+        }
+
+        internal static bool AckUnsaved { get { lock (_lock) return _ackUnsaved; } }
+
+        public static void SaveIfAcked()
+        {
+            if (AckUnsaved) SaveToDisk();
         }
 
         public static void Enqueue(string user, string tone, string title, string body)
+        {
+            if (string.IsNullOrEmpty(user)) return;
+            EnqueueUnsaved(user, tone, title, body);
+            SaveToDisk();
+        }
+
+        // Only for a gather, which saves once before it delivers.
+        internal static void EnqueueUnsaved(string user, string tone, string title, string body)
         {
             if (string.IsNullOrEmpty(user)) return;
             lock (_lock)
@@ -96,7 +120,6 @@ namespace KMHServerAddon.Features.Notifications
                 });
                 TrimLocked(user, list);
             }
-            SaveToDisk();
         }
 
         public static List<NotificationDto> PeekForUser(string user)
@@ -125,6 +148,7 @@ namespace KMHServerAddon.Features.Notifications
         }
 
         // Removes only what the client said it holds: a possible duplicate is the price of never losing one.
+        // Not saved here: a crash only sends an acked notice again, under the id the client already holds and skips.
         public static int AckDelivered(string user, List<string> ids)
         {
             if (string.IsNullOrEmpty(user) || ids == null || ids.Count == 0) return 0;
@@ -135,8 +159,8 @@ namespace KMHServerAddon.Features.Notifications
                 if (!_byUser.TryGetValue(user, out List<NotificationDto> list) || list == null) return 0;
                 removed = list.RemoveAll(n => n != null && !string.IsNullOrEmpty(n.Id) && wanted.Contains(n.Id));
                 if (list.Count == 0) _byUser.Remove(user);
+                if (removed > 0) _ackUnsaved = true;
             }
-            if (removed > 0) SaveToDisk();
             return removed;
         }
 

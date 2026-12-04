@@ -13,6 +13,8 @@ namespace KMHServerAddon.Features.Discord.Patches
         private static void Postfix(ServerClient client, byte[] bytes)
         {
             if (!DiscordChatBridge.IsEnabled) return;
+            // A postfix runs even when a prefix stopped the message, so a refused login is checked here too.
+            if (Features.Enforcement.EnforcementAdmission.WasRefused(client)) return;
 
             PKT_Chat pkt;
             try { pkt = Serializer.ConvertBytesToObject<PKT_Chat>(bytes); }

@@ -10,6 +10,15 @@ namespace KMHServerAddon.Maintenance
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
+            List<BanEntry> live = BanStore.SnapshotForTest();
+            try { Bans(r); }
+            finally { BanStore.RestoreForTest(live); }
+            Tags(r);
+            return r;
+        }
+
+        private static void Bans(List<(string, bool, string)> r)
+        {
             BanStore.ResetForTest();
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
@@ -37,9 +46,10 @@ namespace KMHServerAddon.Maintenance
 
             r.Add(("bans: an entry naming nobody is refused rather than banning everyone",
                    !BanStore.Add(new BanEntry { AtUnix = now }, out _), ""));
+        }
 
-            BanStore.ResetForTest();
-
+        private static void Tags(List<(string, bool, string)> r)
+        {
             string[] tags = ServerTags.Normalize(new[]
             {
                 " PvP ", "pvp", "Role Play", "rwt-26.8.31.1", "slot-3", "notset", "", null, "kmh-1.3.1",
@@ -119,8 +129,6 @@ namespace KMHServerAddon.Maintenance
             });
             r.Add(("world chat: a relayed line names its sender and the server it came from",
                    rendered.Contains("Bob") && rendered.Contains("hello") && rendered.Contains("Vanilla"), rendered));
-
-            return r;
         }
 
         private static int CountOf(string[] values, string want)

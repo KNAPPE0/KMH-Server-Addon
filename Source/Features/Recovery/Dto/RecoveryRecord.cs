@@ -16,5 +16,9 @@ namespace KMHServerAddon.Features.Recovery.Dto
         // "held" | "delivering" | "resolved"; "delivering" is written before the value moves so a crash mid-triage says so.
         [JsonProperty("status")]      public string Status { get; set; } = "held";
         [JsonProperty("resolution")]  public string Resolution { get; set; } = "";
+        // Guild sale tax owed to this guild, User being the seller fallback. Older builds pay the seller.
+        [JsonProperty("guild")]       public string Guild { get; set; } = "";
+        // That guild's incarnation, so a name taken again by a new guild is not paid; absent on older records.
+        [JsonProperty("guild_identity", NullValueHandling = NullValueHandling.Ignore)] public string GuildIdentity { get; set; }
     }
 }

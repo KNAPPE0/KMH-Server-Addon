@@ -139,11 +139,7 @@ namespace KMHServerAddon.Features.Auctions
         internal static int DropPendingRefundsFor(string bidder)
         {
             if (string.IsNullOrEmpty(bidder)) return 0;
-            int dropped = 0;
-            lock (_lock)
-                foreach (PendingRefund p in new List<PendingRefund>(_pendingRefunds.Values))
-                    if (p != null && Eq(p.Bidder, bidder) && _pendingRefunds.Remove(p.Marker)) dropped++;
-            return dropped;
+            lock (_lock) return Util.KmhRetention.RemoveWhere(_pendingRefunds, p => p != null && Eq(p.Bidder, bidder));
         }
 
         internal static int PendingRefundCountForTest { get { lock (_lock) return _pendingRefunds.Count; } }
@@ -182,29 +178,25 @@ namespace KMHServerAddon.Features.Auctions
         // Derived per broadcast rather than stored, and it decides who may not share a serialized payload.
         public static HashSet<string> SellersOfNonPublic()
         {
-            HashSet<string> sellers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            lock (_lock)
-                foreach (AuctionDto a in _byId.Values)
-                    if (a != null && !string.IsNullOrEmpty(a.SellerUsername)
-                        && !string.Equals(a.Visibility, Guilds.GuildVisibility.Public, StringComparison.OrdinalIgnoreCase))
-                        sellers.Add(a.SellerUsername);
-            return sellers;
+            lock (_lock) return Guilds.GuildVisibility.OwnersOfNonPublic(_byId.Values, a => a.SellerUsername, a => a.Visibility);
+        }
+
+        // An auction's seller never changes, so reading it before the guild lookup cannot go stale.
+        private static string SellerOf(long auctionId)
+        {
+            lock (_lock) return _byId.TryGetValue(auctionId, out AuctionDto a) ? a?.SellerUsername : null;
         }
 
         public static AuctionSnapshot BuildSnapshot(string caller)
         {
-            string callerGuild = string.IsNullOrEmpty(caller) ? null : Guilds.GuildStore.CurrentGuildOf(caller);
+            Guilds.GuildVisibility.Reach reach = Guilds.GuildStore.ReachOf(caller, string.IsNullOrEmpty(caller) ? null : SellersOfNonPublic());
             AuctionSnapshot s = new AuctionSnapshot();
             lock (_lock)
             {
                 s.Revision = Util.KmhSnapshotRevision.Next();
                 foreach (AuctionDto a in _byId.Values)
-                {
-                    bool mine = !string.IsNullOrEmpty(caller) && Eq(a.SellerUsername, caller);
-                    if (!mine && !Guilds.GuildVisibility.IsVisibleTo(a.SellerTreasuryKey, a.Visibility, callerGuild, prefetched: true))
-                        continue;
-                    s.Auctions.Add(Clone(a));   // shallow copy so a mid-send mutation can't corrupt the serializer
-                }
+                    if (reach.SeesAs(caller, a.SellerUsername, a.SellerTreasuryKey, a.Visibility))
+                        s.Auctions.Add(Clone(a));   // shallow copy so a mid-send mutation can't corrupt the serializer
             }
             return s;
         }
@@ -215,6 +207,8 @@ namespace KMHServerAddon.Features.Auctions
             if (string.IsNullOrEmpty(seller)) return (0, "No seller.");
             if (string.IsNullOrEmpty(itemDef)) return (0, "No item.");
             if (qty <= 0) return (0, "Quantity must be > 0.");
+            string noGuild = Guilds.GuildVisibility.GuildOnlyRefusal(seller, visibility);
+            if (noGuild != null) return (0, noGuild);
             quality = Util.ItemKey.Clamp(quality);
             stuff   = stuff ?? "";
 
@@ -251,7 +245,7 @@ namespace KMHServerAddon.Features.Auctions
             }
 
             long id = 0, now = DateTime.UtcNow.Ticks;
-            bool overCap;
+            bool overCap, saved = false;
             lock (_lock)
             {
                 // Re-counted because the escrow released the lock, so a concurrent post may have taken the last slot.
@@ -279,6 +273,9 @@ namespace KMHServerAddon.Features.Auctions
                         EndsUtcTicks      = now + TimeSpan.FromHours(hours).Ticks,
                         Visibility        = Guilds.GuildVisibility.Normalize(visibility),
                     };
+                    // Saved before the lock is let go, or a bid landing first is stranded when a failed save drops the auction.
+                    saved = SaveToDisk();
+                    if (!saved) _byId.Remove(id);
                 }
             }
             if (overCap)
@@ -288,9 +285,8 @@ namespace KMHServerAddon.Features.Auctions
                 return (0, $"You already have the max {cfg.Auctions.MaxOpenPerUser} open auctions - your items were returned.");
             }
             // The escrow has already left the seller's treasury, so an unwritten auction has to hand it back.
-            if (!SaveToDisk())
+            if (!saved)
             {
-                lock (_lock) _byId.Remove(id);
                 Marketplace.MarketplaceStore.RefundPostOnMarker(post, seller, key, qty, "auction post could not be saved");
                 Transactions.KmhTransactionRepository.Settle(post);
                 return (0, "The server couldn't save that auction - your items were returned. Try again shortly.");
@@ -308,6 +304,8 @@ namespace KMHServerAddon.Features.Auctions
             if (string.IsNullOrEmpty(seller)) return (0, "No seller.");
             if (string.IsNullOrEmpty(fingerprint)) return (0, "No item.");
             if (qty <= 0) return (0, "Quantity must be > 0.");
+            string noGuild = Guilds.GuildVisibility.GuildOnlyRefusal(seller, visibility);
+            if (noGuild != null) return (0, noGuild);
 
             Economy.EconomyConfig cfg = Economy.EconomyConfig.Current;
             startingBid  = Clamp(startingBid, 1, int.MaxValue);
@@ -321,43 +319,23 @@ namespace KMHServerAddon.Features.Auctions
                     return (0, $"You already have the max {cfg.Auctions.MaxOpenPerUser} open auctions.");
             }
 
-            // Id first so the vault can stamp its marker; the row stores the exact instances, as a rebuilt copy loses state.
-            Transactions.KmhTransaction post = Transactions.KmhTransactionRepository.PrepareTake(
-                seller, Transactions.KmhTxType.Listing, "auction post (full state)", 0);
-            if (post == null) return (0, "No seller.");
-
-            List<Items.KmhThingPayload> escrow = Treasury.TreasuryStore.WithdrawPayloadsForTxn(
-                seller, fingerprint, qty, post.TakeMarker, note: "auction post escrow",
-                refundMarker: post.RefundMarker);
-            if (escrow == null || escrow.Count == 0) return (0, "Your treasury doesn't have that item to auction.");
+            // The row stores the exact instances, as a rebuilt copy loses state.
+            List<Items.KmhThingPayload> escrow = Items.KmhPayloadEscrow.TakeForPost(
+                seller, fingerprint, qty, "auction post", "auction", "auction", out Transactions.KmhTransaction post, out string takeWhy);
+            if (escrow == null) return (0, takeWhy);
             int totalUnits = Items.KmhPayloadEscrow.TotalUnits(escrow);
             Items.KmhThingPayload meta = escrow[0];
-
-            if (!Transactions.KmhTransactionRepository.CommitTake(post, escrow))
-            {
-                Treasury.TreasuryStore.ReturnPendingTake(seller, post.TakeMarker, post.RefundMarker, escrow,
-                                                        "auction post could not be recorded");
-                return (0, "The server couldn't record that auction - your items were returned.");
-            }
-            // False only for a missing owner or marker: a refused save keeps the clear in memory for the save retry.
-            if (!Treasury.TreasuryStore.ClearPendingTake(seller, post.TakeMarker))
-            {
-                Treasury.TreasuryStore.DepositEscrowOnce(seller, post.RefundMarker, 0, null, escrow,
-                                                        "auction post could not be recorded");
-                return (0, "The server couldn't record that auction - your items were returned.");
-            }
             // The same veto the compact path asks, once the def is known.
             KMH.Sdk.Server.Hooks.KmhHookVerdict vetoed = Extensibility.KmhHooks.Instance.CheckAuctionListing(
                 new KMH.Sdk.Server.Hooks.KmhAuctionListingContext(seller, meta.DefName, totalUnits, startingBid));
             if (vetoed.Denied)
             {
-                Treasury.TreasuryStore.DepositEscrowOnce(seller, post.RefundMarker, 0, null, escrow, "auction post vetoed - refund");
-                Transactions.KmhTransactionRepository.Settle(post);
+                RefundPost(post, seller, escrow, "auction post vetoed - refund");
                 return (0, vetoed.Reason);
             }
 
             long id = 0, now = DateTime.UtcNow.Ticks;
-            bool overCap;
+            bool overCap, saved = false;
             lock (_lock)
             {
                 // Re-counted because the escrow released the lock, so a concurrent post may have taken the last slot.
@@ -373,25 +351,22 @@ namespace KMHServerAddon.Features.Auctions
                         CurrentBid = 0, HighBidder = "", BidCount = 0, ListedUtcTicks = now,
                         EndsUtcTicks = now + TimeSpan.FromHours(hours).Ticks,
                         Visibility = Guilds.GuildVisibility.Normalize(visibility),
-                        EscrowPayloads = escrow, StateFingerprint = fingerprint, StateNote = Items.KmhPayloadEscrow.StateNote(meta),
+                        EscrowPayloads = escrow, StateFingerprint = fingerprint, StateNote = Items.KmhItemSafety.DescribeStateForLedger(meta),
                     };
+                    saved = SaveToDisk();
+                    if (!saved) _byId.Remove(id);
                 }
             }
             // Returned on the row's own refund marker, the key recovery uses, so a crash before Settle cannot pay twice.
             if (overCap)
             {
-                Treasury.TreasuryStore.DepositEscrowOnce(seller, post.RefundMarker, 0, null, escrow,
-                                                        "auction post refund (open-auction limit reached)");
-                Transactions.KmhTransactionRepository.Settle(post);
+                RefundPost(post, seller, escrow, "auction post refund (open-auction limit reached)");
                 return (0, $"You already have the max {cfg.Auctions.MaxOpenPerUser} open auctions - your items were returned.");
             }
             // These carry their own state, so an unwritten auction has to return the exact payloads it escrowed.
-            if (!SaveToDisk())
+            if (!saved)
             {
-                lock (_lock) _byId.Remove(id);
-                Treasury.TreasuryStore.DepositEscrowOnce(seller, post.RefundMarker, 0, null, escrow,
-                                                        "auction post could not be saved");
-                Transactions.KmhTransactionRepository.Settle(post);
+                RefundPost(post, seller, escrow, "auction post could not be saved");
                 return (0, "The server couldn't save that auction - your items were returned. Try again shortly.");
             }
             // The auction owns the payloads now, so the ledger releases its claim.
@@ -400,6 +375,9 @@ namespace KMHServerAddon.Features.Auctions
             { AuctionId = id, SellerUsername = seller, ItemDefName = meta.DefName, Qty = totalUnits, StartingBid = startingBid, BuyoutSilver = buyout, Visibility = string.IsNullOrEmpty(visibility) ? "public" : visibility });
             return (id, $"Auction posted: {totalUnits}x {meta.DisplayLabel}, starts at {Util.SilverFmt.Format(startingBid)} (full state kept).");
         }
+
+        private static void RefundPost(Transactions.KmhTransaction post, string seller, List<Items.KmhThingPayload> escrow, string note)
+            => Items.KmhPayloadEscrow.RefundPost(post, seller, escrow, note, "Auctions");
 
         // On the row's own marker: delivery precedes the row's Settle, so a crash between must not let recovery pay twice.
         private static void DeliverAuctionItem(Transactions.KmhTransaction tx, string username, AuctionDto a, string note)
@@ -448,7 +426,7 @@ namespace KMHServerAddon.Features.Auctions
             amount = Math.Min(amount, int.MaxValue);
 
             long now = DateTime.UtcNow.Ticks;
-            string bidderGuild = Guilds.GuildStore.CurrentGuildOf(bidder); // resolve before the lock
+            Guilds.GuildVisibility.Reach reach = Guilds.GuildStore.ReachOf(bidder, new[] { SellerOf(auctionId) });
 
             // Checked before the treasury is touched, so an obviously-bad bid never escrows anything.
             lock (_lock)
@@ -461,10 +439,11 @@ namespace KMHServerAddon.Features.Auctions
                 if (pa.EndsUtcTicks <= now)               { r.Reason = "This auction has ended.";            return r; }
                 if (Eq(pa.SellerUsername, bidder))        { r.Reason = "You can't bid on your own auction."; return r; }
                 // Checked on the action too, or a crafted client could bid on an id it was never shown.
-                if (!Guilds.GuildVisibility.IsVisibleTo(pa.SellerTreasuryKey, pa.Visibility, bidderGuild, prefetched: true))
+                if (!reach.Sees(pa.SellerUsername, pa.SellerTreasuryKey, pa.Visibility))
                 { r.Reason = "You can't bid on that auction."; return r; }
                 if (pa.BuyoutSilver > 0 && amount > pa.BuyoutSilver) amount = pa.BuyoutSilver;
-                long need = pa.CurrentBid > 0 ? pa.CurrentBid + pa.MinIncrement : pa.StartingBid;
+                // The increment refuses a replayed bid; a bid at the buyout settles the lot, so it cannot replay.
+                long need = CapAtBuyout(pa, pa.CurrentBid > 0 ? pa.CurrentBid + pa.MinIncrement : pa.StartingBid);
                 if (amount < need) { r.Reason = $"Bid must be at least {Util.SilverFmt.Format(need)}."; return r; }
             }
 
@@ -483,17 +462,20 @@ namespace KMHServerAddon.Features.Auctions
             AtValuePhaseForTest?.Invoke("bid-debited");
 
             // Captured before the auction stops naming the displaced bidder and the disk loses track of that silver.
-            string outgoingUser = null; long outgoingAmt = 0;
+            string outgoingUser = null, outgoingLeadTx = ""; long outgoingAmt = 0;
             lock (_lock)
                 if (_byId.TryGetValue(auctionId, out AuctionDto peek) && !string.IsNullOrEmpty(peek.HighBidder) && peek.CurrentBid > 0)
-                { outgoingUser = peek.HighBidder; outgoingAmt = peek.CurrentBid; }
+                {
+                    outgoingUser = peek.HighBidder; outgoingAmt = peek.CurrentBid;
+                    if (_leadTx.TryGetValue(auctionId, out string lt)) outgoingLeadTx = lt ?? "";
+                }
 
             Transactions.KmhTransaction outbid = null;
             if (!string.IsNullOrEmpty(outgoingUser))
             {
                 outbid = Transactions.KmhTransactionRepository.OpenReturn(
                     outgoingUser, Transactions.KmhTxType.Refund, $"auction #{auctionId} outbid", auctionId,
-                    outgoingAmt, null, null, Transactions.KmhTransactionRepository.TargetAuctionBid);
+                    outgoingAmt, null, null, Transactions.KmhTransactionRepository.TargetAuctionBid, refundOf: outgoingLeadTx);
                 if (outbid == null)
                 {
                     ReturnBid(bidTx);
@@ -511,7 +493,7 @@ namespace KMHServerAddon.Features.Auctions
                 if (_byId.TryGetValue(auctionId, out AuctionDto a)
                     && a.EndsUtcTicks > now
                     && !Eq(a.SellerUsername, bidder)
-                    && amount >= (a.CurrentBid > 0 ? a.CurrentBid + a.MinIncrement : a.StartingBid)
+                    && amount >= MinNextBid(a)
                     && LeadMatches(a, outgoingUser, outgoingAmt))
                 {
                     string wasHigh = a.HighBidder; long wasBid = a.CurrentBid;
@@ -609,6 +591,8 @@ namespace KMHServerAddon.Features.Auctions
             Transactions.KmhTransactionRepository.Settle(tx);
             return (true, "Auction cancelled - item returned to your treasury.");
         }
+
+        public static int Count { get { lock (_lock) return _byId.Count; } }
 
         // Ignores visibility, so this must never reach a normal client.
         public static List<AuctionDto> AllForAdmin()
@@ -720,15 +704,7 @@ namespace KMHServerAddon.Features.Auctions
                 {
                     if (a == null) continue;
                     if (string.Equals(a.SellerUsername, username, StringComparison.OrdinalIgnoreCase))
-                    {
-                        long item = 0;
-                        if (a.EscrowPayloads != null)
-                            foreach (Items.KmhThingPayload p in a.EscrowPayloads)
-                                item += Items.KmhItemSafety.GetTrustedMarketValue(p?.DefName ?? "") * Math.Max(1, p?.StackCount ?? 1);
-                        if (item <= 0 && a.Qty > 0)
-                            item = Items.KmhItemSafety.GetTrustedMarketValue((a.ItemDefName ?? "").Split('|')[0]) * a.Qty;
-                        v += item;
-                    }
+                        v += Items.KmhItemSafety.LotValue(a.EscrowPayloads, a.ItemDefName, a.Qty);
                     if (a.CurrentBid > 0 && string.Equals(a.HighBidder, username, StringComparison.OrdinalIgnoreCase))
                         v += a.CurrentBid;
                 }
@@ -762,11 +738,23 @@ namespace KMHServerAddon.Features.Auctions
         // Fired between a delivery and the Settle that closes its row - the only window a crash can land in.
         internal static Action<string> AtValuePhaseForTest;
 
+        private static readonly HashSet<long> _heldForFreeze = new HashSet<long>();
+
         public static SettleOutcome SettleNow(long auctionId)
         {
             SettleOutcome o = new SettleOutcome();
             AuctionDto a;
-            lock (_lock) { if (!_byId.TryGetValue(auctionId, out a)) return o; }
+            lock (_lock) { if (!_byId.TryGetValue(auctionId, out a)) { _heldForFreeze.Remove(auctionId); return o; } }
+            // Either side may hold value a frozen account minted, so the lot waits for staff to void or release it.
+            if (Moderation.KmhEconomyGuard.IsFrozen(a.SellerUsername) || Moderation.KmhEconomyGuard.IsFrozen(a.HighBidder))
+            {
+                bool first;
+                lock (_lock) first = _heldForFreeze.Add(auctionId);
+                if (first) Diagnostics.ServerLog.Warn($"Auction #{auctionId}: settlement held - the seller or high bidder is frozen for staff review.");
+                return o;
+            }
+            // Held only while the freeze lasts, so the set never outgrows the open lots.
+            lock (_lock) _heldForFreeze.Remove(auctionId);
 
             // Separate rows because the legs complete separately: one can reach its vault while the other cannot.
             bool sold = !string.IsNullOrEmpty(a.HighBidder) && a.CurrentBid > 0 && !string.IsNullOrEmpty(a.SellerUsername);
@@ -775,7 +763,7 @@ namespace KMHServerAddon.Features.Auctions
                 : Transactions.KmhTransactionRepository.OpenReturn(goodsTo, Transactions.KmhTxType.Sale,
                     $"auction #{auctionId} goods", auctionId, 0, GoodsLegOf(a), a.EscrowPayloads,
                     Transactions.KmhTransactionRepository.TargetAuction);
-            if (goodsTo != null && txGoods == null)
+            if (!string.IsNullOrEmpty(goodsTo) && txGoods == null)
             {
                 Diagnostics.ServerLog.Warn($"Auction #{auctionId}: settlement deferred - what it owes could not be written down.");
                 return o;
@@ -793,11 +781,22 @@ namespace KMHServerAddon.Features.Auctions
                 : Transactions.KmhTransactionRepository.OpenReturn(a.SellerUsername, Transactions.KmhTxType.Sale,
                     $"auction #{auctionId} payout", auctionId, plannedPayout, null, null,
                     Transactions.KmhTransactionRepository.TargetAuction);
-            if (plannedPayout > 0 && txPayout == null)
+            // The taxes ride the row whose id keys them, so boot pays them once if a crash follows the lot leaving disk.
+            Transactions.KmhTransaction txTax = txPayout ?? txGoods;
+            bool taxed = split != null && txTax != null && split.ServerTax + split.PoolReturn + split.GuildTax > 0;
+            if (taxed)
+            {
+                txTax.HouseTax = split.ServerTax + split.PoolReturn;
+                txTax.GuildTax = split.GuildTax;
+                txTax.TaxGuild = split.GuildName ?? "";
+                txTax.TaxGuildIdentity = split.GuildIdentity ?? "";
+            }
+            if ((plannedPayout > 0 && txPayout == null) || (taxed && !Transactions.KmhTransactionRepository.Update(txTax)))
             {
                 UnwindSplitBoost(split, $"auction #{auctionId} settlement deferred");
                 Transactions.KmhTransactionRepository.Abort(txGoods);
-                Diagnostics.ServerLog.Warn($"Auction #{auctionId}: settlement deferred - the payout could not be written down.");
+                Transactions.KmhTransactionRepository.Abort(txPayout);
+                Diagnostics.ServerLog.Warn($"Auction #{auctionId}: settlement deferred - the payout or its taxes could not be written down.");
                 return o;
             }
 
@@ -825,6 +824,7 @@ namespace KMHServerAddon.Features.Auctions
                     return o;
                 }
             }
+            AtValuePhaseForTest?.Invoke("removed");
 
             o.Done = true; o.Seller = a.SellerUsername; o.ItemDefName = a.ItemDefName; o.Qty = a.Qty;
 
@@ -847,7 +847,7 @@ namespace KMHServerAddon.Features.Auctions
 
             if (!string.IsNullOrEmpty(a.HighBidder) && a.CurrentBid > 0)
             {
-                // Before either delivery: the payout row replays after a crash, but the house and guild taxes would not.
+                // On the key the row names, so boot paying them again after a crash below lands nothing twice.
                 split.Settle(a.SellerUsername, $"auction #{a.Id} sold", txPayout?.Id ?? txGoods?.Id);
                 DeliverAuctionItem(txGoods, a.HighBidder, a, $"auction #{a.Id} won");
                 AtValuePhaseForTest?.Invoke("goods-delivered");
@@ -893,6 +893,12 @@ namespace KMHServerAddon.Features.Auctions
             foreach (AuctionDto a in _byId.Values) if (Eq(a.SellerUsername, seller)) open++;
             return open;
         }
+
+        // Capped so a buyout under one increment above the lead stays reachable, not locked to the leader.
+        internal static long MinNextBid(AuctionDto a) => CapAtBuyout(a, a.CurrentBid > 0 ? a.CurrentBid + a.MinIncrement : a.StartingBid);
+
+        private static long CapAtBuyout(AuctionDto a, long need)
+            => a.BuyoutSilver > 0 && a.BuyoutSilver > a.CurrentBid && need > a.BuyoutSilver ? a.BuyoutSilver : need;
 
         // The same test that captured the displaced lead above, so the two can only disagree if the lead moved.
         private static bool LeadMatches(AuctionDto a, string user, long amt)

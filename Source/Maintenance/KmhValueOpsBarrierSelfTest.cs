@@ -13,11 +13,7 @@ namespace KMHServerAddon.Maintenance
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             (Thread worker, ManualResetEventSlim release) Hold(KmhIngress from)
             {
@@ -57,23 +53,93 @@ namespace KMHServerAddon.Maintenance
                 (Thread t, ManualResetEventSlim release) = Hold(KmhIngress.Discord);
                 string dir = null, err = null;
                 bool made = false;
-                var backup = new Thread(() => made = KmhDataBackup.TryCreate("selftest-barrier", out dir, out err)) { IsBackground = true };
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                long doneMs = -1;
+                var backup = new Thread(() => { made = KmhDataBackup.TryCreate("selftest-barrier", out dir, out err); doneMs = clock.ElapsedMilliseconds; }) { IsBackground = true };
                 try
                 {
                     backup.Start();
+                    // Closed before it waits, so nothing new starts writing into what it is about to copy; a busy disk
+                    // can delay the closing itself, so it is awaited rather than sampled.
+                    bool closed = SpinWait.SpinUntil(() => KmhMaintenanceGate.IsActive, 10000);
                     bool waited = !backup.Join(400);
-                    // While it waits the gate is closed, so nothing new starts writing into what it is about to copy.
-                    bool closed = KmhMaintenanceGate.IsActive;
                     release.Set(); t.Join(5000);
-                    bool finished = backup.Join(15000);
+                    long releasedMs = clock.ElapsedMilliseconds;
+                    bool finished = backup.Join(60000);
                     bool ok = waited && closed && finished && made && dir != null && Directory.Exists(dir);
-                    return (ok, ok ? "waited for the purchase, then copied" : $"waited={waited}, gateClosed={closed}, finished={finished}, made={made} ({err})");
+                    return (ok, ok ? "waited for the purchase, then copied"
+                                   : $"waited={waited}, gateClosed={closed}, finished={finished}, made={made} ({err}); released at {releasedMs} ms, "
+                                     + $"backup done at {doneMs} ms, value moves still in flight {KmhValueOps.InFlight}, data files {SafeCount(KmhDataPaths.Folder)}");
                 }
                 finally
                 {
-                    release.Set(); t.Join(5000); backup.Join(15000);
+                    release.Set(); t.Join(5000); backup.Join(60000);
                     if (dir != null) try { Directory.Delete(dir, recursive: true); } catch { }
                 }
+            });
+
+            // The gate admits admin moves, so one started mid-backup would land half in the copy unless it waits.
+            Check("Barrier: an admin move started while a backup runs waits for the copy, then goes ahead", () =>
+            {
+                (Thread t, ManualResetEventSlim release) = Hold(KmhIngress.Discord);
+                string dir = null, err = null;
+                bool made = false;
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                long doneMs = -1;
+                var admitted = new ManualResetEventSlim(false);
+                var backup = new Thread(() => { made = KmhDataBackup.TryCreate("selftest-barrier", out dir, out err); doneMs = clock.ElapsedMilliseconds; }) { IsBackground = true };
+                var admin = new Thread(() => { using (KmhValueOps.Begin(KmhIngress.Admin, out _)) admitted.Set(); }) { IsBackground = true };
+                try
+                {
+                    backup.Start();
+                    bool closed = SpinWait.SpinUntil(() => KmhMaintenanceGate.IsActive, 10000);
+                    admin.Start();
+                    bool heldOff = !admitted.Wait(300);
+                    release.Set(); t.Join(5000);
+                    long releasedMs = clock.ElapsedMilliseconds;
+                    // A slow disk can stretch the copy well past a second; the check is about order, not speed.
+                    bool finished = backup.Join(60000), ran = admitted.Wait(5000);
+                    bool ok = closed && heldOff && finished && made && ran;
+                    return (ok, $"gateClosed={closed}, adminHeldOff={heldOff}, backupFinished={finished}, made={made} ({err}), adminRanAfter={ran}; "
+                              + $"released at {releasedMs} ms, backup done at {doneMs} ms");
+                }
+                finally
+                {
+                    release.Set(); t.Join(5000); backup.Join(60000); admin.Join(5000);
+                    if (dir != null) try { Directory.Delete(dir, recursive: true); } catch { }
+                }
+            });
+
+            // A stalled copy is held open by hand; the admin thread is joined with a bound, so an unbounded wait fails, not hangs.
+            Check("Barrier: an admin move waits for a backup's copy only so long, then refuses instead of running uncounted", () =>
+            {
+                TimeSpan had = KmhValueOps.CopyWait;
+                int baseline = KmhValueOps.InFlight;
+                bool admitted = false, returned = false, commandRan = false, dispatched = false;
+                string why = null;
+                var said = new List<string>();
+                var admin = new Thread(() =>
+                {
+                    using (KmhValueOps.Scope op = KmhValueOps.Begin(KmhIngress.Admin, out why)) admitted = op != null;
+                }) { IsBackground = true };
+                var command = new Thread(() =>
+                    AdminCommands.KmhServerCommands.Dispatch(new[] { "cancel" }, true, "selftest", l => { lock (said) said.Add(l); })) { IsBackground = true };
+                KmhValueOps.BeginCopy();
+                try
+                {
+                    KmhValueOps.CopyWait = TimeSpan.FromMilliseconds(200);
+                    admin.Start();
+                    returned = admin.Join(3000);
+                    command.Start();
+                    dispatched = command.Join(3000);
+                    lock (said) commandRan = said.Exists(l => !l.Contains("backup"));
+                }
+                finally { KmhValueOps.EndCopy(); KmhValueOps.CopyWait = had; admin.Join(5000); command.Join(5000); }
+                bool refusedCommand;
+                lock (said) refusedCommand = said.Count == 1 && said[0].Contains("backup");
+                bool ok = returned && !admitted && (why ?? "").Contains("backup") && dispatched && refusedCommand && !commandRan
+                       && KmhValueOps.InFlight == baseline;
+                return (ok, $"returned={returned} admitted={admitted} refusal='{why}'; command returned={dispatched} ran={commandRan} said='{string.Join(" | ", said)}'; inFlight {KmhValueOps.InFlight} (was {baseline})");
             });
 
             Check("Barrier: a backup refuses rather than copy while a move outlasts its wait, and reopens the gate", () =>
@@ -98,6 +164,22 @@ namespace KMHServerAddon.Maintenance
                 return (ok, ok ? "refused, nothing copied, gate open again" : $"made={made}, error={err ?? "none"}, gateReopened={reopened}");
             });
 
+            Check("Barrier: a marketplace reload refuses while a move runs, and reopens the gate", () =>
+            {
+                TimeSpan had = KmhDataBackup.QuiesceWait;
+                (Thread t, ManualResetEventSlim release) = Hold(KmhIngress.Sdk);
+                var said = new List<string>();
+                try
+                {
+                    KmhDataBackup.QuiesceWait = TimeSpan.FromMilliseconds(200);
+                    AdminCommands.KmhCleanupCommands.ReloadMarketplace(said.Add);
+                }
+                finally { KmhDataBackup.QuiesceWait = had; release.Set(); t.Join(5000); }
+                bool refused = said.Exists(l => l.Contains("NOT reloaded"));
+                bool reopened = !KmhMaintenanceGate.IsActive;
+                return (refused && reopened, $"refused={refused} gateReopened={reopened} said='{string.Join(" | ", said)}'");
+            });
+
             Check("Barrier: an economy reset purges nothing while a move runs, and finishes on its retry", () =>
             {
                 string who = "selftest_barrier_" + Guid.NewGuid().ToString("N").Substring(0, 8);
@@ -112,7 +194,7 @@ namespace KMHServerAddon.Maintenance
                     Features.Economy.KmhEconomyReset.QuiesceWait = TimeSpan.FromMilliseconds(200);
                     if (!Features.Economy.KmhEconomyReset.Begin(who, "", Features.Economy.KmhResetScope.Player, out string why))
                         return (false, "begin: " + why);
-                    Features.Economy.KmhEconomyReset.Run(who, "");
+                    Features.Economy.KmhEconomyReset.Run(who);
                     long during = TreasuryStore.GetPersonalSilver(who);
                     bool stalled = Features.Economy.KmhEconomyReset.StalledForTest && Features.Economy.KmhEconomyReset.InProgress;
                     release.Set(); t.Join(5000);
@@ -167,6 +249,12 @@ namespace KMHServerAddon.Maintenance
             });
 
             return r;
+        }
+
+        private static int SafeCount(string folder)
+        {
+            try { return Directory.GetFiles(folder, "*", SearchOption.AllDirectories).Length; }
+            catch { return -1; }
         }
     }
 }

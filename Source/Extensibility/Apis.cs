@@ -44,10 +44,15 @@ namespace KMHServerAddon.Extensibility
             return result;
         }
 
-        public bool DepositSilver (string u, int amount, string note = "") => KmhSdkGate.Run("treasury deposit",  () => Features.Treasury.TreasuryStore.DepositSilver (u, amount, note));
-        public bool WithdrawSilver(string u, int amount, string note = "") => KmhSdkGate.Run("treasury withdraw", () => Features.Treasury.TreasuryStore.WithdrawSilver(u, amount, note));
-        public bool DepositItem   (string u, string def, int qty, string note = "") => KmhSdkGate.Run("treasury item deposit",  () => Features.Treasury.TreasuryStore.DepositItem  (u, def, qty, note));
-        public bool WithdrawItem  (string u, string def, int qty, string note = "") => KmhSdkGate.Run("treasury item withdraw", () => Features.Treasury.TreasuryStore.WithdrawItem (u, def, qty, note));
+        public bool DepositSilver (string u, int amount, string note = "") => KmhSdkGate.Run("treasury deposit",  u, () => Features.Treasury.TreasuryStore.DepositSilver (u, amount, note));
+        public bool WithdrawSilver(string u, int amount, string note = "") => KmhSdkGate.Run("treasury withdraw", u, () => Features.Treasury.TreasuryStore.WithdrawSilver(u, amount, note));
+        public bool WithdrawItem  (string u, string def, int qty, string note = "") => KmhSdkGate.Run("treasury item withdraw", u, () => Features.Treasury.TreasuryStore.WithdrawItem (u, def, qty, note));
+
+        // The same item-key rules a player's deposit meets, or an extension could bank silver as an item stack.
+        public bool DepositItem(string u, string def, int qty, string note = "")
+            => Util.KmhSafe.IsItemKey(def) && !Items.KmhItemSafety.IsSilverDef(def)
+               && Items.KmhItemSafety.IsCompactDepositSafe(Util.ItemKey.DefOf(def), out _)
+               && KmhSdkGate.Run("treasury item deposit", u, () => Features.Treasury.TreasuryStore.DepositItem(u, def, qty, note));
     }
 
     // The router gates inbound packets; an extension reaches the same stores without passing through it.
@@ -57,9 +62,13 @@ namespace KMHServerAddon.Extensibility
         private static readonly Util.KmhRateWindow _log = new Util.KmhRateWindow();
 
         // Through admission, so a reset refuses an extension as it refuses a player and waits for a move it started.
-        public static Maintenance.KmhValueOps.Scope Begin(string what)
+        // A staff freeze or ban stops the account's value moves at every ingress, an extension's included.
+        private static Maintenance.KmhValueOps.Scope Begin(string what, string account, out string refusal)
         {
-            Maintenance.KmhValueOps.Scope op = Maintenance.KmhValueOps.Begin(Maintenance.KmhIngress.Sdk, out string refusal);
+            refusal = !string.IsNullOrEmpty(account) && (Features.Moderation.BanGate.IsBannedAccount(account)
+                                                         || Features.Moderation.KmhEconomyGuard.IsFrozen(account))
+                ? $"'{account}' is banned or frozen" : null;
+            Maintenance.KmhValueOps.Scope op = refusal == null ? Maintenance.KmhValueOps.Begin(Maintenance.KmhIngress.Sdk, out refusal) : null;
             if (op != null) return op;
             // One line a minute per call site: an extension retrying in a loop must not bury the console.
             bool say;
@@ -68,8 +77,19 @@ namespace KMHServerAddon.Extensibility
             return null;
         }
 
-        public static bool Run(string what, Func<bool> move) { using (Maintenance.KmhValueOps.Scope op = Begin(what)) return op != null && move(); }
-        public static long Run(string what, Func<long> move) { using (Maintenance.KmhValueOps.Scope op = Begin(what)) return op != null ? move() : 0L; }
+        public static bool Run(string what, string account, Func<bool> move) { using (Maintenance.KmhValueOps.Scope op = Begin(what, account, out _)) return op != null && move(); }
+        public static long Run(string what, string account, Func<long> move) { using (Maintenance.KmhValueOps.Scope op = Begin(what, account, out _)) return op != null ? move() : 0L; }
+
+        public static bool Run(string what, string account, out string reason, Func<(bool ok, string why)> move)
+        {
+            using (Maintenance.KmhValueOps.Scope op = Begin(what, account, out reason))
+            {
+                if (op == null) return false;
+                (bool ok, string why) = move();
+                reason = why;
+                return ok;
+            }
+        }
     }
 
     internal sealed class MarketplaceApiImpl : IMarketplaceApi
@@ -102,16 +122,22 @@ namespace KMHServerAddon.Extensibility
         }
 
         public long Post(string seller, string def, int qty, int price, string visibility = "public", int expiresHours = 0)
-            => KmhSdkGate.Run("marketplace post", () => Features.Marketplace.MarketplaceStore.Post(seller, def, qty, price, visibility, expiresHours));
+            => KmhSdkGate.Run("marketplace post", seller, () => Features.Marketplace.MarketplaceStore.Post(seller, def, qty, price, visibility, expiresHours));
 
         public bool Cancel(string caller, long listingId)
-            => KmhSdkGate.Run("marketplace cancel", () => Features.Marketplace.MarketplaceStore.Cancel(caller, listingId));
+            => KmhSdkGate.Run("marketplace cancel", caller, () => Features.Marketplace.MarketplaceStore.Cancel(caller, listingId));
 
         public bool Buy(string buyer, long listingId, int qty, out string sellerUsername)
         {
-            sellerUsername = null;
-            using (Maintenance.KmhValueOps.Scope op = KmhSdkGate.Begin("marketplace buy"))
-                return op != null && Features.Marketplace.MarketplaceStore.Buy(buyer, listingId, qty, out sellerUsername);
+            string seller = null;
+            bool ok = KmhSdkGate.Run("marketplace buy", buyer, () => Features.Marketplace.MarketplaceStore.Buy(buyer, listingId, qty, out seller));
+            sellerUsername = seller;
+            if (ok)
+            {
+                Features.Marketplace.MarketplaceHandler.PushTreasuryTo(buyer);
+                Features.Marketplace.MarketplaceHandler.AfterSale(buyer, seller);
+            }
+            return ok;
         }
     }
 
@@ -151,18 +177,27 @@ namespace KMHServerAddon.Extensibility
         // Posting escrows the poster's vault, so it is gated: a post landing mid-reset survives as a refundable bounty.
         public long PostDeliverItem(string poster, string title, string desc, int bounty,
                                     string targetDef, int targetQty, string visibility = "public", int expiresHours = 0)
-            => KmhSdkGate.Run("quest post", () => Features.Quests.QuestStore.Post(poster, Features.Quests.Dto.QuestEntry.KindDeliverItem, visibility,
-                title, desc, bounty, targetDef, targetQty, expiresHours));
+            => Posted(poster, KmhSdkGate.Run("quest post", poster, () => Features.Quests.QuestStore.Post(poster, Features.Quests.Dto.QuestEntry.KindDeliverItem, visibility,
+                title, desc, bounty, targetDef, targetQty, expiresHours)));
 
         public long PostBounty(string poster, string title, string desc, int bounty,
                                string visibility = "public", int expiresHours = 0)
-            => KmhSdkGate.Run("quest post", () => Features.Quests.QuestStore.Post(poster, Features.Quests.Dto.QuestEntry.KindBounty, visibility,
-                title, desc, bounty, targetItemDefName: "", targetItemQty: 0, expiresInHours: expiresHours));
+            => Posted(poster, KmhSdkGate.Run("quest post", poster, () => Features.Quests.QuestStore.Post(poster, Features.Quests.Dto.QuestEntry.KindBounty, visibility,
+                title, desc, bounty, targetItemDefName: "", targetItemQty: 0, expiresInHours: expiresHours)));
 
-        public bool Claim   (string user, long id) => KmhSdkGate.Run("quest claim",   () => Features.Quests.QuestStore.Claim   (user, id));
-        public bool Submit  (string user, long id) => KmhSdkGate.Run("quest submit",  () => Features.Quests.QuestStore.Submit  (user, id, out _));
-        public bool Approve (string user, long id) => KmhSdkGate.Run("quest approve", () => Features.Quests.QuestStore.Approve (user, id, out _));
-        public bool Cancel  (string user, long id) => KmhSdkGate.Run("quest cancel",  () => Features.Quests.QuestStore.Cancel  (user, id));
+        // Boards and the poster's vault refresh as for a player's post; QuestsPosted stays the extension's to bump, as in 1.3.1.1.
+        private static long Posted(string poster, long id)
+        {
+            if (id <= 0) return id;
+            Features.Quests.QuestHandler.BroadcastSnapshot();
+            Features.Treasury.TreasuryHandler.PushTo(poster);
+            return id;
+        }
+
+        public bool Claim   (string user, long id) => KmhSdkGate.Run("quest claim",   user, () => Features.Quests.QuestStore.Claim   (user, id));
+        public bool Submit  (string user, long id) => KmhSdkGate.Run("quest submit",  user, () => Features.Quests.QuestStore.Submit  (user, id, out _));
+        public bool Approve (string user, long id) => KmhSdkGate.Run("quest approve", user, () => Features.Quests.QuestStore.Approve (user, id, out _));
+        public bool Cancel  (string user, long id) => KmhSdkGate.Run("quest cancel",  user, () => Features.Quests.QuestStore.Cancel  (user, id));
     }
 
     internal sealed class GuildApiImpl : IGuildApi
@@ -188,27 +223,59 @@ namespace KMHServerAddon.Extensibility
 
         // Membership and rank decide who may spend a guild's silver later, so they are gated like a value move.
         public bool CreateGuild(string name)
-            => KmhSdkGate.Run("guild create", () => Features.Guilds.GuildStore.CreateGuild(name));
+            => KmhSdkGate.Run("guild create", null, () => Features.Guilds.GuildStore.CreateGuild(name));
+
+        // Only the ranks the SDK documents: "owner" moves by transfer alone, and an unknown rank would grant nothing.
+        private static readonly HashSet<string> AddableRanks = new HashSet<string>(StringComparer.Ordinal)
+        {
+            Features.Guilds.Dto.GuildMemberDto.RankMember, Features.Guilds.Dto.GuildMemberDto.RankOfficer,
+            Features.Guilds.Dto.GuildMemberDto.RankModerator, Features.Guilds.Dto.GuildMemberDto.RankAdmin,
+        };
+
         public bool AddMember(string username, string guildName, string rank = "member")
-            => KmhSdkGate.Run("guild add member", () => Features.Guilds.GuildStore.AddMember(username, guildName, rank));
+        {
+            string r = string.IsNullOrWhiteSpace(rank) ? Features.Guilds.Dto.GuildMemberDto.RankMember : rank.Trim().ToLowerInvariant();
+            return AddableRanks.Contains(r)
+                && KmhSdkGate.Run("guild add member", username, () => Features.Guilds.GuildStore.AddMember(username, guildName, r));
+        }
+
         public bool SetMotd(string guildName, string motd)
-            => KmhSdkGate.Run("guild motd", () => Features.Guilds.GuildStore.SetMotdByName(guildName, motd));
+            => KmhSdkGate.Run("guild motd", null, () => Features.Guilds.GuildStore.SetMotdByName(guildName, motd));
 
         public long GetGuildSilver(string guildName)                      => Features.Treasury.TreasuryStore.GetGuildSilver(guildName);
         public bool DepositGuildSilver(string guildName, int amount, string contributor, string note = "")
-            => KmhSdkGate.Run("guild vault deposit", () => Features.Treasury.TreasuryStore.DepositGuildSilver(guildName, amount, contributor, note));
+            => KmhSdkGate.Run("guild vault deposit", contributor, () => Features.Treasury.TreasuryStore.DepositGuildSilver(guildName, amount, contributor, note));
         public bool WithdrawGuildSilver(string guildName, int amount, string actor, string note = "")
-            => KmhSdkGate.Run("guild vault withdraw", () => Features.Treasury.TreasuryStore.WithdrawGuildSilver(guildName, amount, actor, note));
+            => KmhSdkGate.Run("guild vault withdraw", actor, () => Features.Treasury.TreasuryStore.WithdrawGuildSilver(guildName, amount, actor, note));
     }
 
     internal sealed class LinkedAccountsApiImpl : ILinkedAccountsApi
     {
-        public bool   IsLinked(string username) => Features.LinkedAccounts.LinkedAccountsStore.IsLinked(username);
+        // An extension may act as whoever these name, so every answer is the resolver's act answer.
+        public bool   IsLinked(string username) => DiscordIdFor(username) != 0;
+        // Named only when IsLinked says so, from the link the player acts through: the accepted Global one, else the code.
         public string DiscordDisplayFor(string username)
-            => Features.LinkedAccounts.LinkedAccountsStore.TryGetLink(username, out string display) ? display : null;
-        public ulong  DiscordIdFor(string username) => Features.LinkedAccounts.LinkedAccountsStore.DiscordIdFor(username);
+        {
+            ulong id = DiscordIdFor(username);
+            if (id == 0) return null;
+            Features.LinkedAccounts.GlobalDiscordLink g = Features.LinkedAccounts.LinkedAccountsStore.GlobalLinkFor(username);
+            if (g != null && g.IsAccepted && g.Snowflake == id)
+            {
+                string shown = Features.LinkedAccounts.DiscordIdentity.ShowName(g.DiscordUsername);
+                return shown.Length > 0 ? shown : null;
+            }
+            return Features.LinkedAccounts.LinkedAccountsStore.TryGetLink(username, out string display) ? display : null;
+        }
+        public ulong  DiscordIdFor(string username)
+            => Features.LinkedAccounts.DiscordIdentity.DiscordFor(username, Features.LinkedAccounts.DiscordIdentity.Act);
         public string UsernameByDiscordId(ulong discordId)
-            => Features.LinkedAccounts.LinkedAccountsStore.FindUsernameByDiscordId(discordId);
+            => Features.LinkedAccounts.DiscordIdentity.PlayerFor(discordId, Features.LinkedAccounts.DiscordIdentity.Act);
+
+        public async System.Threading.Tasks.Task<string> ConfirmForEconomyAsync(ulong discordId)
+        {
+            await Features.LinkedAccounts.DiscordIdentity.ConfirmForEconomyAsync(discordId).ConfigureAwait(false);
+            return Features.LinkedAccounts.DiscordIdentity.PlayerFor(discordId, Features.LinkedAccounts.DiscordIdentity.Economy);
+        }
     }
 
     internal sealed class PlayerStatsApiImpl : IPlayerStatsApi
@@ -327,30 +394,27 @@ namespace KMHServerAddon.Extensibility
 
         public long Post(string sellerUsername, string itemDefName, string stuffDefName, int quality, int qty,
                          long startingBid, long minIncrement, long buyoutSilver, int durationHours, string visibility = "public")
-            => KmhSdkGate.Run("auction post", () => Features.Auctions.AuctionStore.Post(sellerUsername, itemDefName, stuffDefName, quality, qty,
+            => KmhSdkGate.Run("auction post", sellerUsername, () => Features.Auctions.AuctionStore.Post(sellerUsername, itemDefName, stuffDefName, quality, qty,
                                                    startingBid, minIncrement, buyoutSilver, durationHours, visibility).id);
 
         public bool Bid(string bidderUsername, long auctionId, long amount, out string reason)
         {
-            using (Maintenance.KmhValueOps.Scope op = KmhSdkGate.Begin("auction bid"))
+            Features.Auctions.AuctionStore.BidResult placed = null;
+            bool ok = KmhSdkGate.Run("auction bid", bidderUsername, out reason, () =>
             {
-                if (op == null) { reason = Maintenance.KmhMaintenanceGate.Describe(); return false; }
-                Features.Auctions.AuctionStore.BidResult r = Features.Auctions.AuctionStore.Bid(bidderUsername, auctionId, amount);
-                reason = r.Reason;
-                return r.Ok;
+                placed = Features.Auctions.AuctionStore.Bid(bidderUsername, auctionId, amount);
+                return (placed.Ok, placed.Reason);
+            });
+            if (ok)
+            {
+                Features.Auctions.AuctionHandler.PushUser(bidderUsername);
+                Features.Auctions.AuctionHandler.AfterBid(placed);
             }
+            return ok;
         }
 
         public bool Cancel(string sellerUsername, long auctionId, out string reason)
-        {
-            using (Maintenance.KmhValueOps.Scope op = KmhSdkGate.Begin("auction cancel"))
-            {
-                if (op == null) { reason = Maintenance.KmhMaintenanceGate.Describe(); return false; }
-                (bool ok, string why) = Features.Auctions.AuctionStore.Cancel(sellerUsername, auctionId);
-                reason = why;
-                return ok;
-            }
-        }
+            => KmhSdkGate.Run("auction cancel", sellerUsername, out reason, () => Features.Auctions.AuctionStore.Cancel(sellerUsername, auctionId));
     }
 
     internal sealed class WorldApiImpl : IWorldApi
@@ -386,30 +450,19 @@ namespace KMHServerAddon.Extensibility
         }
 
         public bool FireEvent(string type, double magnitude, string target, int durationMinutes, out string reason)
-            => Gated("world event", out reason, () => Features.World.WorldEngine.FireEvent(type, magnitude, target, durationMinutes, Actor));
+            => KmhSdkGate.Run("world event", null, out reason, () => Features.World.WorldEngine.FireEvent(type, magnitude, target, durationMinutes, Actor));
 
         public bool EndEvent(string type, out string reason)
-            => Gated("world event end", out reason, () => Features.World.WorldEngine.EndEvent(type));
+            => KmhSdkGate.Run("world event end", null, out reason, () => Features.World.WorldEngine.EndEvent(type));
 
         // Creating one reserves silver from the house pool and ending one returns it, so both are value moves.
         public bool CreateQuest(string kind, string objective, string targetDefName, int goalQty, long reward,
                                 int durationMinutes, string title, string description, out string reason)
-            => Gated("world quest create", out reason, () => Features.World.WorldEngine.CreateWorldQuest(kind, objective, targetDefName, goalQty,
+            => KmhSdkGate.Run("world quest create", null, out reason, () => Features.World.WorldEngine.CreateWorldQuest(kind, objective, targetDefName, goalQty,
                                                                                                       reward, durationMinutes, title, description, Actor));
 
         public bool EndQuest(long questId, out string reason)
-            => Gated("world quest end", out reason, () => Features.World.WorldEngine.EndWorldQuest(questId, Actor));
-
-        private static bool Gated(string what, out string reason, Func<(bool ok, string why)> move)
-        {
-            using (Maintenance.KmhValueOps.Scope op = KmhSdkGate.Begin(what))
-            {
-                if (op == null) { reason = Maintenance.KmhMaintenanceGate.Describe(); return false; }
-                (bool ok, string why) = move();
-                reason = why;
-                return ok;
-            }
-        }
+            => KmhSdkGate.Run("world quest end", null, out reason, () => Features.World.WorldEngine.EndWorldQuest(questId, Actor));
 
         public bool   IsTaxHoliday()                            => Features.World.WorldStore.IsTaxHoliday();
         public double MarketPayoutMultiplierFor(string itemDef) => Features.World.WorldStore.MarketPayoutMultiplierFor(itemDef);

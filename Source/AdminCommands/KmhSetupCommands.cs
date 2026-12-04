@@ -94,16 +94,17 @@ namespace KMHServerAddon.AdminCommands
 
             Features.Discord.DiscordConfig d = Features.Discord.DiscordBridge.Config;
             bool discordOn = d != null && d.IsEnabled;
+            // A token on file is not a bot in the channel; only a live connection counts as done.
+            string live = Features.Discord.DiscordHealth.LiveState(out bool connected);
             steps.Add(new SetupStep
             {
                 Name   = "Discord",
                 State  = d == null || !d.Enabled ? SetupState.Optional
-                       : discordOn ? SetupState.Done : SetupState.Todo,
-                Detail = d == null || !d.Enabled ? "off"
-                       : discordOn ? "connected"
-                       : "enabled but no bot token - set KMH_DISCORD_BOT_TOKEN or Bot.Token",
-                Next   = d != null && d.Enabled && !discordOn
-                       ? "set the bot token, then restart the server" : "",
+                       : connected ? SetupState.Done : SetupState.Todo,
+                Detail = live,
+                Next   = d == null || !d.Enabled || connected ? ""
+                       : !discordOn ? "set the bot token, then restart the server"
+                       : "kmh doctor",
             });
 
             if (discordOn)
@@ -171,11 +172,13 @@ namespace KMHServerAddon.AdminCommands
             string who = args != null && args.Length > 2 ? args[2].Trim() : "";
             if (who.Length == 0) { reply("Usage: kmh setup owner <in-game name>"); return; }
 
-            StaffConfig cfg = StaffConfig.Current;
-            if (cfg == null) { reply("Staff config is unavailable."); return; }
+            StaffConfig live = StaffConfig.Current;
+            if (live == null) { reply("Staff config is unavailable."); return; }
 
             if (StaffRegistry.IsOwner(who)) { reply($"'{who}' is already the owner."); return; }
 
+            // Changed on a copy: a save that fails must not leave an owner granted in memory until the next restart.
+            StaffConfig cfg = Persistence.KmhDeepCopy.Of(live);
             cfg.Owners ??= new List<string>();
             cfg.Owners.Add(who);
             cfg.Normalize();

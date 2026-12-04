@@ -30,12 +30,12 @@ namespace KMHServerAddon.Policy
 
             if (pre.Get(K.FeePercent) is double fee)
             {
-                double c = Clamp(fee, 0.0, 50.0);
+                double c = Util.KmhSafe.Clamp(fee, 0.0, 50.0);
                 if (c != fee) s[K.FeePercent] = c;
             }
             if (pre.Get(K.CooldownSeconds) is int cd)
             {
-                int c = cd < 0 ? 0 : (cd > 3600 ? 3600 : cd);
+                int c = Util.KmhSafe.Clamp(cd, 0, 3600);
                 if (c != cd) s[K.CooldownSeconds] = c;
             }
             if (pre.Get(K.MaxPerTransaction) is long max && max < -1L)
@@ -43,7 +43,5 @@ namespace KMHServerAddon.Policy
 
             return s;
         }
-
-        private static double Clamp(double v, double lo, double hi) => v < lo ? lo : (v > hi ? hi : v);
     }
 }

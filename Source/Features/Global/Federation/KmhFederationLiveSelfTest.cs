@@ -76,16 +76,18 @@ namespace KMHServerAddon.Features.Global.Federation
                 case "boot":
                 {
                     FeaturesConfig f = FeaturesConfig.Current;
-                    Add("a fresh server ships Federation on and the treasury off, unlisted",
-                        f.GuildFederation && !f.ConnectedTreasury && !cfg.Enabled && cfg.BackendIdentity,
-                        $"federation={f.GuildFederation} treasury={f.ConnectedTreasury} listed={cfg.Enabled} backend={cfg.BackendIdentity}");
+                    Add("a fresh server ships Federation on, the treasury off, unlisted, and its private identity off until the owner opts in",
+                        f.GuildFederation && !f.ConnectedTreasury && !cfg.Enabled && !cfg.BackendIdentity && !KmhGlobalBackend.Allowed,
+                        $"federation={f.GuildFederation} treasury={f.ConnectedTreasury} listed={cfg.Enabled} backend={cfg.BackendIdentity} allowed={KmhGlobalBackend.Allowed}");
+                    cfg.BackendIdentity = true;
+                    cfg.Save();
                     KmhGlobalService.Start();
                     // Registration is immediate; the first beat waits up to a minute for RWT's config, absent here.
                     DateTime until = DateTime.UtcNow.AddSeconds(100);
                     while (DateTime.UtcNow < until && KmhGlobalRegistrar.LastSuccessUtc == default) Thread.Sleep(500);
                     bool beat = KmhGlobalRegistrar.LastSuccessUtc != default;
                     KmhGlobalService.Stop();
-                    Add("it registers a private identity and heartbeats on its own",
+                    Add("once opted in, it registers a private identity and heartbeats on its own",
                         GlobalSetupState.Current_.BackendRegistered && KmhGlobalService.BackendMode && beat,
                         $"registered={GlobalSetupState.Current_.BackendRegistered} backend={KmhGlobalService.BackendMode} beat={beat} error={KmhGlobalBackend.LastError}");
                     share["booted"] = me;
@@ -361,11 +363,11 @@ namespace KMHServerAddon.Features.Global.Federation
                         landed &= Vault(e.Key) - before[e.Key] == e.Value;
                         vault[e.Key] = Vault(e.Key);
                     }
-                    bool marked = done.TrueForAll(o => KMHServerAddon.Features.Treasury.TreasuryStore.HasGuildMarker(
+                    bool marked = done.TrueForAll(o => KMHServerAddon.Features.Treasury.TreasuryStore.KnowsGuildTxnMarker(
                         Guild, KMHServerAddon.Features.Treasury.TreasuryStore.OneTimeRewardPrefix + o.Id));
                     Add("each reward lands once, in this guild's own vault on this server",
                         paid == done.Count && again == 0 && landed && marked,
-                        $"paid={paid} then {again} vault={vault.ToString(Newtonsoft.Json.Formatting.None)} marked={marked}");
+                        $"paid={paid} then {again} vault={KMHServerAddon.Util.KmhJsonText.Of(vault)} marked={marked}");
                     share["rewarded"] = new JArray(done.ConvertAll(o => o.Id).ToArray());
                     share["vault"] = vault;
                     Save();

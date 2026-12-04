@@ -10,10 +10,25 @@ namespace KMHServerAddon.Features.Global
     // Relays bridged Discord lines; Global charges them to the owner's account, so the owner stays answerable.
     internal static class KmhGlobalChatRelay
     {
-        // Global's limiter is the authority; this only stops a Discord flood aging out the heartbeat's nonce window.
+        // Global takes 5 lines per owner in any 10 s, so a burst sent faster loses every line past the fifth.
         private const int    MaxQueued = 100;
-        private const int    PaceMs    = 900;
+        internal const int   PaceMs    = 2100;
         private const int    MaxBody   = 500;
+
+        // Global relays only for a server it granted; until it is asked again the channel stays KmhChat's.
+        private const string NotPermitted = "KMH-GCH-908";
+        private static readonly TimeSpan RefusalHold = TimeSpan.FromMinutes(10);
+        private static long _refusedUntilTicks;
+
+        internal static bool HeldByRefusal => DateTime.UtcNow.Ticks < Interlocked.Read(ref _refusedUntilTicks);
+
+        private static void NoteRefusal(GlobalCallResult r)
+        {
+            if (r == null || r.ErrorCode != NotPermitted) return;
+            if (Interlocked.Exchange(ref _refusedUntilTicks, DateTime.UtcNow.Add(RefusalHold).Ticks) == 0)
+                ServerLog.Warn("Global chat relay: Global has not granted this server world chat relay (KMH-GCH-908) - "
+                             + "the world chat channel is left to KmhChat, and Global is asked again every 10 minutes.");
+        }
 
         private struct Pending { public string Name; public string Body; public string Source; }
 
@@ -29,7 +44,8 @@ namespace KMHServerAddon.Features.Global
                 GlobalConfig cfg = GlobalConfig.Current;
                 return cfg != null && cfg.Enabled
                     && GlobalSetupState.Current_.IsOwnerRegistered
-                    && !string.IsNullOrEmpty(KmhServerIdentity.Id);
+                    && !string.IsNullOrEmpty(KmhServerIdentity.Id)
+                    && !HeldByRefusal;
             }
         }
 
@@ -102,7 +118,8 @@ namespace KMHServerAddon.Features.Global
                                                  .ConfigureAwait(false);
                 if (r.Ok) return;
 
-                // Never retried: a retry of a filtered or rate-limited line is the same line arriving again.
+                // Never retried: a retry of a filtered line is the same line arriving again.
+                NoteRefusal(r);
                 ServerLog.Verbose($"Global chat relay: refused ({r.ErrorCode}).");
             }
             catch (Exception ex) { ServerLog.Verbose($"Global chat relay: post failed ({ex.GetType().Name})."); }
@@ -128,6 +145,7 @@ namespace KMHServerAddon.Features.Global
                 KmhGlobalClient client = new KmhGlobalClient(cfg.BaseUrl);
                 GlobalCallResult r = await client.PostAsync("/api/v1/chat/global/relay/recent", body, null, ct)
                                                  .ConfigureAwait(false);
+                if (!r.Ok) NoteRefusal(r);
                 if (!r.Ok || r.Body == null) return null;
 
                 List<WorldChatLine> lines = new List<WorldChatLine>();
@@ -145,7 +163,6 @@ namespace KMHServerAddon.Features.Global
                         OriginServerId   = (string)o["origin_server_id"] ?? "",
                         OriginServerName = (string)o["origin_server_name"] ?? "",
                         RelaySource      = (string)o["relay_source"] ?? "",
-                        SentAtUnix       = (long?)o["sent_at"] ?? 0,
                     });
                 }
                 return lines;
@@ -157,7 +174,11 @@ namespace KMHServerAddon.Features.Global
             }
         }
 
-        internal static void ClearForTest() { lock (_lock) { _queue.Clear(); _dropped = 0; _draining = false; } }
+        internal static void ClearForTest()
+        {
+            lock (_lock) { _queue.Clear(); _dropped = 0; _draining = false; }
+            Interlocked.Exchange(ref _refusedUntilTicks, 0);
+        }
     }
 
     internal sealed class WorldChatLine
@@ -168,6 +189,5 @@ namespace KMHServerAddon.Features.Global
         public string OriginServerId   = "";
         public string OriginServerName = "";
         public string RelaySource      = "";
-        public long   SentAtUnix;
     }
 }

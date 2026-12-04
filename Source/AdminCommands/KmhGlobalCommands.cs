@@ -11,6 +11,9 @@ namespace KMHServerAddon.AdminCommands
     {
         // A hair longer than the client's own 20s, so a real timeout reports as a timeout.
         private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(25);
+        // How long a console command waits for the background worker that drives the same change.
+        internal static TimeSpan GateWait = TimeSpan.FromSeconds(25);
+        internal const string Busy = "Colony Nexus Global is still finishing a step in the background; try again in a moment.";
 
         // fromConsole comes from the caller: an RWT account can be called "console".
         public static void Run(string[] args, string actorName, Action<string> reply, bool fromConsole)
@@ -56,7 +59,7 @@ namespace KMHServerAddon.AdminCommands
                         ? "  Identity     none yet - a private one is registered for Guild Federation"
                           + (string.IsNullOrEmpty(KmhGlobalBackend.LastError) ? "" : $" (last try: {KmhGlobalBackend.LastError})")
                         : "  Identity     none - Guild Federation cannot reach Colony Nexus Global"
-                          + (cfg.BackendIdentity ? "" : " (turned off by 'kmh global disable')"));
+                          + (cfg.BackendIdentity ? "" : " (the private identity is off: 'KMHServerAddon setup configure' or BackendIdentity=true in Config/Global.json turns it on)"));
             reply($"  Endpoint     {cfg.BaseUrl}");
             reply($"  Server id    {(string.IsNullOrEmpty(KmhServerIdentity.Id) ? "(none yet)" : KmhServerIdentity.Id)}");
             reply($"  Signing key  {(KmhServerKey.Exists ? KmhGlobalSigning.ShortFingerprint(KmhServerKey.Fingerprint) : "(not created yet)")}");
@@ -300,13 +303,15 @@ namespace KMHServerAddon.AdminCommands
                 return;
             }
 
-            KmhGlobalRegistrar.ClearRevokedForTest();
+            KmhGlobalRegistrar.ClearRevoked();
             ServerLog.Warn($"Global: local identity unlinked by console{(string.IsNullOrEmpty(serverId) ? "" : $" (was {serverId})")}. "
                          + "Heartbeats stopped; this server is no longer using any Global credential.");
             reply(string.IsNullOrEmpty(serverId)
                 ? "Forgotten. This server holds no Colony Nexus Global identity."
                 : $"Forgotten the Colony Nexus Global registration of {serverId}. This server no longer heartbeats.");
             reply("  The server id and signing key are kept; 'kmh global setup' links this same identity again.");
+            if (cfg.BackendIdentity && Features.FeaturesConfig.Current.GuildFederation)
+                reply("  The private identity for Guild Federation is still on and registers again at the next start; 'kmh global disable' stops it.");
         }
 
         // Keeps the Global registration for re-enabling, but stops Federation too: "disable" means send Global nothing.
@@ -319,10 +324,13 @@ namespace KMHServerAddon.AdminCommands
             cfg.BackendIdentity = false;
             bool written = cfg.Save();
             KmhGlobalService.Stop();
-            reply(written
+            // A pending key change kept talking to Global, and a finished rebind switched the private identity back on.
+            string pending = KmhIdentityChange.HoldForDisable();
+            reply((written
                 ? "Colony Nexus Global disabled. This server stops heartbeating, drops out of the browser shortly, and "
                 + "Guild Federation pauses here. 'kmh global setup' turns it back on."
-                : "Colony Nexus Global stopped, but KMH-Data could not be written - it re-enables itself on the next restart.");
+                : "Colony Nexus Global stopped, but KMH-Data could not be written - it re-enables itself on the next restart.")
+                + (pending == null ? "" : " " + pending));
         }
 
         private static void Visibility(string value, Action<string> reply)
@@ -402,14 +410,14 @@ namespace KMHServerAddon.AdminCommands
             reply(AwaitText(ct => KmhIdentityChange.ProveRebindAsync(code, ct)));
         }
 
+        // The identity calls behind this do not take the gate themselves, so running without it races the background loop.
         private static string AwaitText(Func<CancellationToken, Task<string>> call)
         {
+            if (!KmhIdentityChange.Gate.Wait(GateWait)) return Busy;
             using (CancellationTokenSource cts = new CancellationTokenSource(CallTimeout))
             {
-                bool held = false;
                 try
                 {
-                    held = KmhIdentityChange.Gate.Wait(CallTimeout);
                     return call(cts.Token).GetAwaiter().GetResult() ?? "Colony Nexus Global did not answer yet; this server keeps trying.";
                 }
                 catch (OperationCanceledException)
@@ -421,7 +429,7 @@ namespace KMHServerAddon.AdminCommands
                     ServerLog.Warn($"Global: identity command failed: {ex.Message}");
                     return $"Failed: {ex.Message}";
                 }
-                finally { if (held) KmhIdentityChange.Gate.Release(); }
+                finally { KmhIdentityChange.Gate.Release(); }
             }
         }
 
@@ -429,13 +437,13 @@ namespace KMHServerAddon.AdminCommands
         private static KmhGlobalRegistration.Outcome Await(
             Func<CancellationToken, Task<KmhGlobalRegistration.Outcome>> call, Action<string> reply)
         {
+            // The background completer may be mid-poll on the same link; whoever gets here second waits, and never
+            // goes ahead without the gate.
+            if (!KmhGlobalRegistration.SetupGate.Wait(GateWait)) { reply(Busy); return null; }
             using (CancellationTokenSource cts = new CancellationTokenSource(CallTimeout))
             {
-                // The background completer may be mid-poll on the same link; whoever gets here second waits.
-                bool held = false;
                 try
                 {
-                    held = KmhGlobalRegistration.SetupGate.Wait(CallTimeout);
                     return call(cts.Token).GetAwaiter().GetResult();
                 }
                 catch (OperationCanceledException)
@@ -450,7 +458,7 @@ namespace KMHServerAddon.AdminCommands
                     reply($"Global setup failed: {ex.Message}");
                     return null;
                 }
-                finally { if (held) KmhGlobalRegistration.SetupGate.Release(); }
+                finally { KmhGlobalRegistration.SetupGate.Release(); }
             }
         }
     }

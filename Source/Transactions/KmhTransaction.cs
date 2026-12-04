@@ -15,7 +15,6 @@ namespace KMHServerAddon.Transactions
         [JsonProperty("guild")]      public string     Guild         { get; set; } = "";
         // The incarnation a guild-vault take came from, so a refund can never land in a re-created guild of that name.
         [JsonProperty("guild_id")]   public string     GuildIdentity { get; set; } = "";
-        [JsonProperty("save_gen")]   public long       SaveGeneration { get; set; } = 0;   // reserved; nothing writes it yet
         [JsonProperty("source")]     public string     Source        { get; set; } = "";
         [JsonProperty("type")]       public KmhTxType  Type          { get; set; }
         [JsonProperty("dest")]       public string     Destination   { get; set; } = "";
@@ -66,9 +65,8 @@ namespace KMHServerAddon.Transactions
         [JsonProperty("updated")]    public string     UpdatedUtc    { get; set; } = "";
         [JsonProperty("state")]      public KmhTxState State         { get; set; } = KmhTxState.Requested;
         [JsonProperty("delivered")]  public bool       DeliveryConfirmed { get; set; } = false;
-        // Links a refund/recovery back to the transaction it settles, instead of mutating the original.
+        // Links a refund back to the transaction it settles, instead of mutating the original.
         [JsonProperty("refund_of")]  public string     RefundOfId    { get; set; } = "";
-        [JsonProperty("recovery_of")]public string     RecoveryOfId  { get; set; } = "";
 
         public bool HasEscrow
             => EscrowSilver > 0

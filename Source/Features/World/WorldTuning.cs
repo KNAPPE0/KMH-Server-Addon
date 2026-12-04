@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using KMHServerAddon.Util;
 
 namespace KMHServerAddon.Features.World
 {
@@ -22,6 +23,8 @@ namespace KMHServerAddon.Features.World
         public int WorkerXpMultPercent { get; set; } = 200;
         public int StipendSilver       { get; set; } = 100;
 
+        internal const int MinSwingPercent = 1, MaxSwingPercent = 90, MinXpPercent = 100, MaxXpPercent = 1000, MaxStipendSilver = 1_000_000;
+
         internal static readonly string[] KnownTypes =
         {
             "tax_holiday", "market_boom", "market_crash", "resource_shortage",
@@ -38,13 +41,13 @@ namespace KMHServerAddon.Features.World
 
         internal void Clamp()
         {
-            RollEveryMinutes = WorldConfig.Bound(RollEveryMinutes, 1, 43200);
-            DefaultMinutes   = WorldConfig.Bound(DefaultMinutes, 1, 10080);
+            RollEveryMinutes = KmhSafe.Clamp(RollEveryMinutes, 1, 43200);
+            DefaultMinutes   = KmhSafe.Clamp(DefaultMinutes, 1, 10080);
             if (RollChance < 0) RollChance = 0;
             if (RollChance > 1) RollChance = 1;
-            MarketSwingPercent  = WorldConfig.Bound(MarketSwingPercent, 1, 90);
-            WorkerXpMultPercent = WorldConfig.Bound(WorkerXpMultPercent, 100, 1000);
-            StipendSilver       = WorldConfig.Bound(StipendSilver, 0, 1_000_000);
+            MarketSwingPercent  = KmhSafe.Clamp(MarketSwingPercent, MinSwingPercent, MaxSwingPercent);
+            WorkerXpMultPercent = KmhSafe.Clamp(WorkerXpMultPercent, MinXpPercent, MaxXpPercent);
+            StipendSilver       = KmhSafe.Clamp(StipendSilver, 0, MaxStipendSilver);
             AllowedTypes = Normalize(AllowedTypes);
             Weights ??= new EventWeightSettings();
             Weather ??= new WorldWeatherSettings();
@@ -127,12 +130,12 @@ namespace KMHServerAddon.Features.World
 
         internal void Clamp()
         {
-            TaxHoliday     = WorldConfig.Bound(TaxHoliday, 0, 100);
-            MarketBoom     = WorldConfig.Bound(MarketBoom, 0, 100);
-            MarketCrash    = WorldConfig.Bound(MarketCrash, 0, 100);
-            DoubleWorkerXp = WorldConfig.Bound(DoubleWorkerXp, 0, 100);
-            HouseStipend   = WorldConfig.Bound(HouseStipend, 0, 100);
-            WorldWeather   = WorldConfig.Bound(WorldWeather, 0, 100);
+            TaxHoliday     = KmhSafe.Clamp(TaxHoliday, 0, 100);
+            MarketBoom     = KmhSafe.Clamp(MarketBoom, 0, 100);
+            MarketCrash    = KmhSafe.Clamp(MarketCrash, 0, 100);
+            DoubleWorkerXp = KmhSafe.Clamp(DoubleWorkerXp, 0, 100);
+            HouseStipend   = KmhSafe.Clamp(HouseStipend, 0, 100);
+            WorldWeather   = KmhSafe.Clamp(WorldWeather, 0, 100);
         }
     }
 
@@ -178,7 +181,7 @@ namespace KMHServerAddon.Features.World
 
         internal void Clamp()
         {
-            DefaultMinutes    = WorldConfig.Bound(DefaultMinutes, 1, 43200);
+            DefaultMinutes    = KmhSafe.Clamp(DefaultMinutes, 1, 43200);
             AllowedObjectives = NormalizeObjectives(AllowedObjectives);
             Templates         = Templates ?? Array.Empty<string>();
             AutoGen ??= new WorldQuestAutoGen();
@@ -226,15 +229,15 @@ namespace KMHServerAddon.Features.World
 
         internal void Clamp()
         {
-            MaxActive      = WorldConfig.Bound(MaxActive, 1, 50);
-            EveryMinutes   = WorldConfig.Bound(EveryMinutes, 1, 43200);
-            MinMinutes     = WorldConfig.Bound(MinMinutes, 1, 525600);
-            MaxMinutes     = WorldConfig.Bound(MaxMinutes, MinMinutes, 525600);
-            DefaultMinutes = WorldConfig.Bound(DefaultMinutes, MinMinutes, MaxMinutes);
-            RepeatCooldownMinutes = WorldConfig.Bound(RepeatCooldownMinutes, 0, 525600);
-            FromCatalogPercent = WorldConfig.Bound(FromCatalogPercent, 0, 100);
-            GoalMin = WorldConfig.Bound(GoalMin, 1, 100000);
-            GoalMax = WorldConfig.Bound(GoalMax, GoalMin, 100000);
+            MaxActive      = KmhSafe.Clamp(MaxActive, 1, 50);
+            EveryMinutes   = KmhSafe.Clamp(EveryMinutes, 1, 43200);
+            MinMinutes     = KmhSafe.Clamp(MinMinutes, 1, 525600);
+            MaxMinutes     = KmhSafe.Clamp(MaxMinutes, MinMinutes, 525600);
+            DefaultMinutes = KmhSafe.Clamp(DefaultMinutes, MinMinutes, MaxMinutes);
+            RepeatCooldownMinutes = KmhSafe.Clamp(RepeatCooldownMinutes, 0, 525600);
+            FromCatalogPercent = KmhSafe.Clamp(FromCatalogPercent, 0, 100);
+            GoalMin = KmhSafe.Clamp(GoalMin, 1, 100000);
+            GoalMax = KmhSafe.Clamp(GoalMax, GoalMin, 100000);
             if (CatalogItemMinValue < 0) CatalogItemMinValue = 0;
             if (CatalogItemMaxValue < CatalogItemMinValue) CatalogItemMaxValue = CatalogItemMinValue;
             if (CatalogGoalValue < 1) CatalogGoalValue = 1500;
@@ -258,12 +261,12 @@ namespace KMHServerAddon.Features.World
 
         internal void Clamp()
         {
-            ActivityWindowMinutes  = WorldConfig.Bound(ActivityWindowMinutes, 60, 43200);
-            BaseTargetCount        = WorldConfig.Bound(BaseTargetCount, 0, 100000);
-            TargetsPerActivePlayer = WorldConfig.Bound(TargetsPerActivePlayer, 0, 100000);
-            MinTargetCount         = WorldConfig.Bound(MinTargetCount, 1, 100000);
-            MaxTargetCount         = WorldConfig.Bound(MaxTargetCount, MinTargetCount, 100000);
-            MinActivePlayers       = WorldConfig.Bound(MinActivePlayers, 0, 1000);
+            ActivityWindowMinutes  = KmhSafe.Clamp(ActivityWindowMinutes, 60, 43200);
+            BaseTargetCount        = KmhSafe.Clamp(BaseTargetCount, 0, 100000);
+            TargetsPerActivePlayer = KmhSafe.Clamp(TargetsPerActivePlayer, 0, 100000);
+            MinTargetCount         = KmhSafe.Clamp(MinTargetCount, 1, 100000);
+            MaxTargetCount         = KmhSafe.Clamp(MaxTargetCount, MinTargetCount, 100000);
+            MinActivePlayers       = KmhSafe.Clamp(MinActivePlayers, 0, 1000);
             if (DifficultyMultiplier < 0.1) DifficultyMultiplier = 0.1;
             if (DifficultyMultiplier > 10) DifficultyMultiplier = 10;
         }
@@ -290,13 +293,13 @@ namespace KMHServerAddon.Features.World
 
         internal void Clamp()
         {
-            HousePoolPercent = WorldConfig.Bound(HousePoolPercent, 0, 100);
-            Min = WorldConfig.Bound(Min, 0, 10_000_000);
-            Max = WorldConfig.Bound(Max, Min, 100_000_000);
+            HousePoolPercent = KmhSafe.Clamp(HousePoolPercent, 0, 100);
+            Min = KmhSafe.Clamp(Min, 0, 10_000_000);
+            Max = KmhSafe.Clamp(Max, Min, 100_000_000);
             if (WealthPercent < 0)   WealthPercent = 0;
             if (WealthPercent > 100) WealthPercent = 100;
-            ValuePercent = WorldConfig.Bound(ValuePercent, 0, 1000);
-            PerTarget    = WorldConfig.Bound(PerTarget, 0, 10_000_000);
+            ValuePercent = KmhSafe.Clamp(ValuePercent, 0, 1000);
+            PerTarget    = KmhSafe.Clamp(PerTarget, 0, 10_000_000);
         }
     }
 }

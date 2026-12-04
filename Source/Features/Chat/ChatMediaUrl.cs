@@ -30,14 +30,9 @@ namespace KMHServerAddon.Features.Chat
 
         // Read from the owner's TranscodeHosts, so the list stays editable rather than baked into the binary.
         internal static bool IsDiscordMediaHost(ChatConfig cfg, string url)
-        {
-            try
-            {
-                if (cfg == null || !Uri.TryCreate(url ?? "", UriKind.Absolute, out Uri uri) || uri == null) return false;
-                return ChatImagePolicy.IsAllowedHost(uri.Host, cfg.TranscodeHosts);
-            }
-            catch { return false; }
-        }
+            => cfg != null && ChatImagePolicy.IsAllowedHost(HostOf(url), cfg.TranscodeHosts);
+
+        internal static string HostOf(string url) => TryParseAbsolute(url ?? "", out Uri u) ? u.Host : "";
 
         // Unknown means the url names no media file at all, which is what a share page looks like.
         internal static Kind KindOf(ChatConfig cfg, string url)
@@ -67,8 +62,8 @@ namespace KMHServerAddon.Features.Chat
         {
             if (string.IsNullOrWhiteSpace(vettedUrl)) return false;
             string bare = StripFormatParam(vettedUrl);
-            if (KindOf(cfg, bare) == Kind.Video) return false;
-            if (KindOf(cfg, bare) == Kind.Unknown) return false;
+            Kind k = KindOf(cfg, bare);
+            if (k == Kind.Video || k == Kind.Unknown) return false;
             return !ChatImagePolicy.HasExtension(PathOf(SourceOf(bare)), ClientDecodable);
         }
 
@@ -87,8 +82,7 @@ namespace KMHServerAddon.Features.Chat
             if (string.IsNullOrWhiteSpace(url)) return "";
             string src = SourceOf(url);
             if (string.Equals(src, url, StringComparison.Ordinal)) return "";
-            try { return new Uri(src).Scheme == Uri.UriSchemeHttps ? src : ""; }
-            catch { return ""; }
+            return TryParseAbsolute(src, out Uri u) && u.Scheme == Uri.UriSchemeHttps ? src : "";
         }
 
         internal static string StripFormatParam(string url)
@@ -105,11 +99,7 @@ namespace KMHServerAddon.Features.Chat
             return kept.Count == 0 ? head : head + "?" + string.Join("&", kept);
         }
 
-        private static string PathOf(string url)
-        {
-            try { return Uri.TryCreate(url, UriKind.Absolute, out Uri u) && u != null ? u.AbsolutePath : url; }
-            catch { return url; }
-        }
+        private static string PathOf(string url) => TryParseAbsolute(url, out Uri u) ? u.AbsolutePath : url;
 
         internal static bool TryParseAbsolute(string url, out Uri uri)
         {
@@ -139,7 +129,7 @@ namespace KMHServerAddon.Features.Chat
             try
             {
                 Uri u = new Uri(url);
-                string via = ReferenceEquals(source, url) || source == url ? "" : " via " + u.Host;
+                string via = source == url ? "" : " via " + u.Host;
                 Uri s = new Uri(source);
                 return $"{kind} {s.Host}{Trim(s.AbsolutePath)}{via}";
             }

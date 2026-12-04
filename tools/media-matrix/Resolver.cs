@@ -70,7 +70,7 @@ static class Resolver
         })
         {
             var res = await Fetch(url);
-            Console.WriteLine($"  {label,-22} -> {(Ok(res) ? "*** FETCHED - THIS IS A BUG ***" : Err(res))}");
+            Console.WriteLine($"  {label,-22} -> {Verdict(res)}");
         }
 
         Console.WriteLine();
@@ -87,14 +87,22 @@ static class Resolver
         })
         {
             var res2 = await Fetch(url);
-            Console.WriteLine($"    {label,-24} -> {(Ok(res2) ? "*** FETCHED - THIS IS A BUG ***" : Err(res2))}");
+            Console.WriteLine($"    {label,-24} -> {Verdict(res2)}");
         }
         _chatCfg = saved;
         Console.WriteLine();
 
         // A redirect is re-vetted by the full policy, so a redirect off the allow-list dies at the hop.
         var redir = await Fetch("https://httpbin.org/redirect-to?url=https%3A%2F%2F127.0.0.1%2Fa.webp");
-        Console.WriteLine($"  {"redirect off-list",-22} -> {(Ok(redir) ? "*** FETCHED - THIS IS A BUG ***" : Err(redir))}");
+        Console.WriteLine($"  {"redirect off-list",-22} -> {Verdict(redir)}");
+    }
+
+    // A fetch these cases must refuse is a bug the exit code reports, not only the console.
+    static string Verdict(object res)
+    {
+        if (!Ok(res)) return Err(res);
+        Program.Bugs++;
+        return "*** FETCHED - THIS IS A BUG ***";
     }
 
 
@@ -140,7 +148,7 @@ static class Resolver
         string hash = (string)Call(_srv, "KMHServerAddon.Features.Media.KmhMediaCache", "HashOf", new object[] { outBytes });
         int chunks = (outBytes.Length + chunkBytes - 1) / chunkBytes;
 
-        object asm = CallStatic(_cli, "KMHPatch.Features.Chat.ChatMediaClient+Assembly", "Begin",
+        object asm = Call(_cli, "KMHPatch.Features.Chat.ChatMediaClient+Assembly", "Begin",
                                 new object[] { (string)Prop(conv, "Mime"), outBytes.Length, chunks, hash, 32 * 1024 * 1024, null });
         if (asm == null) { Console.WriteLine("    -> client refused the meta"); return; }
 
@@ -221,21 +229,7 @@ static class Resolver
     static object Field(Assembly asm, string type, string name)
         => asm.GetType(type, true).GetField(name, BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public).GetRawConstantValue();
 
-    static object Call(Assembly asm, string type, string method, object[] args)
-    {
-        Type t = asm.GetType(type, true);
-        MethodInfo m = t.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
-                        .First(x => x.Name == method && x.GetParameters().Length == args.Length);
-        return m.Invoke(null, args);
-    }
+    static object Call(Assembly asm, string type, string method, object[] args) => Program.Invoke(asm, type, method, args);
 
-    static object CallStatic(Assembly asm, string type, string method, object[] args)
-    {
-        Type t = asm.GetType(type.Replace('+', '+'), true);
-        MethodInfo m = t.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
-                        .First(x => x.Name == method);
-        return m.Invoke(null, args);
-    }
-
-    static string Short(string s) => s == null ? "(null)" : (s.Length <= 92 ? s : s.Substring(0, 89) + "...");
+    static string Short(string s) => Program.Short(s);
 }

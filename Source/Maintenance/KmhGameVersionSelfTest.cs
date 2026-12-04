@@ -11,11 +11,7 @@ namespace KMHServerAddon.Maintenance
         public static List<(string, bool, string)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             Check("Game version: a server that says nothing is the version its RWT admits - 1.7 from 26.10.20.1, 1.6 before", () =>
             {
@@ -96,6 +92,101 @@ namespace KMHServerAddon.Maintenance
                        && !KmhHandshakeHandler.RefusesGame("1.6.4871 rev591", "1.6") && !KmhHandshakeHandler.RefusesGame("1.6.4633", "1.6")
                        && !KmhHandshakeHandler.RefusesGame("1.7.4976 rev1043", "1.7");
                 return (ok, "");
+            });
+
+            // v1.3.1.2 and v1.3.1.1 send the same hello ack and no build; v1.4.0 is the first client to report one.
+            Check("Client build: a reported build is judged by its release, and one that reports none counts as v1.3.1.2 and is logged so", () =>
+            {
+                bool ok = KmhHandshakeHandler.ClientIsOutdated("", "1.4.0") && KmhHandshakeHandler.ClientIsOutdated(null, "1.4.0")
+                       && !KmhHandshakeHandler.ClientIsOutdated("", "1.3.1.2") && KmhHandshakeHandler.ClientIsOutdated("", "1.3.1.3")
+                       && KmhHandshakeHandler.ClientIsOutdated("1.3.1.1+rel-285", "1.3.1.2")
+                       && !KmhHandshakeHandler.ClientIsOutdated("1.3.1.2+rel-286", "1.3.1.2")
+                       && !KmhHandshakeHandler.ClientIsOutdated("1.4.0+rel-286", "1.4.0") && KmhHandshakeHandler.ClientIsOutdated("1.4.0+rel-286", "1.4.1")
+                       && !KmhHandshakeHandler.ClientIsOutdated("1.3.2+rel-300", "1.3.1.2")
+                       && !KmhHandshakeHandler.ClientIsOutdated("1.3.1", "1.3.1.0") && KmhHandshakeHandler.ClientIsOutdated("1.3.1", "1.3.1.1")
+                       && KmhHandshakeHandler.ClientIsOutdated("1.2.9.9", "1.3")
+                       && !KmhHandshakeHandler.ClientIsOutdated("rel-279", "1.3.1.2") && !KmhHandshakeHandler.ClientIsOutdated("1.3.1.0", "");
+                string none = KmhHandshakeHandler.BuildForLog(""), named = KmhHandshakeHandler.BuildForLog("1.4.0+rel-286");
+                bool logged = none == "no build reported, so v1.3.1.2 or older" && named == "1.4.0+rel-286";
+                return (ok && logged, $"unreported vs 1.4.0 -> {KmhHandshakeHandler.ClientIsOutdated("", "1.4.0")}, vs 1.3.1.2 -> {KmhHandshakeHandler.ClientIsOutdated("", "1.3.1.2")}; logged as '{none}' / '{named}'");
+            });
+
+            Check("Client build: only version characters of what a client reports reach the log, and only 40 of them", () =>
+            {
+                string Read(object data) => KmhHandshakeHandler.ReportedBuild(KmhEnvelope.ParseForTest(data));
+                string marked = Read(new { client_build = "1.3.1.2+rel-286\n<b>x</b>" });
+                string longOne = Read(new { client_build = new string('1', 100) });
+                string none = Read(new { v = 3 });
+                bool ok = marked == "1.3.1.2+rel-286bxb" && longOne.Length == 40 && none == "";
+                return (ok, $"marked='{marked}' long={longOne.Length} none='{none}'");
+            });
+
+            Check("Client build: one that reports none gets one update letter once admitted - never while held, never when current", () =>
+            {
+                var sent = new List<(ServerClient client, string kind, object data)>();
+                var hadOut = KmhRouter.OutboundForTest;
+                try
+                {
+                    KmhRouter.OutboundForTest = (c, k, d) => sent.Add((c, k, d));
+                    ServerClient a = KmhSecurityMinorSelfTest.Client("selftest_upd_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                    ServerClient b = KmhSecurityMinorSelfTest.Client("selftest_upd_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                    bool whileHeld = KmhHandshakeHandler.TellToUpdateForTest(a, true, "9.9.9");
+                    bool admitted  = KmhHandshakeHandler.TellToUpdateForTest(a, false, "9.9.9");
+                    bool again     = KmhHandshakeHandler.TellToUpdateForTest(a, false, "9.9.9");
+                    bool current   = KmhHandshakeHandler.TellToUpdateForTest(b, false, KmhHandshakeHandler.LastUnreportedClient);
+                    var letters = sent.FindAll(s => s.kind == KmhProtocol.Kind.NotifyQueued);
+                    var batch = letters.Count == 1 ? letters[0].data as Features.Notifications.Dto.NotificationBatch : null;
+                    var n = batch?.Notifications.Count == 1 ? batch.Notifications[0] : null;
+                    bool ok = !whileHeld && admitted && !again && !current && letters.Count == 1 && letters[0].client == a
+                           && n != null && string.IsNullOrEmpty(n.Id) && n.Tone == "negative" && n.Body.Contains("v9.9.9 or newer");
+                    return (ok, $"held={whileHeld} admitted={admitted} again={again} current={current} letters={letters.Count}");
+                }
+                finally { KmhRouter.OutboundForTest = hadOut; }
+            });
+
+            Check("Client build: the hello ack carries it - an admitted client that reports none is told, one that reports a current build is not", () =>
+            {
+                var sent = new List<(ServerClient client, string kind, object data)>();
+                var hadOut = KmhRouter.OutboundForTest;
+                try
+                {
+                    KmhRouter.OutboundForTest = (c, k, d) => sent.Add((c, k, d));
+                    KmhHandshakeHandler.ReleaseForTest = "9.9.9";
+                    ServerClient old = KmhSecurityMinorSelfTest.Client("selftest_upd_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                    ServerClient cur = KmhSecurityMinorSelfTest.Client("selftest_upd_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                    Features.Enforcement.EnforcementAdmission.AdmitUnheldForTest(old);
+                    Features.Enforcement.EnforcementAdmission.AdmitUnheldForTest(cur);
+                    string game = Features.Global.GlobalStatusProbe.RimWorldVersion();
+                    KmhEnvelope unreported = KmhEnvelope.ParseForTest(new { v = KmhProtocol.CurrentVersion, rimworld = game });
+                    KmhEnvelope reported = KmhEnvelope.ParseForTest(new { v = KmhProtocol.CurrentVersion, rimworld = game, client_build = "9.9.9+rel-999" });
+                    unreported.Kind = reported.Kind = KmhProtocol.Kind.HelloAck;
+                    KmhHandshakeHandler.HelloAckForTest(old, unreported);
+                    KmhHandshakeHandler.HelloAckForTest(old, unreported);
+                    KmhHandshakeHandler.HelloAckForTest(cur, reported);
+                    int Told(ServerClient c) => sent.FindAll(s => s.client == c && s.kind == KmhProtocol.Kind.NotifyQueued
+                        && (s.data as Features.Notifications.Dto.NotificationBatch)?.Notifications.Exists(x => x.Title == "Update Colony Nexus") == true).Count;
+                    int hellos = sent.FindAll(s => s.client == old && s.kind == KmhProtocol.Kind.Hello).Count;
+                    bool ok = Told(old) == 1 && Told(cur) == 0 && KmhHandshakeHandler.IsCompatible(old) && KmhHandshakeHandler.IsCompatible(cur);
+                    return (ok, $"unreported told {Told(old)}x over two acks, current told {Told(cur)}x, hellos to old={hellos}");
+                }
+                finally { KmhRouter.OutboundForTest = hadOut; KmhHandshakeHandler.ReleaseForTest = null; }
+            });
+
+            Check("Client build: every hello names the client release, so a newer client's own check has something to compare", () =>
+            {
+                var sent = new List<(ServerClient client, string kind, object data)>();
+                var hadOut = KmhRouter.OutboundForTest;
+                try
+                {
+                    KmhRouter.OutboundForTest = (c, k, d) => sent.Add((c, k, d));
+                    ServerClient c1 = KmhSecurityMinorSelfTest.Client("selftest_upd_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                    Features.Enforcement.EnforcementAdmission.AdmitUnheldForTest(c1);
+                    KmhHandshakeHandler.SendHelloTo(c1);
+                    var hello = sent.Find(s => s.kind == KmhProtocol.Kind.Hello);
+                    string named = hello.data == null ? null : (string)Newtonsoft.Json.Linq.JObject.FromObject(hello.data)["client_release"];
+                    return (named == KmhVersion.Client, $"client_release='{named}', KmhVersion.Client='{KmhVersion.Client}'");
+                }
+                finally { KmhRouter.OutboundForTest = hadOut; }
             });
 
             Check("Listing: the version Global is told is the configured one, never a constant", () =>

@@ -33,9 +33,11 @@ class Program
         await Resolver.Run(_srv, _cli, _cfg);
 
         Console.WriteLine();
-        Console.WriteLine($"rows: {_rows}   fetched: {_fetched}   shown: {_shown}   animated: {_animated}   refused-before-fetch: {_refused}");
-        return 0;
+        Console.WriteLine($"rows: {_rows}   fetched: {_fetched}   shown: {_shown}   animated: {_animated}   refused-before-fetch: {_refused}   bugs: {Bugs}");
+        return Bugs > 0 ? 1 : 0;
     }
+
+    internal static int Bugs;
 
 
     sealed class Case
@@ -274,7 +276,7 @@ class Program
         return cfg;
     }
 
-    static object Invoke(Assembly asm, string type, string method, object[] args, int argc = -1, bool nonPublic = false)
+    internal static object Invoke(Assembly asm, string type, string method, object[] args, int argc = -1, bool nonPublic = false)
     {
         Type t = asm.GetType(type, true);
         var flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
@@ -285,7 +287,7 @@ class Program
         return m.Invoke(null, args);
     }
 
-    static string Short(string s) => s == null ? "(null)" : (s.Length <= 96 ? s : s.Substring(0, 93) + "...");
+    internal static string Short(string s) => s == null ? "(null)" : (s.Length <= 96 ? s : s.Substring(0, 93) + "...");
 
     static Assembly Resolve(object sender, ResolveEventArgs e)
     {

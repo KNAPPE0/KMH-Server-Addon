@@ -636,6 +636,20 @@ namespace KMHServerAddon.Features.Global.Federation
                 return (ok, $"federation={d.GuildFederation} treasury={d.ConnectedTreasury} disabled=[{string.Join(",", off)}]");
             });
 
+            Check(r, "privacy: a fresh Global.json keeps the private identity off, so a new server contacts Colony Nexus Global only once its owner opts in", () =>
+            {
+                var g = new GlobalConfig();
+                GlobalConfig had = GlobalConfig.ApplyForTest(new GlobalConfig());
+                bool? hadTest = KmhGlobalBackend.AllowedForTest;
+                try
+                {
+                    KmhGlobalBackend.AllowedForTest = null;
+                    bool allowed = KmhGlobalBackend.Allowed;
+                    return (!g.BackendIdentity && !g.Enabled && !allowed, $"backend={g.BackendIdentity} listed={g.Enabled} allowed={allowed}");
+                }
+                finally { KmhGlobalBackend.AllowedForTest = hadTest; GlobalConfig.ApplyForTest(had); }
+            });
+
             Check(r, "federation: each kind needs every switch below it", () =>
             {
                 string[] fed = FeaturesConfig.FeaturesForKind(KmhProtocol.Kind.FederationCreate);
@@ -993,6 +1007,58 @@ namespace KMHServerAddon.Features.Global.Federation
                 }
             });
 
+            Check(r, "federation: a guild's calls into Global's shared create limit are budgeted, and a malformed invite never leaves", () =>
+            {
+                using (Bench b = new Bench("budget"))
+                {
+                    FederationResult typo = FederationService.JoinAsync(b.Owner, "officer-global-id", "ABCD-EFGH-JKMO", Ct).GetAwaiter().GetResult();
+                    FederationResult shortCode = FederationService.JoinAsync(b.Owner, "officer-global-id", "ABCD", Ct).GetAwaiter().GetResult();
+                    bool junkStayed = typo.Code == "KMH-GLD-966" && shortCode.Code == "KMH-GLD-966" && b.Global.Count("/federations/join") == 0;
+                    b.Founded();
+                    var codes = new List<string>();
+                    for (int i = 0; i < FederationService.GuildCallsPerWindow; i++)
+                        codes.Add(FederationService.InviteAsync(b.Owner, "officer-global-id", OtherServer, Ct).GetAwaiter().GetResult().Code ?? "ok");
+                    int sent = b.Global.Count("/guilds/invites");
+                    bool guildCapped = sent == FederationService.GuildCallsPerWindow - 1 && codes[codes.Count - 1] == "federation.busy";
+                    FederationService.ResetForTest();
+                    long now = DateTime.UtcNow.Ticks;
+                    int allowed = 0;
+                    for (int i = 0; i <= FederationService.ServerCallsPerMinute; i++)
+                        if (FederationService.MayCallGlobal("guild" + i, "actor" + i, now)) allowed++;
+                    bool serverCapped = allowed == FederationService.ServerCallsPerMinute;
+                    for (int i = 0; i < FederationService.GuildCallsPerWindow + 2; i++) FederationService.MayCallGlobal("held-guild", "held-actor", now);
+                    long minuteOn = now + TimeSpan.FromSeconds(61).Ticks;
+                    int guildAfter = 0;
+                    for (int i = 0; i < FederationService.GuildCallsPerWindow; i++)
+                        if (FederationService.MayCallGlobal("held-guild", "held-actor", minuteOn)) guildAfter++;
+                    bool refusalFree = guildAfter == FederationService.GuildCallsPerWindow;
+                    bool ok = junkStayed && guildCapped && serverCapped && refusalFree;
+                    return (ok, $"junkInvites={typo.Code}/{shortCode.Code} joinsSent={b.Global.Count("/federations/join")} "
+                              + $"invites=[{string.Join(",", codes)}] sent={sent} serverWide={allowed}/{FederationService.ServerCallsPerMinute + 1} "
+                              + $"guildCallsAfterServerBusy={guildAfter}/{FederationService.GuildCallsPerWindow}");
+                }
+            });
+
+            Check(r, "federation: a bare 404 is a hint that lapses, and a heartbeat that reports a federation revision lifts it", () =>
+            {
+                long was = FederationService.UnsupportedUntilForTest;
+                try
+                {
+                    long now = DateTime.UtcNow.Ticks;
+                    FederationService.UnsupportedUntilForTest = now + FederationService.UnsupportedHint.Ticks;
+                    bool held = FederationService.UnsupportedAt(now + TimeSpan.FromMinutes(1).Ticks);
+                    bool lapses = !FederationService.UnsupportedAt(now + FederationService.UnsupportedHint.Ticks + 1);
+                    FederationService.OnHeartbeatRevision(7);
+                    bool lifted = !FederationService.UnsupportedAt(now);
+                    FederationService.UnsupportedUntilForTest = now + FederationService.UnsupportedHint.Ticks;
+                    FederationService.OnHeartbeatRevisions(new Dictionary<string, long>());
+                    bool liftedMap = !FederationService.UnsupportedAt(now);
+                    bool ok = held && lapses && lifted && liftedMap && FederationService.UnsupportedHint <= TimeSpan.FromHours(1);
+                    return (ok, $"held={held} lapses={lapses} lifted={lifted} liftedByMap={liftedMap}");
+                }
+                finally { FederationService.UnsupportedUntilForTest = was; }
+            });
+
             Check(r, "federation: leaving is Global's decision, and a refusal leaves the link as it was", () =>
             {
                 using (Bench b = new Bench("leave"))
@@ -1035,13 +1101,14 @@ namespace KMHServerAddon.Features.Global.Federation
                 {
                     b.Founded();
                     FederationService.UnavailableForTest = null;
+                    // Only the part the 404 decides: this runner's Global is off or unregistered, which outranks it in the reason.
+                    bool before = FederationService.UnsupportedAt(DateTime.UtcNow.Ticks);
                     KmhGlobalPost.SenderForTest = (p, body, ct) => Task.FromResult(new GlobalCallResult { Ok = false, Status = 404 });
                     FederationService.RefreshViewAsync(LinkA, Ct).GetAwaiter().GetResult();
+                    bool after = FederationService.UnsupportedAt(DateTime.UtcNow.Ticks);
                     string reason = FederationService.UnavailableReason();
-                    // The rest of availability is this runner's, so only the part the 404 decides is asserted.
-                    bool ok = reason == "global.unsupported" || reason == "global.off" || reason == "global.setup";
                     FederationService.ResetForTest();
-                    return (ok, $"reason={reason}");
+                    return (!before && after, $"unsupported before={before} after={after} reason={reason}");
                 }
             });
         }
@@ -1209,7 +1276,7 @@ namespace KMHServerAddon.Features.Global.Federation
                 {
                     b.Founded();
                     KmhKnownIdentities.Learn(b.Owner, "owner-global-id-np", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-                    FederationService.RecordGuildWork("road", b.Owner, 2);
+                    FederationService.RecordForPlayer("road", b.Owner, 2);
                     FederationService.Record("frontier", b.Guild, "someone-global-id", 1);
                     FederationService.Record("quest", b.Guild, "quest-global-id", 1);
                     List<FederationOutbox.Entry> queued = FederationOutbox.TakeBatch(LinkA, 50);
@@ -1477,6 +1544,22 @@ namespace KMHServerAddon.Features.Global.Federation
                 }
             });
 
+            Check(r, "federation: a guild re-created under a disbanded guild's name cannot adopt that guild's link", () =>
+            {
+                using (Bench b = new Bench("recreated"))
+                {
+                    FederatedGuildLink first = b.Founded();
+                    string earlier = first.Incarnation, later = "selftest-later-incarnation";
+                    bool flagged = FederatedGuildStore.BelongsToEarlierGuild(LinkA, later) && !FederatedGuildStore.BelongsToEarlierGuild(LinkA, earlier);
+                    FederatedGuildLink taken = FederatedGuildStore.Remember(LinkA, FedId, b.Guild, "officer-global-id", first.SigningGeneration, later);
+                    FederatedGuildLink kept = FederatedGuildStore.Remember(LinkA, FedId, b.Guild, "officer-global-id", first.SigningGeneration, earlier);
+                    bool explained = KMHServerAddon.Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.Federation.FederationService", "AdoptNewLink")
+                                         .Contains("BelongsToEarlierGuild");
+                    bool ok = flagged && taken == null && kept != null && FederatedGuildStore.ById(LinkA)?.Incarnation == earlier && explained;
+                    return (ok, $"flagged={flagged} adoptedByLater={taken != null} sameGuildReproves={kept != null} serviceExplains={explained}");
+                }
+            });
+
             // Global's view carries an empty detail, never null, so the end reason must come from EndReason.
             Check(r, "federation: a link Global ended keeps the reason Global gave for it", () =>
             {
@@ -1504,7 +1587,7 @@ namespace KMHServerAddon.Features.Global.Federation
                     int Items() => Features.Treasury.TreasuryStore.GuildItemForTest(b.Guild, bundle.DefName);
                     int before = Items();
                     int failed;
-                    using (Persistence.JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.TreasuryFile ? "injected: disk full" : null))
+                    using (Persistence.JsonFileStore.FailWritesForTest(p => KmhDataPaths.IsTreasuryStorePath(p) ? "injected: disk full" : null))
                         failed = FederationRewards.GrantPending(link);
                     bool nothingMarked = failed == 0 && Items() == before && !FederatedGuildStore.HasRewarded(LinkA, objective);
                     int retried = FederationRewards.GrantPending(FederatedGuildStore.ById(LinkA));

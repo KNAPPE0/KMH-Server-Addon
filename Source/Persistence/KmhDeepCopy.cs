@@ -69,17 +69,10 @@ namespace KMHServerAddon.Persistence
 
             if (t.IsGenericType)
             {
+                Func<object, Dictionary<object, object>, object> typed = TypedCopierOf(t);
+                if (typed != null) return typed(src, seen);
                 Type def = t.GetGenericTypeDefinition();
-                if (def == typeof(List<>))
-                {
-                    IList list = (IList)src;
-                    if (IsImmutable(t.GetGenericArguments()[0])) { object flat = Activator.CreateInstance(t, src); seen[src] = flat; return flat; }
-                    IList copy = (IList)Activator.CreateInstance(t, list.Count);
-                    seen[src] = copy;
-                    foreach (object item in list) copy.Add(Copy(item, seen));
-                    return copy;
-                }
-                if (def == typeof(Dictionary<,>) || def == typeof(SortedDictionary<,>) || def == typeof(ConcurrentDictionary<,>))
+                if (def == typeof(SortedDictionary<,>) || def == typeof(ConcurrentDictionary<,>))
                 {
                     // The comparer is kept: a case-insensitive dictionary must stay case-insensitive.
                     object comparer = t.GetProperty("Comparer")?.GetValue(src);
@@ -90,7 +83,7 @@ namespace KMHServerAddon.Persistence
                     foreach (DictionaryEntry e in (IDictionary)src) copy[Copy(e.Key, seen)] = Copy(e.Value, seen);
                     return copy;
                 }
-                if (def == typeof(HashSet<>) || def == typeof(SortedSet<>))
+                if (def == typeof(SortedSet<>))
                 {
                     object comparer = t.GetProperty("Comparer").GetValue(src);
                     object copy = Activator.CreateInstance(t, comparer);
@@ -121,6 +114,53 @@ namespace KMHServerAddon.Persistence
             CopierOf(t)(src, obj, seen);
             return obj;
         }
+
+        // The common collections copy through typed code built once per closed type: the reflection path paid an
+        // Activator call and a Comparer lookup per instance and boxed every entry, all while the store lock was held.
+        private static readonly ConcurrentDictionary<Type, Func<object, Dictionary<object, object>, object>> TypedCopiers
+            = new ConcurrentDictionary<Type, Func<object, Dictionary<object, object>, object>>();
+
+        private static Func<object, Dictionary<object, object>, object> TypedCopierOf(Type t) => TypedCopiers.GetOrAdd(t, type =>
+        {
+            Type def = type.GetGenericTypeDefinition();
+            string name = def == typeof(List<>) ? nameof(CopyList) : def == typeof(Dictionary<,>) ? nameof(CopyDictionary)
+                        : def == typeof(HashSet<>) ? nameof(CopySet) : null;
+            return name == null ? null : (Func<object, Dictionary<object, object>, object>)typeof(KmhDeepCopy)
+                .GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic).MakeGenericMethod(type.GetGenericArguments())
+                .CreateDelegate(typeof(Func<object, Dictionary<object, object>, object>));
+        });
+
+        private static object CopyList<T>(object src, Dictionary<object, object> seen)
+        {
+            List<T> list = (List<T>)src;
+            List<T> copy = new List<T>(list.Count);
+            seen[src] = copy;
+            if (Immutable<T>.Is) copy.AddRange(list);
+            else foreach (T item in list) copy.Add((T)Copy(item, seen));
+            return copy;
+        }
+
+        private static object CopyDictionary<TKey, TValue>(object src, Dictionary<object, object> seen)
+        {
+            Dictionary<TKey, TValue> d = (Dictionary<TKey, TValue>)src;
+            Dictionary<TKey, TValue> copy = new Dictionary<TKey, TValue>(d.Count, d.Comparer);
+            seen[src] = copy;
+            foreach (KeyValuePair<TKey, TValue> e in d) copy[CopyOf(e.Key, seen)] = CopyOf(e.Value, seen);
+            return copy;
+        }
+
+        private static object CopySet<T>(object src, Dictionary<object, object> seen)
+        {
+            HashSet<T> s = (HashSet<T>)src;
+            HashSet<T> copy = new HashSet<T>(s.Count, s.Comparer);
+            seen[src] = copy;
+            foreach (T item in s) copy.Add(CopyOf(item, seen));
+            return copy;
+        }
+
+        private static T CopyOf<T>(T value, Dictionary<object, object> seen) => Immutable<T>.Is ? value : (T)Copy(value, seen);
+
+        private static class Immutable<T> { public static readonly bool Is = IsImmutable(typeof(T)); }
 
         private static readonly MethodInfo CopyMethod = typeof(KmhDeepCopy).GetMethod(nameof(Copy), BindingFlags.Static | BindingFlags.NonPublic);
         private static readonly ConcurrentDictionary<Type, Action<object, object, Dictionary<object, object>>> Copiers

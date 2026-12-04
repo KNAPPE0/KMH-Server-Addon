@@ -13,10 +13,12 @@ namespace KMHServerAddon.SubProtocol.Patches
         [HarmonyPrefix]
         internal static bool Prefix(ServerClient client, byte[] bytes)
         {
+            // Refused at login and not gone yet: RWT would relay this under the account it just turned away.
+            if (Features.Enforcement.EnforcementAdmission.WasRefused(client)) return false;
             // RWT would relay it under that account's name, which clients take for the server's own.
             if (Features.Moderation.BanGate.IsReservedName(client?.GetData<UserFile>()?.Username))
             {
-                ServerLog.Warn("Dropped chat from an account named like Colony Nexus' own system name.");
+                if (KmhRouter.MayLog(client, "reserved-name")) ServerLog.Warn("Dropped chat from an account named like Colony Nexus' own system name.");
                 return false;
             }
             if (bytes == null || IndexOf(bytes, Marker) < 0) return true;
@@ -39,7 +41,7 @@ namespace KMHServerAddon.SubProtocol.Patches
             // Before login a connection has no identity, and every limiter and handler keys on one.
             if (string.IsNullOrEmpty(client?.GetData<UserFile>()?.Username))
             {
-                ServerLog.Verbose("Dropped Colony Nexus traffic from a connection that has not logged in.");
+                if (KmhRouter.MayLog(client, "not-logged-in")) ServerLog.Verbose("Dropped Colony Nexus traffic from a connection that has not logged in.");
                 return false;
             }
 

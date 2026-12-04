@@ -74,6 +74,8 @@ namespace KMHServerAddon.Features.PlayerStats.Dto
         [JsonProperty("pawns_lost")]        public int  PawnsLost        { get; set; } = 0;
         [JsonProperty("development_score")] public int  DevelopmentScore { get; set; } = 0;
         [JsonProperty("defense_score")]     public int  DefenseScore     { get; set; } = 0;
+
+        public PlayerLeaderboardEntry ShallowClone() => (PlayerLeaderboardEntry)MemberwiseClone();
     }
 
     public class PlayerStatsSnapshot

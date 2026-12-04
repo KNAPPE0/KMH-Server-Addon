@@ -17,6 +17,10 @@ namespace KMHServerAddon
 
         public static int Main(string[] args)
         {
+            // Before RWT is looked for: setup also has to run in a folder that has no RWT server yet.
+            if (args.Length > 0 && string.Equals(args[0], "setup", StringComparison.OrdinalIgnoreCase))
+                return Setup.SetupMain.Run(args[1..]);
+
             if (Environment.GetEnvironmentVariable(ReExecMarker) != "1")
                 return ReExecWithR2RDisabled(args);
 
@@ -187,6 +191,8 @@ namespace KMHServerAddon
                 using Process proc = Process.Start(psi);
                 _server = proc;
                 AppDomain.CurrentDomain.ProcessExit += OnLauncherExit;
+                try { Maintenance.KmhShutdown.HookStopSignals(() => Maintenance.KmhParentWatch.ForwardStop(_server)); }
+                catch (Exception ex) { Console.Error.WriteLine($"{Constants.LogPrefix} Could not hook stop signals: {ex.Message}"); }
                 proc.WaitForExit();
                 return proc.ExitCode;
             }
@@ -280,7 +286,8 @@ namespace KMHServerAddon
                 w.WriteLine("Colony Nexus runs on top of RimWorld Together - it does not include it");
                 w.WriteLine("(RWT's license forbids redistributing it). Put the official RimWorld");
                 w.WriteLine("Together server executable in the folder above, next to KMHServerAddon.exe,");
-                w.WriteLine("then run KMHServerAddon.exe (NOT the RWT server). Needs the .NET 8 runtime.");
+                w.WriteLine("then run KMHServerAddon.exe (NOT the RWT server). Needs the .NET 10 runtime unless this is");
+                w.WriteLine("a -selfcontained zip. 'KMHServerAddon setup' installs the RWT server for you, checksum-verified.");
                 w.WriteLine();
                 w.WriteLine("Hosting panel locked to ./GameServer? Rename the addon to GameServer and the real");
                 w.WriteLine("RWT server to GameServer.rwt - Colony Nexus identifies the server by its contents, so");

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using KMHServerAddon.Features.Global;
@@ -227,13 +226,7 @@ namespace KMHServerAddon.Features.Reports
 
     internal static class ReportText
     {
-        public static string Sha256Hex(string s)
-        {
-            byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(s ?? ""));
-            StringBuilder sb = new StringBuilder(digest.Length * 2);
-            foreach (byte b in digest) sb.Append(b.ToString("x2", CultureInfo.InvariantCulture));
-            return sb.ToString();
-        }
+        public static string Sha256Hex(string s) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(s ?? "")));
 
         // Global's rule, so a report reads the same in 'kmh reports' and on the dashboard.
         public static string Clean(string s, int maxChars, bool multiline)
@@ -268,7 +261,8 @@ namespace KMHServerAddon.Features.Reports
             foreach (char c in id)
                 if (!(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_'))
                     return false;
-            return true;
+            // The id is the file name: "NUL" or "COM1" opens a device on Windows, and the save that fails is never retried.
+            return !Enforcement.ManagedPath.IsDeviceName(id);
         }
 
         public static string ImageExtension(byte[] bytes)

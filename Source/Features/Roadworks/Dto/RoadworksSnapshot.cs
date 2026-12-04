@@ -35,6 +35,7 @@ namespace KMHServerAddon.Features.Roadworks.Dto
 
     public class RoadProjectDto
     {
+        // Unread here, but contract-mirrored with the client's DTO, which names the states it can be sent.
         public const string StateBuilding  = "building";
         public const string StateComplete  = "complete";
         public const string StateCancelled = "cancelled";

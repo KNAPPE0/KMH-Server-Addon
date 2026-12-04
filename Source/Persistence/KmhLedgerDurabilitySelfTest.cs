@@ -13,11 +13,7 @@ namespace KMHServerAddon.Persistence
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.GetType().Name}: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
             string Tag() => "ledger-selftest-" + Guid.NewGuid().ToString("N").Substring(0, 10);
             bool OnDisk(string note)
             {
@@ -80,7 +76,7 @@ namespace KMHServerAddon.Persistence
                 try
                 {
                     bool deposited;
-                    using (JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.TreasuryFile ? "selftest" : null))
+                    using (JsonFileStore.FailWritesForTest(p => KmhDataPaths.IsTreasuryStorePath(p) ? "selftest" : null))
                         deposited = TreasuryStore.DepositSilver(user, 31, refused);
                     TransactionLedger.Flush();
                     bool refusedOnDisk = OnDisk(refused);
@@ -102,7 +98,7 @@ namespace KMHServerAddon.Persistence
                     TreasuryStore.PutVaultForTest(guild, 23);
                     long moved;
                     bool deposited;
-                    using (JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.TreasuryFile ? "selftest" : null))
+                    using (JsonFileStore.FailWritesForTest(p => KmhDataPaths.IsTreasuryStorePath(p) ? "selftest" : null))
                     {
                         moved = TreasuryStore.MoveGuildVaultToPersonal(guild, heir);
                         deposited = TreasuryStore.DepositSilver(other, 8, refused);

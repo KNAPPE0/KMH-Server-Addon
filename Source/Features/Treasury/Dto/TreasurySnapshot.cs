@@ -108,6 +108,8 @@ namespace KMHServerAddon.Features.Treasury.Dto
         // The colony ledger and save generation that made it durable; that colony going back past it undoes it.
         [JsonProperty("ledger_id")]       public string LedgerId       { get; set; } = "";
         [JsonProperty("confirmed_gen")]   public long   ConfirmedGeneration { get; set; } = 0;
+
+        public PendingDeposit ShallowClone() => (PendingDeposit)MemberwiseClone();
     }
 
     // Payloads gone from the vault under a take marker but not yet named by a transaction row; the vault owns them until a row does.

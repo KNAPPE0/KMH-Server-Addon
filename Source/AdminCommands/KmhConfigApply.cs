@@ -34,7 +34,9 @@ namespace KMHServerAddon.AdminCommands
 
             if (!KmhConfigSchema.TryFind(area, out string path, out object sample)) { error = $"Unknown config area '{area}'."; return false; }
 
-            object live = Load(path, sample);
+            // Refused, not replaced: applying to defaults would save them over the owner's unreadable file.
+            object live = Load(path, sample, out string unreadable);
+            if (live == null) { error = $"{Path.GetFileName(path)} could not be read ({unreadable}) - fix or restore it first; nothing was changed."; return false; }
             List<string> applied = new List<string>();
 
             foreach (KeyValuePair<string, string> kv in edits)
@@ -100,14 +102,17 @@ namespace KMHServerAddon.AdminCommands
             return " - saved";
         }
 
-        private static object Load(string path, object sample)
+        internal static object Load(string path, object sample, out string unreadable)
         {
+            unreadable = null;
             try
             {
                 if (!File.Exists(path)) return sample;
-                return JsonConvert.DeserializeObject(File.ReadAllText(path), sample.GetType()) ?? sample;
+                object read = JsonConvert.DeserializeObject(File.ReadAllText(path), sample.GetType());
+                if (read == null) unreadable = "it is empty";
+                return read;
             }
-            catch (Exception) { return sample; }
+            catch (Exception ex) { unreadable = ex.GetType().Name; return null; }
         }
 
         private static bool TryResolve(object root, string dotted, out object owner, out PropertyInfo prop)
@@ -160,12 +165,12 @@ namespace KMHServerAddon.AdminCommands
             // Invariant parsing both ways, or a German client's "1,5" becomes 15 on an English server.
             if (t == typeof(float))
             {
-                if (float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float f)) { value = f; return true; }
+                if (float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float f) && float.IsFinite(f)) { value = f; return true; }
                 why = "expected a number"; return false;
             }
             if (t == typeof(double))
             {
-                if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double d)) { value = d; return true; }
+                if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) && double.IsFinite(d)) { value = d; return true; }
                 why = "expected a number"; return false;
             }
             if (t == typeof(string)) { value = s; return true; }

@@ -61,6 +61,32 @@ namespace KMHServerAddon.Maintenance
                     ? "'mail' is ambiguous - use notifications / player_mail"
                     : "notifications + player_mail are distinct"));
 
+            string holder = "selftest_snap_" + System.Guid.NewGuid().ToString("N").Substring(0, 8);
+            try
+            {
+                bool seeded = Features.Treasury.TreasuryStore.DepositSilver(holder, 7, "selftest seed");
+                string json = Features.Treasury.TreasuryStore.LegacyJson();
+                bool whole = seeded && json.Contains(Features.Treasury.TreasuryStore.PersonalKeyFor(holder))
+                          && KmhIlReader.CallsMadeBy("KMHServerAddon.Persistence.KmhSnapshot", "SnapshotServer").Contains("LegacyJson");
+                results.Add(("Snapshot: a server snapshot carries every vault, not the treasury's index file", whole,
+                             whole ? "" : "A SERVER SNAPSHOT WOULD HOLD NO VAULTS"));
+            }
+            finally { Features.Treasury.TreasuryStore.PurgeOwnerForTest(holder); }
+
+            string discord = "{\"Bot\":{\"Token\":\"MTIzNDU2Nzg5MDEy.selftest.snaptoken\"},\"Channels\":{\"Chat\":\"123\"}}";
+            string masked = KmhRedact.Json(discord);
+            bool tokenGone = !masked.Contains("selftest.snaptoken") && masked.Contains("\"Chat\"");
+            bool rules = !Persistence.KmhSnapshot.IncludedInServerSnapshot("Identity/DirectoryKey")
+                      && !Persistence.KmhSnapshot.IncludedInServerSnapshot("Identity/GlobalState")
+                      && Persistence.KmhSnapshot.IncludedInServerSnapshot("Config/Discord")
+                      && Persistence.KmhSnapshot.IncludedInServerSnapshot("Players/PlayerStats")
+                      && Persistence.KmhSnapshot.RedactedInServerSnapshot("Config/Discord")
+                      && !Persistence.KmhSnapshot.RedactedInServerSnapshot("Players/PlayerStats");
+            List<string> snapCalls = KmhIlReader.CallsMadeBy("KMHServerAddon.Persistence.KmhSnapshot", "SnapshotServer");
+            bool wired = snapCalls.Contains("IncludedInServerSnapshot") && snapCalls.Contains("RedactedInServerSnapshot") && snapCalls.Contains("Json");
+            results.Add(("Snapshot: a server snapshot masks config secrets and leaves the server's identity keys out",
+                         tokenGone && rules && wired, $"tokenMasked={tokenGone} rules={rules} wired={wired}"));
+
             return results;
         }
 

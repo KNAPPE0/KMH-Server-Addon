@@ -51,6 +51,7 @@ namespace KMHServerAddon.Features.Guilds
                     MemberCount    = g.MemberCount,
                     TreasurySilver = g.TreasurySilver,
                     OpenJoin       = g.OpenJoin,
+                    AllSimulated   = g.AllSimulated,
                 });
             }
             KmhRouter.SendTo(client, KmhProtocol.Kind.GuildLeaderboardSnapshot, snap);
@@ -68,28 +69,26 @@ namespace KMHServerAddon.Features.Guilds
             SendSnapshotTo(client);
         }
 
+        private delegate bool GuildAction(string actor, out string reason);
+
+        // A change the whole guild sees: logged and pushed to every member, or refused with its reason.
+        private static void Apply(ServerClient client, GuildAction act, string done, string fallback)
+        {
+            string actor = client?.GetData<UserFile>()?.Username;
+            if (act(actor, out string reason)) { ServerLog.Info($"Guild: {actor} {done}"); BroadcastToGuildOf(actor); }
+            else Refuse(client, reason, fallback);
+        }
+
         private static void OnPromote(ServerClient client, KmhEnvelope env)
         {
-            string actor  = client?.GetData<UserFile>()?.Username;
             string target = env?.GetString("username") ?? "";
-            if (GuildStore.Promote(actor, target, out string reason))
-            {
-                ServerLog.Info($"Guild: {actor} promoted {target}");
-                BroadcastToGuildOf(actor);
-            }
-            else Refuse(client, reason, "Could not promote that member.");
+            Apply(client, (string a, out string r) => GuildStore.Promote(a, target, out r), $"promoted {target}", "Could not promote that member.");
         }
 
         private static void OnDemote(ServerClient client, KmhEnvelope env)
         {
-            string actor  = client?.GetData<UserFile>()?.Username;
             string target = env?.GetString("username") ?? "";
-            if (GuildStore.Demote(actor, target, out string reason))
-            {
-                ServerLog.Info($"Guild: {actor} demoted {target}");
-                BroadcastToGuildOf(actor);
-            }
-            else Refuse(client, reason, "Could not demote that member.");
+            Apply(client, (string a, out string r) => GuildStore.Demote(a, target, out r), $"demoted {target}", "Could not demote that member.");
         }
 
         private static void OnKick(ServerClient client, KmhEnvelope env)
@@ -141,7 +140,9 @@ namespace KMHServerAddon.Features.Guilds
             {
                 ServerLog.Info($"Guild: {actor} left '{guild}'");
                 KmhRouter.Notify(client, "positive", "You left the guild.");
-                SendSnapshotTo(client);   // remaining members refresh on their next Hall open
+                SendSnapshotTo(client);
+                // The leaver is gone from the roster, so the members still in it are told directly.
+                BroadcastToGuild(guild);
             }
             else KmhRouter.Notify(client, "negative", reason ?? "Could not leave the guild.");
         }
@@ -250,14 +251,8 @@ namespace KMHServerAddon.Features.Guilds
 
         private static void OnSetMotd(ServerClient client, KmhEnvelope env)
         {
-            string actor = client?.GetData<UserFile>()?.Username;
-            string motd  = env?.GetString("motd") ?? "";
-            if (GuildStore.SetMotd(actor, motd, out string reason))
-            {
-                ServerLog.Info($"Guild: {actor} updated MOTD");
-                BroadcastToGuildOf(actor);
-            }
-            else Refuse(client, reason, "Could not change the message of the day.");
+            string motd = env?.GetString("motd") ?? "";
+            Apply(client, (string a, out string r) => GuildStore.SetMotd(a, motd, out r), "updated MOTD", "Could not change the message of the day.");
         }
 
         internal enum Diplomacy { Propose, Accept, Break, Hostile, ClearHostile }
@@ -275,6 +270,17 @@ namespace KMHServerAddon.Features.Guilds
                 TellOtherGuild(GuildStore.CurrentGuildOf(actor), GuildStore.CanonicalName(otherGuild), change);
             }
             else Refuse(client, reason, "Could not change that relationship.");
+        }
+
+        // One letter per guild pair and kind per window, or toggling a proposal floods the other leaders.
+        internal const int DiplomacyNoticeWindowSeconds = 600;
+        private static readonly object _diplomacyLock = new object();
+        private static readonly Util.KmhRateWindow _diplomacyNotices = new Util.KmhRateWindow();
+
+        internal static bool MayTellDiplomacy(string mine, string other, string title, long nowTicks)
+        {
+            lock (_diplomacyLock)
+                return _diplomacyNotices.Allow($"{mine}|{other}|{title}".ToLowerInvariant(), nowTicks, 1, DiplomacyNoticeWindowSeconds);
         }
 
         // Leader notices are queued so an offline Owner still sees a proposal; online members' Halls refresh at once.
@@ -309,38 +315,35 @@ namespace KMHServerAddon.Features.Guilds
                     title = "Alliance ended"; tone = "negative";
                     body = $"'{mine}' ended its alliance with '{other}'. Allying again takes a new proposal and its acceptance."; break;
             }
-            foreach (string leader in GuildStore.LeadersOf(other)) Notifications.KmhNotify.ToUser(leader, tone, title, body);
+            if (MayTellDiplomacy(mine, other, title, System.DateTime.UtcNow.Ticks))
+                using (Notifications.KmhNotify.GatherOnThisThread())
+                    foreach (string leader in GuildStore.LeadersOf(other)) Notifications.KmhNotify.ToUser(leader, tone, title, body);
             List<string> members = GuildStore.MembersOf(other);
             if (members.Count > 0) BroadcastToGuildOf(members[0]);
         }
 
         private static void OnSaveSettings(ServerClient client, KmhEnvelope env)
         {
-            string actor    = client?.GetData<UserFile>()?.Username;
             // The patch mod sends the typed DTO as the data field itself, so there is no wrapper to unpack.
             GuildSettingsDto settings = env?.DataAs<GuildSettingsDto>();
-            if (GuildStore.SaveSettings(actor, settings, out string reason))
-            {
-                ServerLog.Info($"Guild: {actor} saved settings");
-                BroadcastToGuildOf(actor);
-            }
-            else Refuse(client, reason, "Could not save the guild settings.");
+            Apply(client, (string a, out string r) => GuildStore.SaveSettings(a, settings, out r), "saved settings", "Could not save the guild settings.");
         }
 
         private static void OnInvite(ServerClient client, KmhEnvelope env)
         {
             string actor  = client?.GetData<UserFile>()?.Username;
-            string target = env?.GetString("username") ?? "";
-            // Each invite queues a notice under the name, so a name nobody plays under only grew the notice store.
-            if (!Features.Mail.MailHandler.RecipientKnown(target)) { KmhRouter.Notify(client, "negative", "Nobody by that name has played on this server."); return; }
-            if (GuildStore.Invite(actor, target, out string gname, out string err, Features.Economy.EconomyContext.FromEnvelope(env)))
+            // Each invite queues a notice under the name, so only a known player's stored spelling is used.
+            string target = Features.PlayerStats.PlayerStatsStore.KnownName(env?.GetString("username"));
+            if (target == null) { KmhRouter.Notify(client, "negative", "Nobody by that name has played on this server."); return; }
+            if (GuildStore.Invite(actor, target, out string gname, out string err, out bool already, Features.Economy.EconomyContext.FromEnvelope(env)))
             {
-                ServerLog.Info($"Guild: {actor} invited {target} to {gname}");
                 KmhRouter.Notify(client, "positive", $"Invited {target}.");
+                if (already) return;
+                ServerLog.Info($"Guild: {actor} invited {target} to {gname}");
                 BroadcastToGuildOf(actor);
-                Notifications.KmhNotify.ToUser(target.Trim(), "positive", $"Guild invite: {gname}",
+                Notifications.KmhNotify.ToUser(target, "positive", $"Guild invite: {gname}",
                     $"{actor} invited you to join '{gname}'. Open the Guild Hall (Colony Nexus tab) to accept or decline.");
-                SendSnapshotToUsername(target.Trim());
+                SendSnapshotToUsername(target);
             }
             else KmhRouter.Notify(client, "negative", err ?? "Invite failed.");
         }
@@ -361,6 +364,8 @@ namespace KMHServerAddon.Features.Guilds
             else KmhRouter.Notify(client, "negative", err ?? "Could not decline that invite.");
         }
 
+        internal const int MaxInvitables = 500;
+
         // Open to any guild member: this only names guildless players, and the invite itself is still rank-gated.
         private static void OnInvitablesRequest(ServerClient client, KmhEnvelope env)
         {
@@ -374,21 +379,22 @@ namespace KMHServerAddon.Features.Guilds
                 if (!string.IsNullOrEmpty(u)) online.Add(u);
             }
 
+            List<string> known = new List<string>(online);
+            try { known.AddRange(PlayerStats.PlayerStatsStore.Usernames()); } catch { }
+
             HashSet<string> seen = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
             List<InvitablePlayerDto> players = new List<InvitablePlayerDto>();
-            void Consider(string u)
+            foreach (string u in GuildStore.GuildlessAmong(known))
             {
-                if (string.IsNullOrEmpty(u) || !seen.Add(u)) return;
-                if (string.Equals(u, actor, System.StringComparison.OrdinalIgnoreCase)) return;
-                if (!string.IsNullOrEmpty(GuildStore.CurrentGuildOf(u))) return;
+                if (!seen.Add(u) || string.Equals(u, actor, System.StringComparison.OrdinalIgnoreCase)) continue;
                 players.Add(new InvitablePlayerDto { Username = u, Online = online.Contains(u) });
             }
-            foreach (string u in online) Consider(u);
-            try { foreach (var e in PlayerStats.PlayerStatsStore.BuildSnapshot().Entries) Consider(e.Username); } catch { }
 
             players.Sort((a, b) => a.Online != b.Online
                 ? (a.Online ? -1 : 1)
                 : string.Compare(a.Username, b.Username, System.StringComparison.OrdinalIgnoreCase));
+            // Online first, so a cap on an old server's long tail never hides someone who could accept now.
+            if (players.Count > MaxInvitables) players.RemoveRange(MaxInvitables, players.Count - MaxInvitables);
             KmhRouter.SendTo(client, KmhProtocol.Kind.GuildInvitablesSnapshot,
                 new GuildInvitablesSnapshot { Players = players });
         }
@@ -502,12 +508,14 @@ namespace KMHServerAddon.Features.Guilds
                 = new System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
             foreach (GuildMemberDto m in envelope.Guild.Members) memberSet.Add(m.Username);
 
+            // Every member gets the same envelope (invites are only for the guildless), so it is framed once.
+            var targets = new List<ServerClient>();
             foreach (ServerClient c in Online())
             {
                 string u = c.GetData<UserFile>()?.Username;
-                if (string.IsNullOrEmpty(u) || !memberSet.Contains(u)) continue;
-                SendSnapshotTo(c);
+                if (!string.IsNullOrEmpty(u) && memberSet.Contains(u)) targets.Add(c);
             }
+            KmhRouter.SendToMany(targets, KmhProtocol.Kind.GuildSnapshot, envelope);
         }
 
         // A change to the guild itself rather than one member's action - a donation landing in its vault.

@@ -107,7 +107,13 @@ namespace KMHServerAddon.AdminCommands
 
         public static void ReloadMarketplace(Action<string> reply)
         {
-            Features.Marketplace.MarketplaceStore.LoadFromDisk();
+            // A buy or post in flight would finish against the store this replaces: units sold twice or a post lost.
+            using (Maintenance.KmhValueOps.Barrier gate = Maintenance.KmhValueOps.Quiesce(
+                       Maintenance.KmhMaintenanceReason.DataRepair, Persistence.KmhDataBackup.QuiesceWait, out string busy))
+            {
+                if (gate == null) { reply($"Marketplace NOT reloaded - {busy}. Try again in a moment."); return; }
+                Features.Marketplace.MarketplaceStore.LoadFromDisk();
+            }
             Features.Marketplace.MarketplaceHandler.BroadcastSnapshot();
             reply("Marketplace reloaded from Marketplace.json and re-pushed to clients. (Edit the file, then run this - a plain restart also works.)");
             ServerLog.Info("kmh reload-marketplace: re-read Marketplace.json and rebroadcast");

@@ -34,6 +34,7 @@ namespace KMHServerAddon.SubProtocol
             // A cross-store aggregate any client can ask for, and a display ranking nobody types into.
             KmhProtocol.Kind.GuildLeaderboardRequest,
             KmhProtocol.Kind.LeaderboardsRequest,
+            KmhProtocol.Kind.GuildInvitablesRequest,
         };
 
         public static TrafficClass Of(string kind)

@@ -13,7 +13,8 @@ namespace KMHServerAddon.Persistence
         private const int KeepMonths = 3;
         private static readonly object _lock = new object();
 
-        public static string Dir => Path.Combine(KmhDataPaths.Folder, "History");
+        internal const string DirName = "History";
+        public static string Dir => Path.Combine(KmhDataPaths.Folder, DirName);
 
         public static void Start()
         {

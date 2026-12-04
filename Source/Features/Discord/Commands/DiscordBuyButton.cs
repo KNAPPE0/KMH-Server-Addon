@@ -120,98 +120,34 @@ namespace KMHServerAddon.Features.Discord
             }
 
             // Id only: a display-name fallback would let someone spend another player's treasury by copying their name.
-            string caller = LinkedAccountsStore.FindUsernameByDiscordId(clickerId);
-            if (string.IsNullOrEmpty(caller))
+            await DiscordIdentity.ConfirmForEconomyAsync(clickerId).ConfigureAwait(false);
+            string caller = DiscordCommandUtil.ActiveLinkedUser(clickerId, DiscordIdentity.Economy, "to use buy buttons", out string refusal);
+            if (caller == null)
             {
-                await component.Respond(
-                    "Link your Discord first to use buy buttons. " +
-                    "In-game: `/kmh link`, then here: `!kmh-link <code>`.").ConfigureAwait(false);
-                return;
-            }
-            if (Features.Moderation.BanGate.IsBannedAccount(caller))
-            {
-                await component.Respond("Your Colony Nexus account is banned on this server.").ConfigureAwait(false);
-                return;
-            }
-            if (Features.Moderation.KmhEconomyGuard.IsFrozen(caller))
-            {
-                await component.Respond(Features.Moderation.KmhEconomyGuard.FrozenRefusal).ConfigureAwait(false);
+                await component.Respond(refusal).ConfigureAwait(false);
                 return;
             }
 
-            MarketplaceListing listing = null;
-            MarketplaceSnapshot snap = MarketplaceStore.BuildSnapshot(caller);
-            if (snap?.Listings != null)
+            // The quantity a button names ("all") is read against the listing's remainder.
+            MarketplaceListing listing = DiscordTradeCommands.Visible(caller, listingId);
+            int? wanted = listing == null ? 1 : QuantityFor(quantity, listing.RemainingQty);
+            refusal = wanted == null ? "Malformed quantity." : DiscordTradeCommands.WhyNotBuy(caller, listingId, listing, wanted.Value);
+            if (refusal != null)
             {
-                foreach (MarketplaceListing l in snap.Listings)
-                {
-                    if (l.Id == listingId) { listing = l; break; }
-                }
-            }
-            if (listing == null)
-            {
-                await component.Respond($"Listing #{listingId} no longer exists.").ConfigureAwait(false);
-                return;
-            }
-            if (string.Equals(listing.SellerUsername, caller, StringComparison.OrdinalIgnoreCase))
-            {
-                await component.Respond("You can't buy your own listing.").ConfigureAwait(false);
-                return;
-            }
-
-            int? wanted = QuantityFor(quantity, listing.RemainingQty);
-            if (wanted == null)
-            {
-                await component.Respond("Malformed quantity.").ConfigureAwait(false);
+                await component.Respond(refusal).ConfigureAwait(false);
                 return;
             }
             int qty = wanted.Value;
-
-            int  boughtQty = Math.Min(qty, listing.RemainingQty);
-            long expected  = (long)listing.UnitPriceSilver * boughtQty;
-            if (expected > int.MaxValue || expected < 0)
-            {
-                await component.Respond("Purchase value too large - try a smaller quantity.").ConfigureAwait(false);
-                return;
-            }
-
             if (!Maintenance.KmhAdmission.AllowsPlayerFeature(Maintenance.KmhIngress.Discord, "marketplace", out string blocked))
             {
                 await component.Respond(blocked).ConfigureAwait(false);
                 return;
             }
 
-            // Deferred first, because Discord drops an interaction that has not responded within three seconds.
+            // Deferred first, because Discord drops an interaction that has not responded within three seconds; the purchase
+            // is admitted again, so a reset or backup that began during the defer waits for it or refuses it.
             await component.Defer().ConfigureAwait(false);
-
-            // Admitted again at the purchase: a reset or backup that began during the defer waits for it or refuses it.
-            bool bought;
-            string sellerUsername;
-            int paidSilver;
-            using (Maintenance.KmhValueOps.Scope op = Maintenance.KmhValueOps.BeginFeature(Maintenance.KmhIngress.Discord, "marketplace", out blocked))
-            {
-                sellerUsername = null; paidSilver = 0;
-                bought = op != null && MarketplaceStore.Buy(caller, listingId, qty, out sellerUsername, out boughtQty, out paidSilver);
-            }
-            if (blocked != null) { await component.Followup(blocked).ConfigureAwait(false); return; }
-            if (!bought)
-            {
-                await component.Followup(
-                    "Buy failed - insufficient silver, listing already sold, or another " +
-                    "concurrent transaction beat you to it.").ConfigureAwait(false);
-                return;
-            }
-
-            MarketplaceHandler.BroadcastSnapshot();
-            MarketplaceHandler.PushTreasuryTo(caller);
-            MarketplaceHandler.PushTreasuryTo(sellerUsername);
-
-            string label = ItemLabelCache.LabelFor(listing.ItemDefName, listing.StuffDefName, listing.QualityIndex);
-            await component.Followup(
-                $"Bought **{boughtQty}× {DiscordText.Escape(label)}** for `{paidSilver}s`. Items delivered to your treasury.")
-                .ConfigureAwait(false);
-            ServerLog.Info(
-                $"Discord: {caller} bought x{boughtQty} of listing #{listingId} from {sellerUsername} via button");
+            await component.Followup(DiscordTradeCommands.Purchase(caller, listing, qty, "button")).ConfigureAwait(false);
         }
     }
 }

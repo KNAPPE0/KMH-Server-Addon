@@ -1,4 +1,5 @@
 ﻿using System.Collections.Generic;
+using System.Linq;
 
 namespace KMHServerAddon.Items
 {
@@ -100,7 +101,7 @@ namespace KMHServerAddon.Items
                    KmhPayloadEscrow.DeliverableUnits(mixed, 1) <= 1
                    && KmhPayloadEscrow.DeliverableUnits(mixed, 5) <= 5, ""));
 
-            // Replayed independently, not via the planner, or the check would only prove the planner agrees with itself.
+            // The plan against the real split the fill runs (WantStore.SplitLegs), never a copy of the planner's own loop.
             var shapes = new List<List<KmhThingPayload>>
             {
                 new List<KmhThingPayload> { P(1, false, false) },
@@ -114,14 +115,17 @@ namespace KMHServerAddon.Items
                 for (int want = 0; want <= 12; want++)
                 {
                     int planned = KmhPayloadEscrow.DeliverableUnits(shape, want);
-                    int owed = want, handed = 0;
-                    foreach (KmhThingPayload p in shape)
-                    {
-                        if (owed >= p.StackCount) { handed += p.StackCount; owed -= p.StackCount; }
-                        else if (owed > 0 && KmhPayloadEscrow.IsSplittable(p)) { handed += owed; owed = 0; }
-                    }
-                    if (planned != handed && firstBad.Length == 0)
-                    { matches = false; firstBad = $"want={want} planned={planned} handed={handed}"; }
+                    var tx = new Transactions.KmhTransaction { EscrowPayloads = new List<KmhThingPayload>(shape.ConvertAll(p => KmhItemService.ClonePayload(p, p.StackCount))) };
+                    Features.WantBoard.WantStore.SplitLegs(tx, planned, isPayload: true);
+                    int handed = 0, kept = 0, total = 0;
+                    foreach (KmhThingPayload p in tx.CounterPayloads) handed += p.StackCount;
+                    foreach (KmhThingPayload p in tx.EscrowPayloads) kept += p.StackCount;
+                    foreach (KmhThingPayload p in shape) total += p.StackCount;
+                    // Atomic stacks come out whole on one side or the other: cutting one duplicates its saved state.
+                    string Atomic(IEnumerable<KmhThingPayload> ps) => string.Join(",", ps.Where(p => !KmhPayloadEscrow.IsSplittable(p)).Select(p => p.StackCount).OrderBy(n => n));
+                    bool whole = Atomic(tx.CounterPayloads.Concat(tx.EscrowPayloads)) == Atomic(shape);
+                    if ((planned != handed || handed + kept != total || !whole) && firstBad.Length == 0)
+                    { matches = false; firstBad = $"want={want} planned={planned} handed={handed} kept={kept} of {total} atomicWhole={whole}"; }
                 }
             r.Add(("Deliverable: the plan equals what the delivery loop hands over", matches,
                    firstBad.Length == 0 ? $"{shapes.Count} shapes x 13 quantities agree" : firstBad));

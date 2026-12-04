@@ -32,37 +32,14 @@ namespace KMHServerAddon.Features.Sites
             => s != null && !string.IsNullOrEmpty(s.ControllingGuild)
                && _guildOwner.TryGetValue(s.Tile, out string id) && Guilds.GuildIdentity.IsLive(s.ControllingGuild, id);
 
-        private static int CountOwnedLocked(string owner)
-        {
-            int n = 0;
-            foreach (SiteEntry s in _byTile.Values)
-                if (SiteOwnership.IsOwnedBy(s, owner)) n++;
-            return n;
-        }
+        private static int CountOwnedLocked(string owner) => _byTile.Values.Count(s => SiteOwnership.IsOwnedBy(s, owner));
         // Counts by the owner's CURRENT guild, so an ex-member's sites stop consuming the quota they left behind.
         private static int CountGuildOwnedLocked(string guild)
-        {
-            int n = 0;
-            foreach (SiteEntry s in _byTile.Values)
-                if (string.Equals(OwnerCurrentGuild(s), guild, StringComparison.OrdinalIgnoreCase)) n++;
-            return n;
-        }
-        private static int CountWorkedLocked(string user)
-        {
-            int n = 0;
-            foreach (SiteEntry s in _byTile.Values)
-                if (WorksLocked(s, user)) n++;
-            return n;
-        }
+            => _byTile.Values.Count(s => string.Equals(OwnerCurrentGuild(s), guild, StringComparison.OrdinalIgnoreCase));
+        private static int CountWorkedLocked(string user) => _byTile.Values.Count(s => WorksLocked(s, user));
 
         // One site counts once however many of that player's colonists are on it.
-        internal static bool WorksLocked(SiteEntry s, string user)
-        {
-            if (s?.Workers == null || string.IsNullOrEmpty(user)) return false;
-            foreach (string w in s.Workers)
-                if (SiteWorkerKey.IsOwnedBy(w, user)) return true;
-            return false;
-        }
+        internal static bool WorksLocked(SiteEntry s, string user) => MineCount(s, user) > 0;
 
         // Blocked and legacy rows included, or parking a worker as "away" sidesteps the per-site cap.
         internal static int MineCount(SiteEntry s, string user)
@@ -213,11 +190,11 @@ namespace KMHServerAddon.Features.Sites
         // Caller holds _lock, inside the change it records, and saves next.
         private static void NamePurchaseLocked(Transactions.KmhTransaction tx) { if (tx != null) _purchaseTx[tx.Id] = DateTime.UtcNow.Ticks; }
 
+        // Evidence is kept until the TTL prune: a settle that missed the ledger must still find it at boot.
         private static void SettlePurchase(Transactions.KmhTransaction tx)
         {
             if (tx == null) return;
             Transactions.KmhTransactionRepository.Settle(tx);
-            lock (_lock) _purchaseTx.Remove(tx.Id);
         }
 
         // On the row's own refund marker, so this and boot recovery return the charge once between them.
@@ -320,6 +297,11 @@ namespace KMHServerAddon.Features.Sites
         }
 
         // Idempotent, so a resumed resolution that finds the target state already set replays safely.
+        internal static string OutpostStateOf(int tile)
+        {
+            lock (_lock) return _byTile.TryGetValue(tile, out SiteEntry s) && s != null ? SiteOutposts.NormalizeState(s.OutpostState) : "";
+        }
+
         public static bool TryAdvanceOutpost(int tile, string expectedFrom, string to, long operationId, out string why)
         {
             why = null;
@@ -358,6 +340,15 @@ namespace KMHServerAddon.Features.Sites
                 {
                     s.ClaimWindowEndsUtcTicks = 0;
                     s.ClaimEligibleUsername = "";
+                }
+                // A revival clears the last cycle's decisions in the same locked move, so a refused one changes nothing.
+                else if (current == SiteEntry.OutpostDormant && s.OutpostState == SiteEntry.OutpostDerelict)
+                {
+                    s.OriginOperationId = 0;
+                    s.ClaimEligibleUsername = "";
+                    s.ClaimWindowEndsUtcTicks = 0;
+                    s.CapturedBy = "";
+                    s.Stability = 25;
                 }
                 display = NameOf(s);
             }
@@ -416,15 +407,8 @@ namespace KMHServerAddon.Features.Sites
                 if (!_byTile.TryGetValue(tile, out SiteEntry s) || s == null) return (false, "no site on that tile");
                 if (!SiteOutposts.IsOutpost(s)) return (false, "that site is not an outpost");
                 if (SiteOutposts.NormalizeState(s.OutpostState) != SiteEntry.OutpostDormant) return (false, "that location is not dormant");
-                s.OriginOperationId = 0;
-                s.ClaimEligibleUsername = "";
-                s.ClaimWindowEndsUtcTicks = 0;
-                s.CapturedBy = "";
-                s.Stability = 25;
             }
-            if (!TryAdvanceOutpost(tile, SiteEntry.OutpostDormant, SiteEntry.OutpostDerelict, 0, out string why))
-                return (false, why);
-            return (true, "revived");
+            return TryAdvanceOutpost(tile, SiteEntry.OutpostDormant, SiteEntry.OutpostDerelict, 0, out string why) ? (true, "revived") : (false, why);
         }
 
         // Nothing else moves an outpost out of Claimable, so an unclaimed one would hold its director slot forever.
@@ -467,16 +451,6 @@ namespace KMHServerAddon.Features.Sites
                 SiteOutposts.NormalizeState(probe.OutpostState), probe.ClaimWindowEndsUtcTicks, now, eligible, user);
             if (refusal != null) return (false, refusal);
 
-            // Counted as an ordinary Site from here on, so it obeys the same cap the player is already held to.
-            SitesConfig ccfg = SitesConfig.Current;
-            if (!forGuild)
-            {
-                int owned;
-                lock (_lock) owned = CountOwnedLocked(user);
-                string capWhy = Frontier.FrontierCapture.CapRefusalFor(owned, ccfg.Limits.PerPlayer, false);
-                if (capWhy != null) return (false, capWhy);
-            }
-
             // Guild claims are validated against CURRENT membership and rank; the client never names the guild.
             string guild = "";
             if (forGuild)
@@ -486,10 +460,6 @@ namespace KMHServerAddon.Features.Sites
                 string rank = Guilds.GuildStore.RankOf(user) ?? "";
                 if (!Guilds.GuildPermissions.Can(rank, Guilds.GuildCapability.ManageSites))
                     return (false, "Only a guild officer or above can claim for the guild.");
-                int gOwned;
-                lock (_lock) gOwned = CountGuildOwnedLocked(guild);
-                string gCapWhy = Frontier.FrontierCapture.CapRefusalFor(gOwned, ccfg.Limits.PerGuild, true);
-                if (gCapWhy != null) return (false, gCapWhy);
             }
 
             // Read once here: a guild that disbands after this leaves the site bound to an incarnation nobody holds.
@@ -503,6 +473,11 @@ namespace KMHServerAddon.Features.Sites
                 // Re-check under the lock: the window may have closed or someone may have claimed it meanwhile.
                 if (SiteOutposts.NormalizeState(s.OutpostState) != SiteEntry.OutpostClaimable)
                     return (false, "That location was just claimed.");
+                // Counted under the commit lock like an ordinary Site, or two claims at once both fit under the cap.
+                string capWhy = forGuild
+                    ? Frontier.FrontierCapture.CapRefusalFor(CountGuildOwnedLocked(guild), SitesConfig.Current.Limits.PerGuild, true)
+                    : Frontier.FrontierCapture.CapRefusalFor(CountOwnedLocked(user), SitesConfig.Current.Limits.PerPlayer, false);
+                if (capWhy != null) return (false, capWhy);
 
                 previous = SiteOwnership.ControllerLabel(s);
                 display  = NameOf(s);
@@ -534,6 +509,7 @@ namespace KMHServerAddon.Features.Sites
                     if (wasBinding != null) _guildOwner[tile] = wasBinding; else _guildOwner.TryRemove(tile, out _);
                     return (false, why);
                 }
+                DropOtherWorkersLocked(s, user);
             }
 
             SaveToDisk();
@@ -542,9 +518,11 @@ namespace KMHServerAddon.Features.Sites
                 Tile = tile, OwnerUsername = forGuild ? guild : user, Reason = "site_captured",
                 PreviousController = previous, OperationId = probe.OriginOperationId,
             });
+            // A captured outpost no longer holds one of the director's slots.
+            Frontier.KmhWorldDirector.NoteOutpost(tile, false);
             // Credited to the player even for a guild claim, since a guild cannot earn a capture on its own.
             PlayerStats.PlayerStatsStore.BumpFrontierCaptures(user);
-            Global.Federation.FederationService.RecordGuildWork("frontier", user);
+            Global.Federation.FederationService.RecordForPlayer("frontier", user);
             Diagnostics.ServerLog.Info($"Frontier: {display} on tile {tile} captured by {(forGuild ? "guild " + guild : user)} (was {previous}).");
             return (true, $"{display} is now yours. It keeps its buildings, condition and history.");
         }
@@ -642,8 +620,9 @@ namespace KMHServerAddon.Features.Sites
             return legacySkill;
         }
 
+        // The owning guild's perk, a guild-held site's included: a guild site has no payout account to read a guild from.
         internal static int MaxWorkersLive(SiteEntry s)
-            => s == null ? 0 : MaxWorkersFor(SiteOwnership.PayoutAccount(s)) + SiteBuildings.HousingBonus(s);
+            => s == null ? 0 : 5 + Guilds.GuildStore.SiteMaxWorkersBonusFor(OwnerCurrentGuild(s)) + SiteBuildings.HousingBonus(s);
 
         // Perk lookups need the guild now; SiteEntry.OwnerGuild stays the creation-time guild for access and quota.
         internal static string OwnerCurrentGuild(SiteEntry s)
@@ -662,28 +641,13 @@ namespace KMHServerAddon.Features.Sites
 
             if (!PlanOutput(owner, itemDefName, amountPerCycle, marketValuePerUnit, archetype, tile, out OutputPlan plan, out string planWhy))
                 return (false, planWhy);
-            SiteOutputClass cls = plan.Cls;
-            string archId       = plan.ArchId;
-            string family       = plan.Family;
-            double archCostMult = plan.ArchCostMultiplier;
-            marketValuePerUnit  = plan.MarketValuePerUnit;
-            ownerTaxPercent     = Math.Max(0, Math.Min(50, ownerTaxPercent));
 
+            // Asked before anything is charged, and asked again where the site is inserted.
             string ownerGuild = Guilds.GuildStore.CurrentGuildOf(owner) ?? "";
-            lock (_lock)
-            {
-                if (_byTile.ContainsKey(tile)) return (false, "A site already exists on that tile.");
-                if (cfg.Limits.ServerWide > 0 && _byTile.Count >= cfg.Limits.ServerWide)
-                    return (false, "The server has reached its site limit.");
-                if (cfg.Limits.PerPlayer > 0 && CountOwnedLocked(owner) >= cfg.Limits.PerPlayer)
-                    return (false, $"You already own the maximum of {cfg.Limits.PerPlayer} site(s).");
-                if (cfg.Limits.PerGuild > 0 && !string.IsNullOrEmpty(ownerGuild) && CountGuildOwnedLocked(ownerGuild) >= cfg.Limits.PerGuild)
-                    return (false, $"Your guild has reached its {cfg.Limits.PerGuild}-site limit.");
-                if (cfg.Limits.BuildCooldownMinutes > 0 && _lastBuildUtc.TryGetValue(owner, out long last)
-                    && DateTime.UtcNow.Ticks - last < TimeSpan.FromMinutes(cfg.Limits.BuildCooldownMinutes).Ticks)
-                    return (false, $"Build cooldown - wait a bit before building another site (every {cfg.Limits.BuildCooldownMinutes} min).");
-            }
-            return BuildValidated(owner, tile, itemDefName, amountPerCycle, marketValuePerUnit, accessMode,
+            string early;
+            lock (_lock) early = CommitRefusalLocked(owner, tile, cfg, ownerGuild);
+            if (early != null) return (false, early + ".");
+            return BuildValidated(owner, tile, itemDefName, amountPerCycle, accessMode,
                                   ownerTaxPercent, ownerDestination, marketplaceUnitPrice, plan, ownerGuild);
         }
 
@@ -757,7 +721,7 @@ namespace KMHServerAddon.Features.Sites
                 { why = outReason; return false; }
                 cls = new SiteOutputClass
                 {
-                    IsAllowed = true, TierNumber = 1, TierName = "Basic", RelevantSkill = DetermineRelevantSkill(itemDefName),
+                    IsAllowed = true, TierNumber = 1, TierName = "Basic", RelevantSkill = SiteOutputRules.SkillByName(itemDefName),
                     MaxAmount = cfg.Output.CustomMaxRewardAmount, CostMultiplier = 1.0, CycleMultiplier = 1.0,
                     MaxSpeedMultiplier = 3.0, MaxOutputMultiplier = 2.0,
                 };
@@ -818,18 +782,38 @@ namespace KMHServerAddon.Features.Sites
         // Caller already holds _lock, so guild membership arrives from the precheck rather than re-reading GuildStore.
         private static string CommitRefusalLocked(string owner, int tile, SitesConfig cfg, string ownerGuild)
         {
-            if (_byTile.ContainsKey(tile)) return "Another site was just built on that tile";
+            if (_byTile.ContainsKey(tile)) return "A site already stands on that tile";
             if (cfg.Limits.ServerWide > 0 && _byTile.Count >= cfg.Limits.ServerWide)
-                return "The server reached its site limit";
+                return "The server has reached its site limit";
             if (cfg.Limits.PerPlayer > 0 && CountOwnedLocked(owner) >= cfg.Limits.PerPlayer)
                 return $"You already own the maximum of {cfg.Limits.PerPlayer} site(s)";
             if (cfg.Limits.PerGuild > 0 && !string.IsNullOrEmpty(ownerGuild)
                 && CountGuildOwnedLocked(ownerGuild) >= cfg.Limits.PerGuild)
-                return $"Your guild reached its {cfg.Limits.PerGuild}-site limit";
+                return $"Your guild has reached its {cfg.Limits.PerGuild}-site limit";
             if (cfg.Limits.BuildCooldownMinutes > 0 && _lastBuildUtc.TryGetValue(owner, out long last)
                 && DateTime.UtcNow.Ticks - last < TimeSpan.FromMinutes(cfg.Limits.BuildCooldownMinutes).Ticks)
-                return "Build cooldown";
+                return $"Build cooldown - wait a bit before building another site (every {cfg.Limits.BuildCooldownMinutes} min)";
             return null;
+        }
+
+        // Shared by a build and a captured outpost's setup, so the two cannot drift apart.
+        private static void ApplyOutput(SiteEntry s, OutputPlan plan, string itemDefName, int amountPerCycle, string accessMode,
+                                        int ownerTaxPercent, string ownerDestination, int marketplaceUnitPrice)
+        {
+            s.ItemDefName             = itemDefName;
+            s.BaseAmountPerCycle      = amountPerCycle;
+            s.MarketValuePerUnit      = plan.MarketValuePerUnit;
+            s.BaseCycleTimeMs         = CycleTimeMsForValue(plan.MarketValuePerUnit, amountPerCycle) * plan.Cls.CycleMultiplier;
+            s.AccessMode              = NormalizeAccess(accessMode);
+            s.OwnerTaxPercent         = Math.Max(0, Math.Min(50, ownerTaxPercent));
+            s.OwnerRewardDestination  = NormalizeDest(ownerDestination);
+            s.MarketplaceUnitPrice    = Math.Max(1, marketplaceUnitPrice);
+            s.Archetype               = plan.ArchId;
+            s.RelevantSkillDef        = SkillFor(plan.ArchId, plan.Family, plan.Cls.RelevantSkill);
+            s.OutputTier              = plan.Cls.TierNumber;
+            s.TierMaxSpeedMultiplier  = plan.Cls.MaxSpeedMultiplier;
+            s.TierMaxOutputMultiplier = plan.Cls.MaxOutputMultiplier;
+            s.LastRewardUtcTicks      = DateTime.UtcNow.Ticks;
         }
 
         // One-time setup for something captured rather than designed: the same output rules as Build, no build cost.
@@ -867,21 +851,8 @@ namespace KMHServerAddon.Features.Sites
                 if (SiteOutposts.NormalizeState(s.OutpostState) != SiteEntry.OutpostCaptured
                     || !string.IsNullOrEmpty(s.ItemDefName)) return (false, "That outpost is already set up.");
 
-                s.ItemDefName        = itemDefName;
-                s.BaseAmountPerCycle = amountPerCycle;
-                s.MarketValuePerUnit = plan.MarketValuePerUnit;
-                s.BaseCycleTimeMs    = CycleTimeMsForValue(plan.MarketValuePerUnit, amountPerCycle) * plan.Cls.CycleMultiplier;
-                s.AccessMode         = NormalizeAccess(accessMode);
-                s.OwnerTaxPercent    = Math.Max(0, Math.Min(50, ownerTaxPercent));
                 // MaxWorkers is derived live: freezing it here means a perk bought later never reaches this site.
-                s.OwnerRewardDestination = NormalizeDest(ownerDestination);
-                s.MarketplaceUnitPrice   = Math.Max(1, marketplaceUnitPrice);
-                s.Archetype          = plan.ArchId;
-                s.RelevantSkillDef   = SkillFor(plan.ArchId, plan.Family, plan.Cls.RelevantSkill);
-                s.OutputTier             = plan.Cls.TierNumber;
-                s.TierMaxSpeedMultiplier = plan.Cls.MaxSpeedMultiplier;
-                s.TierMaxOutputMultiplier= plan.Cls.MaxOutputMultiplier;
-                s.LastRewardUtcTicks = DateTime.UtcNow.Ticks;
+                ApplyOutput(s, plan, itemDefName, amountPerCycle, accessMode, ownerTaxPercent, ownerDestination, marketplaceUnitPrice);
                 display = NameOf(s);
             }
             SaveToDisk();
@@ -891,41 +862,19 @@ namespace KMHServerAddon.Features.Sites
         }
 
         private static (bool ok, string reason) BuildValidated(string owner, int tile, string itemDefName,
-            int amountPerCycle, float marketValuePerUnit, string accessMode, int ownerTaxPercent,
+            int amountPerCycle, string accessMode, int ownerTaxPercent,
             string ownerDestination, int marketplaceUnitPrice, OutputPlan plan, string ownerGuild)
         {
             SitesConfig cfg = SitesConfig.Current;
-            SiteOutputClass cls = plan.Cls;
-            string archId = plan.ArchId, family = plan.Family;
-            double archCostMult = plan.ArchCostMultiplier;
 
             // Folded into the tier multiplier so BuildCost's floor and rounding see the real number.
-            int cost = BuildCost(owner, marketValuePerUnit, amountPerCycle, cls.CostMultiplier * archCostMult);
+            int cost = BuildCost(owner, plan.MarketValuePerUnit, amountPerCycle, plan.Cls.CostMultiplier * plan.ArchCostMultiplier);
             if (!ChargeForSite(owner, tile, cost, $"site build (tile {tile})", out Transactions.KmhTransaction tx, out string chargeRefusal))
                 return (false, chargeRefusal ?? $"Build costs {Util.SilverFmt.Format(cost)} - your treasury is short.");
             AtPurchasePhaseForTest?.Invoke("charged");
 
-            SiteEntry site = new SiteEntry
-            {
-                Tile               = tile,
-                OwnerUsername      = owner,
-                OwnerGuild         = ownerGuild,
-                ItemDefName        = itemDefName,
-                BaseAmountPerCycle = amountPerCycle,
-                MarketValuePerUnit = marketValuePerUnit,
-                BaseCycleTimeMs    = CycleTimeMsForValue(marketValuePerUnit, amountPerCycle) * cls.CycleMultiplier,
-                AccessMode         = NormalizeAccess(accessMode),
-                OwnerTaxPercent    = ownerTaxPercent,
-                MaxWorkers         = MaxWorkersFor(owner),
-                OwnerRewardDestination = NormalizeDest(ownerDestination),
-                MarketplaceUnitPrice   = Math.Max(1, marketplaceUnitPrice),
-                Archetype          = archId,
-                RelevantSkillDef   = SkillFor(archId, family, cls.RelevantSkill),
-                OutputTier             = cls.TierNumber,
-                TierMaxSpeedMultiplier = cls.MaxSpeedMultiplier,
-                TierMaxOutputMultiplier= cls.MaxOutputMultiplier,
-                LastRewardUtcTicks = DateTime.UtcNow.Ticks,
-            };
+            var site = new SiteEntry { Tile = tile, OwnerUsername = owner, OwnerGuild = ownerGuild, MaxWorkers = MaxWorkersFor(owner) };
+            ApplyOutput(site, plan, itemDefName, amountPerCycle, accessMode, ownerTaxPercent, ownerDestination, marketplaceUnitPrice);
             if (cfg.Workers.AutoAddOwner)
             {
                 site.Workers.Add(owner);
@@ -967,6 +916,56 @@ namespace KMHServerAddon.Features.Sites
         }
 
         public const string BlockedPawnAway = "pawn away from site";
+        public const string BlockedAccessRevoked = "no longer allowed to work this site";
+        public const string BlockedSiteFull = "site full - waiting for a free slot";
+
+        // Rows taken on while nobody held the site answer to no one, so a claim keeps only the claimant's.
+        internal static int DropOtherWorkersLocked(SiteEntry s, string claimant)
+        {
+            if (s?.Workers == null || s.WorkerProgress == null) return 0;
+            var going = new List<string>();
+            foreach (string w in s.Workers)
+            {
+                s.WorkerProgress.TryGetValue(w, out WorkerProgressDto wp);
+                if (!string.Equals(AccountOfRow(w, wp), claimant, StringComparison.OrdinalIgnoreCase)) going.Add(w);
+            }
+            foreach (string w in going) { s.WorkerProgress.Remove(w); s.Workers.Remove(w); }
+            return going.Count;
+        }
+
+        // Older rows have no stored name, so only they fall back to parsing the key.
+        internal static string AccountOfRow(string key, WorkerProgressDto wp)
+            => !string.IsNullOrEmpty(wp?.Username) ? wp.Username : SiteWorkerKey.AccountOf(key);
+
+        // Run every cycle, so a worker who left the guild or was shut out by a new owner stops being paid, and one let back
+        // in earns again without asking: only a client report cleared it, and an older client asks every few seconds.
+        // Caller holds _lock; CanAccess takes GuildStore's lock under it, as JoinWorker already does.
+        internal static int BlockRevokedLocked(SiteEntry s)
+        {
+            if (s?.WorkerProgress == null) return 0;
+            int n = 0;
+            foreach (KeyValuePair<string, WorkerProgressDto> kv in s.WorkerProgress)
+            {
+                WorkerProgressDto wp = kv.Value;
+                if (wp == null) continue;
+                bool revoked = string.Equals(wp.BlockedReason, BlockedAccessRevoked, StringComparison.Ordinal);
+                if (!revoked && !wp.IsActivePawnWorker) continue;
+                string acct = AccountOfRow(kv.Key, wp);
+                bool allowed = SiteOwnership.CanManage(s, acct) || CanAccess(s, acct);
+                if (!revoked && !allowed) { wp.BlockedReason = BlockedAccessRevoked; n++; }
+                else if (revoked && allowed && wp.PawnLoadId > 0 && !wp.Legacy && WorkerCount(s) < MaxWorkersLive(s)) wp.BlockedReason = "";
+            }
+            return n;
+        }
+
+        // A re-check of a colonist already on the roll, whose refusal the site window shows on its row.
+        internal static bool HasWorkerRow(string username, int tile, int pawnLoadId)
+        {
+            if (string.IsNullOrEmpty(username) || pawnLoadId <= 0) return false;
+            lock (_lock)
+                return _byTile.TryGetValue(tile, out SiteEntry s) && s.WorkerProgress != null
+                    && s.WorkerProgress.ContainsKey(SiteWorkerKey.For(username, pawnLoadId));
+        }
 
         // Client-named and shown to everyone viewing the site, so made inert like quest titles.
         internal static string WorkerName(string raw) => Util.KmhSafe.Cap((raw ?? "").Replace('<', '(').Replace('>', ')'), 48);
@@ -986,6 +985,7 @@ namespace KMHServerAddon.Features.Sites
             lock (_lock)
             {
                 if (!_byTile.TryGetValue(tile, out SiteEntry s)) return (false, "No site on that tile.", false);
+                if (!SiteOwnership.IsPlayerControlled(s)) return (false, "Nobody holds this site yet - it takes workers once a player or guild claims it.", false);
                 bool isOwner = SiteOwnership.CanManage(s, username);
                 if (!isOwner && !CanAccess(s, username)) return (false, "This site isn't open to you.", false);
 
@@ -993,6 +993,16 @@ namespace KMHServerAddon.Features.Sites
                 string key = SiteWorkerKey.For(username, pawnLoadId);
                 if (s.WorkerProgress.TryGetValue(key, out WorkerProgressDto existing) && existing != null)
                 {
+                    // An away or blocked row holds no slot, so coming back takes one the site may have filled meanwhile.
+                    int maxNow = MaxWorkersLive(s);
+                    if (present && pawnLoadId > 0 && !existing.IsActivePawnWorker && WorkerCount(s) >= maxNow)
+                    {
+                        // The row says why, once, so the window stops showing a colonist standing at the site as away.
+                        bool told = !string.Equals(existing.BlockedReason, BlockedSiteFull, StringComparison.Ordinal);
+                        existing.BlockedReason = BlockedSiteFull;
+                        if (told) SaveToDisk();
+                        return (false, $"This site is full ({maxNow} workers) - your colonist waits until a slot frees.", told);
+                    }
                     string newBlocked = present ? "" : BlockedPawnAway;
                     changed = existing.PawnLoadId != pawnLoadId
                               || !string.Equals(existing.BlockedReason ?? "", newBlocked, StringComparison.Ordinal)
@@ -1025,19 +1035,24 @@ namespace KMHServerAddon.Features.Sites
                     // Counts sites, not colonists: three on one site still cost one site-work slot.
                     if (workerCap > 0 && !WorksLocked(s, username) && CountWorkedLocked(username) >= workerCap)
                         return (false, $"You're at your {workerCap}-site work limit.", false);
-                    // The same worker finally naming a colonist; keeping both would double their slot.
+                    // The same worker finally naming a colonist: that first colonist inherits the row, as the load log
+                    // promises, and the row goes in this same section, so it is carried once and never doubles a slot.
                     string legacy = SiteWorkerKey.For(username, -1);
+                    WorkerProgressDto inherited = null;
                     if (SiteWorkerKey.IsPerPawn(key) && s.WorkerProgress.TryGetValue(legacy, out WorkerProgressDto old) && old != null && old.Legacy)
                     {
+                        inherited = old;
                         s.Workers.RemoveAll(w => string.Equals(w, legacy, StringComparison.OrdinalIgnoreCase));
                         s.WorkerProgress.Remove(legacy);
                     }
                     s.Workers.Add(key);
                     s.WorkerProgress[key] = new WorkerProgressDto
                     {
-                        JoinedUtcTicks   = DateTime.UtcNow.Ticks,
+                        JoinedUtcTicks   = inherited?.JoinedUtcTicks > 0 ? inherited.JoinedUtcTicks : DateTime.UtcNow.Ticks,
+                        Xp               = inherited?.Xp ?? 0,
+                        CyclesCompleted  = inherited?.CyclesCompleted ?? 0,
                         BaseSkillLevel   = baseSkillLevel,
-                        Destination      = SiteEntry.DestTreasury,
+                        Destination      = string.IsNullOrEmpty(inherited?.Destination) ? SiteEntry.DestTreasury : inherited.Destination,
                         Username         = username,
                         PawnName         = pawnName,
                         PawnLoadId       = pawnLoadId,
@@ -1124,8 +1139,9 @@ namespace KMHServerAddon.Features.Sites
 
         // An explicit scope is what lets an owner who also works the site reach the site's own output.
         public static (bool ok, string reason) SetDestination(string username, int tile, string destination,
-                                                             string scope = null)
+                                                             string scope, out bool changed)
         {
+            changed = false;
             if (string.IsNullOrEmpty(username)) return (false, "No user.");
             string dest = NormalizeDest(destination);
             scope = (scope ?? "").Trim().ToLowerInvariant();
@@ -1144,9 +1160,20 @@ namespace KMHServerAddon.Features.Sites
                                                       SiteOwnership.IsGuildOwned(s), mayManage, dest, out string refusal);
                 if (target == DestTarget.None) return (false, refusal);
 
-                if (target == DestTarget.WorkerShare) { foreach (WorkerProgressDto w in mine) w.Destination = dest; what = "Your share"; }
-                else                                  { s.OwnerRewardDestination = dest; what = "This site's output"; }
+                if (target == DestTarget.WorkerShare)
+                {
+                    what = "Your share";
+                    changed = mine.Exists(w => !string.Equals(w.Destination, dest, StringComparison.Ordinal));
+                    foreach (WorkerProgressDto w in mine) w.Destination = dest;
+                }
+                else
+                {
+                    what = "This site's output";
+                    changed = !string.Equals(s.OwnerRewardDestination, dest, StringComparison.Ordinal);
+                    s.OwnerRewardDestination = dest;
+                }
             }
+            if (!changed) return (true, $"{what} already goes to {dest}.");
             SaveToDisk();
             return (true, $"{what} now goes to {dest}.");
         }
@@ -1164,6 +1191,8 @@ namespace KMHServerAddon.Features.Sites
                 _byTile.Remove(tile);
             }
             SaveToDisk();
+            // At once, so a site built next on this tile never lays the old owner's road; open roadworks windows see it go.
+            if (Roadworks.RoadworksStore.CancelUnmanaged(CanManageTile) > 0) Roadworks.RoadworksHandler.BroadcastSnapshot();
             RaiseSite(tile, owner, "removed");
             return (true, "Site removed.");
         }
@@ -1198,6 +1227,10 @@ namespace KMHServerAddon.Features.Sites
                                  * Global.Federation.FederationBenefits.RoadworksFactor(OwnerCurrentGuild(s));
         }
 
+        // Not the owner's price, which the client defaults to 1: a worker's share lists at trusted worth.
+        internal static int WorkerListingPrice(string itemDefName)
+            => (int)Math.Max(1, Math.Min(int.MaxValue, Items.KmhItemSafety.GetTrustedMarketValue(itemDefName)));
+
         // Caller holds _lock.
         private static string WorkerDestinationFor(SiteEntry s, string account)
         {
@@ -1216,19 +1249,22 @@ namespace KMHServerAddon.Features.Sites
 
             // Planned under the lock so a concurrent join cannot mutate workers mid-enumeration.
             List<Delivery> plan = new List<Delivery>();
-            // What a failed write has to undo: the timer that gates the next payout, and the XP that rode with it.
-            List<(SiteEntry Site, long PrevTicks, double XpDelta)> advanced = new List<(SiteEntry, long, double)>();
+            // What a failed write has to undo: the timer that gates the next payout, and the XP of the rows it credited.
+            var advanced = new List<(SiteEntry Site, long PrevTicks, double XpDelta, List<WorkerProgressDto> Credited)>();
             List<(int Tile, double Work)> roadWork = new List<(int, double)>();
             // Cycles completed per guild, reported to its federation once the timers are on disk.
             Dictionary<string, int> cyclesByGuild = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            if (Roadworks.RoadworksStore.CancelUnmanaged(CanManageTile) > 0) Roadworks.RoadworksHandler.BroadcastSnapshot();
             HashSet<int> roadProjectTiles = Roadworks.RoadworksStore.TilesWithActiveProjects();
             lock (_lock)
             {
                 foreach (SiteEntry s in _byTile.Values)
                 {
                     if (s.BlockedOutput) continue;
+                    if (!SiteOwnership.IsPlayerControlled(s)) continue;
                     // Its guild disbanded or the name now belongs to another: paused, timer untouched, nobody paid.
-                    if (SiteOwnership.IsGuildOwned(s) && !GuildBindingIsLive(s)) continue;
+                    if (SiteOwnership.IsOrphanedGuildSite(s)) continue;
+                    BlockRevokedLocked(s);
                     double cycleMs = EffectiveCycleMs(s);
                     if (!IsFinitePositive(cycleMs)) continue;   // paused, so leave the timer alone
                     double elapsedMs = (now - s.LastRewardUtcTicks) / (double)TimeSpan.TicksPerMillisecond;
@@ -1236,14 +1272,16 @@ namespace KMHServerAddon.Features.Sites
                     long prevRewardTicks = s.LastRewardUtcTicks;
                     s.LastRewardUtcTicks = now;
 
-                    double guildXpMult = Guilds.GuildStore.WorkerXpMultiplierFor(OwnerCurrentGuild(s));
-                    advanced.Add((s, prevRewardTicks, XpPerCycle * xpMult * guildXpMult));
+                    double xpDelta = XpPerCycle * xpMult * Guilds.GuildStore.WorkerXpMultiplierFor(OwnerCurrentGuild(s));
+                    var credited = new List<WorkerProgressDto>();
                     foreach (string w in s.Workers)
                     {
                         if (!s.WorkerProgress.TryGetValue(w, out WorkerProgressDto wp) || wp == null || !wp.IsActivePawnWorker) continue;
-                        wp.Xp += XpPerCycle * xpMult * guildXpMult;
+                        wp.Xp += xpDelta;
                         wp.CyclesCompleted += 1;
+                        credited.Add(wp);
                     }
+                    advanced.Add((s, prevRewardTicks, xpDelta, credited));
 
                     if (DivertsToRoadwork(s, roadProjectTiles))
                     {
@@ -1265,8 +1303,8 @@ namespace KMHServerAddon.Features.Sites
                     if (!guildOwned && hasOwner) seen.Add(ownerAcct);   // an owner working their own site takes one slot
                     foreach (string w in s.Workers)
                         if (s.WorkerProgress.TryGetValue(w, out WorkerProgressDto awp) && awp != null && awp.IsActivePawnWorker
-                            && seen.Add(SiteWorkerKey.AccountOf(w)))
-                            workers.Add(SiteWorkerKey.AccountOf(w));
+                            && seen.Add(AccountOfRow(w, awp)))
+                            workers.Add(AccountOfRow(w, awp));
 
                     PlanShares(SitesConfig.Current.Output.RewardDistributionMode, totalProduced, hasOwner, workers,
                                s.AccessMode == SiteEntry.AccessPublic, s.OwnerTaxPercent,
@@ -1291,7 +1329,7 @@ namespace KMHServerAddon.Features.Sites
                         if (kv.Value <= 0) continue;
                         // kv.Key is an account; SetDestination keeps every row of theirs on one destination.
                         plan.Add(new Delivery { Tile = s.Tile, Recipient = kv.Key, Dest = WorkerDestinationFor(s, kv.Key),
-                                                ItemDefName = s.ItemDefName, Amount = kv.Value, MarketplaceUnitPrice = s.MarketplaceUnitPrice });
+                                                ItemDefName = s.ItemDefName, Amount = kv.Value, MarketplaceUnitPrice = WorkerListingPrice(s.ItemDefName) });
                     }
                 }
             }
@@ -1304,6 +1342,7 @@ namespace KMHServerAddon.Features.Sites
                 var guildTax = GuildTaxFor(plan[i]);
                 if (guildTax.Tax > 0) taxes[i] = guildTax;
             }
+            AtCyclePhaseForTest?.Invoke("planned");
 
             // The cycle's payouts are written down in the SAME save as the timers that produced them: a crash after it
             // pays them at boot, a crash before it loses the cycle - never both, never twice.
@@ -1327,12 +1366,11 @@ namespace KMHServerAddon.Features.Sites
                 {
                     foreach (OwedDelivery o in owed) _owed.ForgetLocked(o.Marker);
                     foreach ((int tile, string def, int qty) in stored) UnstoreLocked(tile, def, qty);
-                    foreach ((SiteEntry site, long prevTicks, double xpDelta) in advanced)
+                    // The rows credited above, not today's workers: one who joined or left between the locks is untouched.
+                    foreach ((SiteEntry site, long prevTicks, double xpDelta, List<WorkerProgressDto> credited) in advanced)
                     {
                         site.LastRewardUtcTicks = prevTicks;
-                        foreach (string w in site.Workers)
-                            if (site.WorkerProgress.TryGetValue(w, out WorkerProgressDto wp) && wp != null && wp.IsActivePawnWorker)
-                            { wp.Xp -= xpDelta; wp.CyclesCompleted -= 1; }
+                        foreach (WorkerProgressDto wp in credited) { wp.Xp -= xpDelta; wp.CyclesCompleted -= 1; }
                     }
                     Diagnostics.ServerLog.Warn($"Sites: could not save the reward timers for {advanced.Count} site(s) - the cycle was skipped rather than paid twice.");
                     return touched;
@@ -1345,21 +1383,26 @@ namespace KMHServerAddon.Features.Sites
 
             Dictionary<int, double> silverByTile = new Dictionary<int, double>();
             long roadRevision = Roadworks.RoadworksStore.Revision;
+            // The cleared records are written once for the cycle, not once per payee: a whole site file per delivery
+            // made the first sweep after downtime take most of a minute. Each credit rides its marker, so a crash before
+            // that write is resumed without paying anyone twice.
+            bool settled = false;
             foreach (OwedDelivery o in owed)
             {
-                Transactions.KmhPayResult res = _owed.Settle(o.Marker, p => PaySite(p, live: true), HoldRefusedLocked);
+                Transactions.KmhPayResult res = _owed.Settle(o.Marker, p => PaySite(p, live: true), HoldRefusedLocked, save: false);
                 if (res == Transactions.KmhPayResult.Failed) continue;   // kept, and paid by the next sweep or boot
+                settled = true;
                 if (!string.IsNullOrEmpty(o.Recipient)) touched.Add(o.Recipient);
                 if (o.Silver > 0) silverByTile[o.Tile] = (silverByTile.TryGetValue(o.Tile, out double v) ? v : 0) + o.Silver;
             }
+            AtCyclePhaseForTest?.Invoke("settled");
             if (Roadworks.RoadworksStore.Revision != roadRevision) Roadworks.RoadworksHandler.BroadcastSnapshot();
             if (silverByTile.Count > 0)
-            {
                 lock (_lock)
                     foreach (KeyValuePair<int, double> kv in silverByTile)
                         if (_byTile.TryGetValue(kv.Key, out SiteEntry s)) s.TotalSilverGenerated += kv.Value;
-                SaveToDisk();
-            }
+            if ((settled || silverByTile.Count > 0) && !SaveToDisk())
+                Diagnostics.ServerLog.Warn("Sites: this cycle's payouts were credited but their records could not be cleared yet - a resumed copy pays nothing twice.");
             return touched;
         }
 
@@ -1618,7 +1661,6 @@ namespace KMHServerAddon.Features.Sites
         // The caller saves: a reset writes this down as one of its steps.
         internal static int DropOwedFor(string user) { lock (_lock) return _owed.DropForLocked(user); }
 
-        internal static int OwedCountForTest => _owed.Count;
         internal static (long Silver, int Units) UnpaidOwedForTest(string user) => _owed.UnpaidTotals(user);
         internal static Action<string> AtPayoutPhaseForTest { set => _owed.AtPhaseForTest = value; }
 
@@ -1748,7 +1790,7 @@ namespace KMHServerAddon.Features.Sites
                     if (s?.StoredItems == null) continue;
                     if (!SiteOwnership.IsOwnedBy(s, username)) continue;
                     foreach (KeyValuePair<string, int> kv in s.StoredItems)
-                        total += Items.KmhItemSafety.GetTrustedMarketValue((kv.Key ?? "").Split('|')[0]) * Math.Max(0, kv.Value);
+                        total += Items.KmhItemSafety.ValueOf(kv.Key, Math.Max(0, kv.Value));
                 }
             return total;
         }
@@ -1846,21 +1888,7 @@ namespace KMHServerAddon.Features.Sites
 
         public static SiteSnapshot BuildSnapshotFor(string username)
         {
-            SiteSnapshot snap = new SiteSnapshot
-            {
-                AllowCustomSites = SitesConfig.Current.AllowCustomSites,
-                PriceMultiplier  = SitesConfig.Current.Costs.PriceMultiplier,
-                MaxRewardAmount  = SitesConfig.Current.Output.CustomMaxRewardAmount,
-
-                BuildingCostSilver  = Math.Max(0, SitesConfig.Current.Costs.BuildingSilver),
-                RepairCostPerPoint  = Math.Max(0, SitesConfig.Current.Costs.RepairPerPoint),
-                StoragePerBuilding  = SiteBuildings.UnitsPerStorage,
-                MaxStorageUnits     = SiteBuildings.MaxStorageUnits,
-                WorkersPerHousing   = SiteBuildings.WorkersPerHousing,
-                MaxHousingBonus     = SiteBuildings.MaxHousingBonus,
-                ProductionBonusPct  = (int)Math.Round(SiteBuildings.ProductionBonusPerLevel * 100),
-                MaxProductionPct    = (int)Math.Round(SiteBuildings.MaxBuildingBonus * 100),
-            };
+            SiteSnapshot snap = NewSnapshot();
             // Resolve the caller's guild once - CanAccess would otherwise re-take GuildStore's lock for every site.
             string callerGuild = Guilds.GuildStore.CurrentGuildOf(username) ?? "";
             // Answered after the lock because it reads WorldStore, which would invert the lock order.
@@ -1880,6 +1908,79 @@ namespace KMHServerAddon.Features.Sites
             foreach (SiteEntry c in claimable)
                 c.CanClaim = string.Equals(EligibleClaimantFor(c), username, StringComparison.OrdinalIgnoreCase);
             return snap;
+        }
+
+        // One broadcast: each site is copied once, and players who would get the same board share one snapshot, which the
+        // router then encodes once. CanClaim is the only per-player field, so only the eligible claimant's outpost is cloned.
+        internal static Func<string, SiteSnapshot> BoardsForBroadcast()
+        {
+            var copies = new List<SiteEntry>();
+            long revision;
+            lock (_lock)
+            {
+                revision = Util.KmhSnapshotRevision.Next();
+                foreach (SiteEntry s in _byTile.Values) copies.Add(Copy(s));
+            }
+            // After the lock, as in BuildSnapshotFor: the claimant reads WorldStore.
+            var claimant = new string[copies.Count];
+            for (int i = 0; i < copies.Count; i++)
+                if (SiteOutposts.NormalizeState(copies[i].OutpostState) == SiteEntry.OutpostClaimable)
+                {
+                    claimant[i] = EligibleClaimantFor(copies[i]) ?? "";
+                    copies[i].CanClaim = false;
+                }
+
+            var boards = new Dictionary<string, SiteSnapshot>(StringComparer.Ordinal);
+            var seen = new List<int>();
+            var key = new System.Text.StringBuilder();
+            bool Claims(int i, string user) => claimant[i] != null && string.Equals(claimant[i], user, StringComparison.OrdinalIgnoreCase);
+            return username =>
+            {
+                string callerGuild = Guilds.GuildStore.CurrentGuildOf(username) ?? "";
+                seen.Clear();
+                // Under the lock as in BuildSnapshotFor: a guild site's binding is read from the store.
+                lock (_lock)
+                    for (int i = 0; i < copies.Count; i++)
+                    {
+                        SiteEntry c = copies[i];
+                        bool mine = SiteOwnership.CanManage(c, username) || WorksLocked(c, username);
+                        if (mine || CanAccess(c, username, callerGuild)) seen.Add(i);
+                    }
+                key.Clear();
+                foreach (int i in seen) key.Append(i).Append(Claims(i, username) ? "*," : ",");
+                string k = key.ToString();
+                if (boards.TryGetValue(k, out SiteSnapshot shared)) return shared;
+
+                SiteSnapshot snap = NewSnapshot();
+                snap.Revision = revision;
+                foreach (int i in seen)
+                {
+                    SiteEntry c = copies[i];
+                    if (Claims(i, username)) { c = c.ShallowClone(); c.CanClaim = true; }
+                    snap.Sites.Add(c);
+                }
+                boards[k] = snap;
+                return snap;
+            };
+        }
+
+        private static SiteSnapshot NewSnapshot()
+        {
+            return new SiteSnapshot
+            {
+                AllowCustomSites = SitesConfig.Current.AllowCustomSites,
+                PriceMultiplier  = SitesConfig.Current.Costs.PriceMultiplier,
+                MaxRewardAmount  = SitesConfig.Current.Output.CustomMaxRewardAmount,
+
+                BuildingCostSilver  = Math.Max(0, SitesConfig.Current.Costs.BuildingSilver),
+                RepairCostPerPoint  = Math.Max(0, SitesConfig.Current.Costs.RepairPerPoint),
+                StoragePerBuilding  = SiteBuildings.UnitsPerStorage,
+                MaxStorageUnits     = SiteBuildings.MaxStorageUnits,
+                WorkersPerHousing   = SiteBuildings.WorkersPerHousing,
+                MaxHousingBonus     = SiteBuildings.MaxHousingBonus,
+                ProductionBonusPct  = (int)Math.Round(SiteBuildings.ProductionBonusPerLevel * 100),
+                MaxProductionPct    = (int)Math.Round(SiteBuildings.MaxBuildingBonus * 100),
+            };
         }
 
         // Seeds a fresh server's picker until a client pushes real labels, which then replace these.
@@ -1970,6 +2071,8 @@ namespace KMHServerAddon.Features.Sites
             return snap;
         }
 
+        public static int Count { get { lock (_lock) return _byTile.Count; } }
+
         public static List<SiteEntry> AllForApi()
         {
             lock (_lock)
@@ -2033,40 +2136,11 @@ namespace KMHServerAddon.Features.Sites
             }
         }
 
-        private static string NormalizeAccess(string a)
-        {
-            switch ((a ?? "").ToLowerInvariant())
-            {
-                case SiteEntry.AccessPublic:  return SiteEntry.AccessPublic;
-                case SiteEntry.AccessPrivate: return SiteEntry.AccessPrivate;
-                default:                      return SiteEntry.AccessGuildOnly;
-            }
-        }
+        private static readonly string[] AccessModes = { SiteEntry.AccessPublic, SiteEntry.AccessPrivate, SiteEntry.AccessGuildOnly };
+        private static readonly string[] Destinations = { SiteEntry.DestMarketplace, SiteEntry.DestCaravan, SiteEntry.DestStorage, SiteEntry.DestTreasury };
 
-        private static string NormalizeDest(string d)
-        {
-            switch ((d ?? "").ToLowerInvariant())
-            {
-                case SiteEntry.DestMarketplace: return SiteEntry.DestMarketplace;
-                case SiteEntry.DestCaravan:     return SiteEntry.DestCaravan;
-                case SiteEntry.DestStorage:     return SiteEntry.DestStorage;
-                default:                        return SiteEntry.DestTreasury;
-            }
-        }
-
-        public static string DetermineRelevantSkill(string itemDefName)
-        {
-            if (string.IsNullOrEmpty(itemDefName)) return "Crafting";
-            string l = itemDefName.ToLowerInvariant();
-            if (l.Contains("steel") || l.Contains("plasteel") || l.Contains("uranium") || l.Contains("jade") || l.Contains("blocks") || l.Contains("chunk") || l.Contains("gold") || l.Contains("silver")) return "Mining";
-            if (l.Contains("raw") || l.Contains("corn") || l.Contains("rice") || l.Contains("berry") || l.Contains("hay") || l.Contains("smokeleaf") || l.Contains("psychoid") || l.Contains("cotton") || l.Contains("devilstrand") || l.Contains("wood")) return "Plants";
-            if (l.Contains("meal") || l.Contains("food") || l.Contains("kibble") || l.Contains("pemmican") || l.Contains("nutrient")) return "Cooking";
-            if (l.Contains("medicine") || l.Contains("herbal") || l.Contains("glitter") || l.Contains("penox") || l.Contains("luci")) return "Medicine";
-            if (l.Contains("meat") || l.Contains("leather") || l.Contains("wool") || l.Contains("fur") || l.Contains("skin")) return "Animals";
-            if (l.Contains("component") || l.Contains("spacer") || l.Contains("archotech")) return "Intellectual";
-            if (l.Contains("brick") || l.Contains("concrete")) return "Construction";
-            return "Crafting";
-        }
+        private static string NormalizeAccess(string a) => Util.KmhVocabulary.Canonical(a, AccessModes, SiteEntry.AccessGuildOnly);
+        private static string NormalizeDest(string d) => Util.KmhVocabulary.Canonical(d, Destinations, SiteEntry.DestTreasury);
 
         // Needed because the catalog usually arrives with the first player, long after LoadFromDisk ran.
         public static int ReclassifySkills()
@@ -2114,7 +2188,7 @@ namespace KMHServerAddon.Features.Sites
                     foreach (SiteEntry s in state.Sites)
                     {
                         if (s == null || s.Tile < 0) continue;
-                        s.Workers ??= new List<string>();
+                        KmhLoadRepair.Defaults(s);
                         NormalizeKeys(s);
                         string label = Features.ItemLabels.ItemLabelCache.LabelFor(s.ItemDefName);
                         SiteOutputClass cls = SiteOutputRules.Classify(s.ItemDefName, label);
@@ -2463,7 +2537,7 @@ namespace KMHServerAddon.Features.Sites
             var outp = new List<(int, string, string, int)>();
             lock (_lock)
                 foreach (SiteEntry s in _byTile.Values)
-                    if (SiteOwnership.IsGuildOwned(s) && !GuildBindingIsLive(s))
+                    if (SiteOwnership.IsOrphanedGuildSite(s))
                         outp.Add((s.Tile, NameOf(s), s.ControllingGuild ?? "", s.StoredItems?.Values.Sum() ?? 0));
             return outp;
         }

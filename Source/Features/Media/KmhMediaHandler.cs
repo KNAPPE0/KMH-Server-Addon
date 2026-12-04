@@ -13,7 +13,7 @@ namespace KMHServerAddon.Features.Media
         internal const int ChunkBytes = 24 * 1024;
 
         private static readonly object _rateLock = new object();
-        private static readonly Dictionary<string, List<long>> _resolves = new Dictionary<string, List<long>>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Util.KmhRateWindow _resolves = new Util.KmhRateWindow();
 
         public static void Register()
         {
@@ -32,7 +32,7 @@ namespace KMHServerAddon.Features.Media
             if (cfg == null || !cfg.Images.ResolverEnabled) { Fail(client, id, "the server owner has turned off media resolving"); return; }
 
             KmhMediaCache.Entry cached = KmhMediaCache.Get(id);
-            if (cached != null) { Send(client, cached); return; }
+            if (cached != null) { _ = Task.Run(() => SendAsync(client, user, cached)); return; }
 
             string url = KmhMediaCache.SourceUrlFor(id);
             if (string.IsNullOrEmpty(url)) { Fail(client, id, "expired"); return; }
@@ -47,7 +47,7 @@ namespace KMHServerAddon.Features.Media
                 {
                     KmhMediaCache.Entry made = await resolve.ConfigureAwait(false);
                     if (made == null) Fail(client, id, ErrorFor(id));
-                    else Send(client, made);
+                    else await SendAsync(client, user, made).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -60,8 +60,6 @@ namespace KMHServerAddon.Features.Media
         private static readonly object _inFlightLock = new object();
         private static readonly Dictionary<string, Task<KmhMediaCache.Entry>> _inFlight =
             new Dictionary<string, Task<KmhMediaCache.Entry>>(StringComparer.Ordinal);
-
-        internal static int InFlightCount { get { lock (_inFlightLock) return _inFlight.Count; } }
 
         // One popular gif and twenty players loading it is ONE fetch and one transcode; the rest wait on the same task.
         private static Task<KmhMediaCache.Entry> ResolveSharedAsync(string id, string url, MediaConfig cfg)
@@ -123,50 +121,88 @@ namespace KMHServerAddon.Features.Media
             lock (_lastError) { _lastError[id] = error ?? "failed"; if (_lastError.Count > 500) _lastError.Clear(); }
         }
 
-        private static void Send(ServerClient client, KmhMediaCache.Entry e)
+        internal const long BytesPerMinute = 32L * 1024 * 1024;
+        // Queued at once, a large picture overran the 8 MB outbox cap and got the player dropped.
+        internal const long PaceBytes = 1024 * 1024;
+        internal const int PaceWaitMs = 20, PaceGiveUpMs = 30_000;
+        private static readonly Dictionary<string, List<(long At, long Bytes)>> _sent = new Dictionary<string, List<(long, long)>>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<(ServerClient, string)> _streaming = new HashSet<(ServerClient, string)>();
+
+        // A send over the whole budget still goes if nothing else was sent this minute.
+        internal static bool ChargeBytes(string user, long bytes, long nowTicks)
         {
-            byte[] bytes = KmhMediaCache.Read(e);
-            if (bytes == null) { Fail(client, e.Id, "expired"); return; }
-
-            int chunks = (bytes.Length + ChunkBytes - 1) / ChunkBytes;
-            KmhRouter.SendTo(client, KmhProtocol.Kind.ChatMediaMeta, new
+            long window = TimeSpan.FromMinutes(1).Ticks;
+            lock (_rateLock)
             {
-                id = e.Id, ok = true, mime = e.Mime, bytes = bytes.Length, chunks,
-                hash = e.ContentHash, w = e.Width, h = e.Height, frames = e.Frames, animated = e.Animated,
-            });
+                if (!_sent.TryGetValue(user ?? "", out var log)) _sent[user ?? ""] = log = new List<(long, long)>();
+                log.RemoveAll(s => nowTicks - s.At > window);
+                long used = 0;
+                foreach (var s in log) used += s.Bytes;
+                if (log.Count > 0 && used + bytes > BytesPerMinute) return false;
+                log.Add((nowTicks, bytes));
+                return true;
+            }
+        }
 
-            for (int i = 0; i < chunks; i++)
+        internal static async Task<bool> WaitForRoomAsync(Func<long> queued, long limit, int giveUpMs)
+        {
+            for (int waited = 0; queued() > limit; waited += PaceWaitMs)
             {
-                int offset = i * ChunkBytes;
-                int len = Math.Min(ChunkBytes, bytes.Length - offset);
-                // One refused chunk means the peer is gone; the rest are failed writes carrying half a picture.
-                if (!KmhRouter.SendTo(client, KmhProtocol.Kind.ChatMediaChunk, new
+                if (waited >= giveUpMs) return false;
+                await Task.Delay(PaceWaitMs).ConfigureAwait(false);
+            }
+            return true;
+        }
+
+        internal static void ResetBudgetForTest() { lock (_rateLock) { _sent.Clear(); _streaming.Clear(); } }
+
+        private static async Task SendAsync(ServerClient client, string user, KmhMediaCache.Entry e)
+        {
+            var streaming = (client, e.Id);
+            lock (_rateLock) if (!_streaming.Add(streaming)) return;
+            try
+            {
+                if (!ChargeBytes(user, e.Bytes, DateTime.UtcNow.Ticks)) { Fail(client, e.Id, "too many media requests - try again shortly"); return; }
+                byte[] bytes = KmhMediaCache.Read(e);
+                if (bytes == null) { Fail(client, e.Id, "expired"); return; }
+
+                int chunks = (bytes.Length + ChunkBytes - 1) / ChunkBytes;
+                KmhRouter.SendTo(client, KmhProtocol.Kind.ChatMediaMeta, new
                 {
-                    id = e.Id, i, n = chunks, b64 = Convert.ToBase64String(bytes, offset, len),
-                }))
+                    id = e.Id, ok = true, mime = e.Mime, bytes = bytes.Length, chunks,
+                    hash = e.ContentHash, w = e.Width, h = e.Height, frames = e.Frames, animated = e.Animated,
+                });
+
+                for (int i = 0; i < chunks; i++)
                 {
-                    ServerLog.Verbose($"Media: send of '{e.Id}' abandoned after {i}/{chunks} chunk(s) - the recipient is gone.");
-                    return;
+                    if (!await WaitForRoomAsync(() => Transport.KmhApiServer.QueuedBytesFor(client), PaceBytes, PaceGiveUpMs).ConfigureAwait(false))
+                    {
+                        ServerLog.Verbose($"Media: send of '{e.Id}' abandoned after {i}/{chunks} chunk(s) - the recipient stopped reading.");
+                        return;
+                    }
+                    int offset = i * ChunkBytes;
+                    int len = Math.Min(ChunkBytes, bytes.Length - offset);
+                    // One refused chunk means the peer is gone; the rest are failed writes carrying half a picture.
+                    if (!KmhRouter.SendTo(client, KmhProtocol.Kind.ChatMediaChunk, new
+                    {
+                        id = e.Id, i, n = chunks, b64 = Convert.ToBase64String(bytes, offset, len),
+                    }))
+                    {
+                        ServerLog.Verbose($"Media: send of '{e.Id}' abandoned after {i}/{chunks} chunk(s) - the recipient is gone.");
+                        return;
+                    }
                 }
             }
+            finally { lock (_rateLock) _streaming.Remove(streaming); }
         }
 
         private static void Fail(ServerClient client, string id, string reason)
             => KmhRouter.SendTo(client, KmhProtocol.Kind.ChatMediaMeta, new { id, ok = false, reason });
 
         // A resolve is an outbound fetch made on a client's word, so this is what has to be rate limited.
-        private static bool AllowResolve(string user, MediaConfig cfg)
+        internal static bool AllowResolve(string user, MediaConfig cfg)
         {
-            long now = DateTime.UtcNow.Ticks;
-            long window = TimeSpan.FromSeconds(cfg.Fetch.ResolveWindowSeconds).Ticks;
-            lock (_rateLock)
-            {
-                if (!_resolves.TryGetValue(user, out List<long> stamps)) _resolves[user] = stamps = new List<long>();
-                stamps.RemoveAll(t => now - t > window);
-                if (stamps.Count >= cfg.Fetch.MaxResolvesPerWindow) return false;
-                stamps.Add(now);
-                return true;
-            }
+            lock (_rateLock) return _resolves.Allow(user, DateTime.UtcNow.Ticks, cfg.Fetch.MaxResolvesPerWindow, cfg.Fetch.ResolveWindowSeconds);
         }
     }
 }

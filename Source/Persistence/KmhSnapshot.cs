@@ -59,15 +59,25 @@ namespace KMHServerAddon.Persistence
 
                 // Read under the gate, or a trade landing between reads snapshots a state that never existed.
                 var raw = new List<(string Label, string Json)>();
+                // Snapshots are handed to moderators.
+                try { Maintenance.KmhRedact.RegisterSecret(Features.Discord.DiscordConfig.LoadOrDefault()?.BotToken); } catch { }
                 Maintenance.KmhMaintenanceGate.Run(Maintenance.KmhMaintenanceReason.Backup, () =>
                 {
+                    // A move admitted before the gate closed would be half in the read, as a backup waits for it too.
+                    if (!Maintenance.KmhValueOps.WaitForIdle(KmhDataBackup.QuiesceWait))
+                        warnings.Add("a value move was still running when this was read - it may hold half of it");
                     Maintenance.KmhDataFlush.FlushAll();
                     foreach (KmhDataPaths.DataFile f in KmhDataPaths.KnownDataFiles)
                     {
                         try
                         {
+                            if (!IncludedInServerSnapshot(f.Label)) continue;
+                            // The treasury spans many files; its entry is the whole store in its old single-file shape.
+                            if (string.Equals(f.Path, KmhDataPaths.TreasuryMetaFile, StringComparison.OrdinalIgnoreCase))
+                            { raw.Add((f.Label, Features.Treasury.TreasuryStore.LegacyJson())); continue; }
                             if (!File.Exists(f.Path)) continue;
-                            raw.Add((f.Label, File.ReadAllText(f.Path)));
+                            string text = File.ReadAllText(f.Path);
+                            raw.Add((f.Label, RedactedInServerSnapshot(f.Label) ? Maintenance.KmhRedact.Json(text) : text));
                         }
                         catch (Exception ex) { warnings.Add($"store '{f.Label}' skipped: {ex.Message}"); }
                     }
@@ -103,6 +113,10 @@ namespace KMHServerAddon.Persistence
             }
             catch (Exception ex) { error = ex.Message; return false; }
         }
+
+        // Identity holds the server's keys; configs hold the bot token, so they go in masked.
+        internal static bool IncludedInServerSnapshot(string label) => !(label ?? "").StartsWith("Identity/", StringComparison.Ordinal);
+        internal static bool RedactedInServerSnapshot(string label) => (label ?? "").StartsWith("Config/", StringComparison.Ordinal);
 
         // One list, so the writer and its coverage test can never disagree about what a player record contains.
         private static void GatherPlayer(string user, JObject data, List<string> included, List<string> warnings)
@@ -169,6 +183,8 @@ namespace KMHServerAddon.Persistence
                 // The guild comes from a different store again, so both are read while value moves are held.
                 Maintenance.KmhMaintenanceGate.Run(Maintenance.KmhMaintenanceReason.Backup, () =>
                 {
+                    if (!Maintenance.KmhValueOps.WaitForIdle(KmhDataBackup.QuiesceWait))
+                        warnings.Add("a value move was still running when this was read - it may hold half of it");
                     GatherPlayer(user, data, included, warnings);
                     try { inGuild = !string.IsNullOrEmpty(Features.Guilds.GuildStore.CurrentGuildOf(user)); } catch { }
                 });
@@ -507,16 +523,7 @@ namespace KMHServerAddon.Persistence
             catch { try { File.Delete(tmp); } catch { } throw; }
         }
 
-        private static string Sha256Hex(string s)
-        {
-            using (SHA256 sha = SHA256.Create())
-            {
-                byte[] h = sha.ComputeHash(Encoding.UTF8.GetBytes(s ?? ""));
-                StringBuilder sb = new StringBuilder(h.Length * 2);
-                foreach (byte b in h) sb.Append(b.ToString("x2"));
-                return sb.ToString();
-            }
-        }
+        private static string Sha256Hex(string s) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(s ?? "")));
 
         private static string SanitizePart(string s)
         {

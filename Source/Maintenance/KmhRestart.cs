@@ -11,7 +11,7 @@ namespace KMHServerAddon.Maintenance
         public const int ExitCode = 42;
 
         // Set on the replacement so it waits for this process to release the listening ports before it binds.
-        private const string DelayVar = "KMH_RESTART_DELAY";
+        internal const string DelayVar = "KMH_RESTART_DELAY";
         private const int    DelaySeconds = 5;
 
         private static int _requested;
@@ -95,28 +95,32 @@ namespace KMHServerAddon.Maintenance
             why = "";
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo
-                {
-                    FileName         = exe,
-                    WorkingDirectory = Environment.CurrentDirectory,
-                    UseShellExecute  = false,
-                };
-                foreach (string a in OwnArguments()) psi.ArgumentList.Add(a);
-                psi.Environment[DelayVar] = DelaySeconds.ToString();
-
-                if (Process.Start(psi) != null) return true;
+                if (Process.Start(RelaunchInfo(exe)) != null) return true;
                 why = "the process did not start";
                 return false;
             }
             catch (Exception ex) { why = $"{ex.GetType().Name}: {ex.Message}"; return false; }
         }
 
-        // argv[0] is the executable; passing it again would make it the first argument.
-        private static List<string> OwnArguments()
+        internal static ProcessStartInfo RelaunchInfo(string exe)
+        {
+            var psi = new ProcessStartInfo { FileName = exe, WorkingDirectory = Environment.CurrentDirectory, UseShellExecute = false };
+            foreach (string a in RelaunchArguments(exe, Environment.GetCommandLineArgs())) psi.ArgumentList.Add(a);
+            psi.Environment[DelayVar] = DelaySeconds.ToString();
+            // The launcher that started this process exits with it, so a successor watching its pid would stop at once.
+            psi.Environment.Remove(KmhParentWatch.ParentVar);
+            return psi;
+        }
+
+        // argv[0] is the app itself: dropped for an apphost, kept for 'dotnet Server.dll', where the host alone starts nothing.
+        internal static List<string> RelaunchArguments(string processPath, string[] argv)
         {
             List<string> args = new List<string>();
-            string[] all = Environment.GetCommandLineArgs();
-            for (int i = 1; i < all.Length; i++) args.Add(all[i]);
+            if (argv == null || argv.Length == 0) return args;
+            string host = System.IO.Path.GetFileNameWithoutExtension(processPath ?? "");
+            bool viaDotnet = string.Equals(host, "dotnet", StringComparison.OrdinalIgnoreCase)
+                          && (argv[0] ?? "").EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
+            for (int i = viaDotnet ? 0 : 1; i < argv.Length; i++) args.Add(argv[i]);
             return args;
         }
     }

@@ -5,6 +5,7 @@ namespace KMH.Sdk.Server.Events
     public sealed class PlayerJoinedEvent
     {
         public string Username { get; init; } = "";
+        /// <summary>Always empty: Colony Nexus does not hand player addresses to extensions.</summary>
         public string Ip       { get; init; } = "";
     }
 
@@ -45,6 +46,7 @@ namespace KMH.Sdk.Server.Events
         public string ItemDefName     { get; init; } = "";
         public int    QtyBought       { get; init; }
         public int    TotalSilverPaid { get; init; }
+        public string Visibility      { get; init; } = "public";
     }
 
     public sealed class MarketplaceCancelEvent
@@ -62,6 +64,7 @@ namespace KMH.Sdk.Server.Events
         public int    BountySilver    { get; init; }
     }
 
+    /// <summary>A quest was claimed. An empty <see cref="ClaimerUsername"/> means its claimer gave it up and it is open again.</summary>
     public sealed class QuestClaimedEvent
     {
         public long   QuestId           { get; init; }
@@ -82,6 +85,7 @@ namespace KMH.Sdk.Server.Events
         public string PosterUsername    { get; init; } = "";
         public string ClaimerUsername   { get; init; } = "";
         public int    BountyPaidSilver  { get; init; }
+        public string Visibility        { get; init; } = "public";
     }
 
     public sealed class QuestCancelledEvent
@@ -116,7 +120,7 @@ namespace KMH.Sdk.Server.Events
     {
         public int    Tile          { get; init; }
         public string OwnerUsername { get; init; } = "";
-        public string Reason        { get; init; } = "";   // built / worker_joined / worker_left / removed / reward / road_started / road_cancelled / road_segment
+        public string Reason        { get; init; } = "";   // see EXTENSIONS.md "SiteChanged reasons"
         public string PreviousController { get; init; } = "";   // set on a capture; blank otherwise
         public long   OperationId        { get; init; } = 0;
     }

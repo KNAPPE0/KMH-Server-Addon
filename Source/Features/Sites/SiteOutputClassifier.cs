@@ -19,42 +19,22 @@ namespace KMHServerAddon.Features.Sites
             { Plant, Forestry, Mineral, Animal, Crafted, Construction, Unknown };
 
         // Unknown is a valid value but never a valid choice, so it is excluded here rather than by every caller.
-        public static bool IsKnown(string family)
-        {
-            if (string.IsNullOrWhiteSpace(family)) return false;
-            string f = family.Trim().ToLowerInvariant();
-            foreach (string k in All) if (k == f && k != Unknown) return true;
-            return false;
-        }
+        public static bool IsKnown(string family) => Util.KmhVocabulary.Canonical(family, All, Unknown) != Unknown;
 
-        // Unknown has NO skill on purpose - see the classifier.
-        public static string SkillFor(string family)
+        // One row per family, so a skill and a name cannot be added apart. Unknown has NO row, so never a skill - see the classifier.
+        private static readonly Dictionary<string, (string Skill, string Name)> Rows = new Dictionary<string, (string, string)>(StringComparer.Ordinal)
         {
-            switch (family)
-            {
-                case Plant:        return "Plants";
-                case Forestry:     return "Plants";
-                case Mineral:      return "Mining";
-                case Animal:       return "Animals";
-                case Crafted:      return "Crafting";
-                case Construction: return "Construction";
-                default:           return "";      // Unknown - never a skill, never a fallback
-            }
-        }
+            [Plant]        = ("Plants",       "Plant / agricultural"),
+            [Forestry]     = ("Plants",       "Forestry"),
+            [Mineral]      = ("Mining",       "Mineral"),
+            [Animal]       = ("Animals",      "Animal product"),
+            [Crafted]      = ("Crafting",     "Manufactured"),
+            [Construction] = ("Construction", "Construction material"),
+        };
 
-        public static string DisplayName(string family)
-        {
-            switch (family)
-            {
-                case Plant:        return "Plant / agricultural";
-                case Forestry:     return "Forestry";
-                case Mineral:      return "Mineral";
-                case Animal:       return "Animal product";
-                case Crafted:      return "Manufactured";
-                case Construction: return "Construction material";
-                default:           return "Unclassified";
-            }
-        }
+        public static string SkillFor(string family) => family != null && Rows.TryGetValue(family, out var r) ? r.Skill : "";
+
+        public static string DisplayName(string family) => family != null && Rows.TryGetValue(family, out var r) ? r.Name : "Unclassified";
     }
 
     // Reads RimWorld's own taxonomy rather than def names, which is what makes modded content classify for free.

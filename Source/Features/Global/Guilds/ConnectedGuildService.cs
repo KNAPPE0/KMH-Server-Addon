@@ -5,6 +5,7 @@ using KMHServerAddon.Diagnostics;
 using KMHServerAddon.Features.Global.Treasury;
 using KMHServerAddon.Features.Guilds;
 using Newtonsoft.Json.Linq;
+using static KMHServerAddon.Features.Global.GlobalReply;
 
 namespace KMHServerAddon.Features.Global.Guilds
 {
@@ -20,13 +21,7 @@ namespace KMHServerAddon.Features.Global.Guilds
         public static bool Available => ConnectedTreasuryService.Available;
 
         private static Task<GlobalCallResult> SendAsync(string path, object body, CancellationToken ct)
-            => ConnectedTreasuryService.SendForGuild(path, body, ct);
-
-        private static long NowUnix() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        private static string Nonce() => Guid.NewGuid().ToString("N");
-        private static int Generation() => GlobalConfig.Current.SigningGeneration;
-        private static string ServerId() => KmhServerIdentity.Id;
-
+            => KmhGlobalPost.SendAsync(path, body, ct);
 
         // Signed under its own domain, so a read can never be re-presented as proof of current authority.
         public static async Task<ConnectedResult> RefreshAsync(string linkId, CancellationToken ct)
@@ -68,9 +63,9 @@ namespace KMHServerAddon.Features.Global.Guilds
 
             // Durable before anything moves: null means unwritten, and an unrecorded op could never be reconciled.
             ConnectedOp op = ConnectedTreasuryStore.OpenGuild(actor, link.LinkId, link.LocalGuild,
-                                                              ConnectedOpKind.Deposit, amount);
+                                                              ConnectedOpKind.Deposit, amount, out bool inflight);
+            if (inflight) return ConnectedResult.Fail("operation.inflight");
             if (op == null) return ConnectedResult.Fail("persistence.refused");
-            if (!ConnectedTreasuryStore.TryClaimWork(op.Id)) return ConnectedResult.Waiting(op, "operation.busy");
             try
             {
                 // Local-withdrawal checks, idempotent on the op id so a retry takes the silver once.
@@ -135,7 +130,7 @@ namespace KMHServerAddon.Features.Global.Guilds
         internal static ConnectedResult RefundDeposit(ConnectedOp op)
         {
             if (op.Phase != ConnectedOpPhase.Refunding) return ConnectedResult.Fail("phase.invalid");
-            if (!GuildStore.RefundFederationEscrow(op.Guild, (int)op.Amount, op.Player, op.Id + ":refund"))
+            if (!GuildStore.RefundFederationEscrow(op.Guild, (int)op.Amount, op.Player, op.Id + GuildStore.RefundSuffix, op.CreatedUtcTicks))
                 return ConnectedResult.Waiting(op, "refund.pending");
             ConnectedTreasuryStore.Advance(op.Id, ConnectedOpPhase.Cancelled, expectFrom: ConnectedOpPhase.Refunding);
             ServerLog.Info($"Connected guild: Global refused deposit {op.Id} for '{op.Guild}' ({op.Detail}); "
@@ -150,9 +145,9 @@ namespace KMHServerAddon.Features.Global.Guilds
             if (bad != null) return bad;
 
             ConnectedOp op = ConnectedTreasuryStore.OpenGuild(actor, link.LinkId, link.LocalGuild,
-                                                              ConnectedOpKind.Withdraw, amount);
+                                                              ConnectedOpKind.Withdraw, amount, out bool inflight);
+            if (inflight) return ConnectedResult.Fail("operation.inflight");
             if (op == null) return ConnectedResult.Fail("persistence.refused");
-            if (!ConnectedTreasuryStore.TryClaimWork(op.Id)) return ConnectedResult.Waiting(op, "operation.busy");
             try { return await PushReserveAsync(op, ct).ConfigureAwait(false); }
             finally { ConnectedTreasuryStore.ReleaseWork(op.Id); }
         }
@@ -203,19 +198,23 @@ namespace KMHServerAddon.Features.Global.Guilds
         }
 
         // One idempotent local commit: marker and balance are written together so a replay credits once;
-        // the proof is read back from the treasury, never remembered.
+        // the proof is read back from the treasury, never remembered. Also the resume of a Delivering op whose credit
+        // failed or was cut off by a crash: while the same guild lives, its vault's marker answers whether it landed.
         private static async Task<ConnectedResult> DeliverAsync(ConnectedOp op, CancellationToken ct)
         {
             FederatedGuildLink owning = FederatedGuildStore.ById(op.LinkId);
             if (!GuildStore.GuildExists(op.Guild)
                 || owning == null || !string.Equals(owning.Incarnation, GuildStore.IncarnationOf(op.Guild), StringComparison.Ordinal))
             {
+                // Past the Delivering write a credit may have landed in the vault that is gone, so only an admin can say.
+                if (op.Phase == ConnectedOpPhase.Delivering) return ConnectedResult.Waiting(op, "guild.missing");
                 // Nothing can be credited, so release the hold: Global keeps the silver and the vault gets nothing.
                 await AckAsync(op, false, ct).ConfigureAwait(false);
                 return ConnectedResult.Fail("guild.missing");
             }
 
-            if (!ConnectedTreasuryStore.Advance(op.Id, ConnectedOpPhase.Delivering, deliveryId: op.Id))
+            if (op.Phase != ConnectedOpPhase.Delivering
+                && !ConnectedTreasuryStore.Advance(op.Id, ConnectedOpPhase.Delivering, deliveryId: op.Id))
             {
                 ConnectedTreasuryStore.Note(op.Id, "about to credit, phase unwritable - resumed by reconciliation");
                 return ConnectedResult.Waiting(op, "persistence.degraded");
@@ -280,6 +279,13 @@ namespace KMHServerAddon.Features.Global.Guilds
             {
                 if (op.Phase == ConnectedOpPhase.Opening)
                 {
+                    // Taken and handed straight back (membership moved, or the record failed): never sent to Global.
+                    if (Features.Treasury.TreasuryStore.KnowsGuildTxnMarker(op.Guild, op.Id + GuildStore.RefundSuffix))
+                    {
+                        ConnectedTreasuryStore.Advance(op.Id, ConnectedOpPhase.Cancelled, detail: "escrow returned to the vault",
+                                                       expectFrom: ConnectedOpPhase.Opening);
+                        return;
+                    }
                     // The vault marker says if the escrow happened; a crash before the phase write lands here.
                     if (Features.Treasury.TreasuryStore.KnowsGuildTxnMarker(op.Guild, op.Id))
                     {
@@ -303,10 +309,8 @@ namespace KMHServerAddon.Features.Global.Guilds
 
             if (op.Phase == ConnectedOpPhase.Reserving)
                 await PushReserveAsync(op, ct).ConfigureAwait(false);
-            else if (op.Phase == ConnectedOpPhase.Reserved)
+            else if (op.Phase == ConnectedOpPhase.Reserved || op.Phase == ConnectedOpPhase.Delivering)
                 await DeliverAsync(op, ct).ConfigureAwait(false);
-            else if (op.Phase == ConnectedOpPhase.Delivering)
-                await SettleIfDeliveredAsync(op, ct).ConfigureAwait(false);
             else if (op.Phase == ConnectedOpPhase.Delivered)
                 await AckAsync(op, true, ct).ConfigureAwait(false);
         }
@@ -331,12 +335,11 @@ namespace KMHServerAddon.Features.Global.Guilds
 
             link = LinkFor(actor);
             if (link == null) return ConnectedResult.Fail("guild.unlinked");
-            if (link.State == FederatedLinkState.Revoked) return ConnectedResult.Fail("guild.revoked");
+            // Left, removed and disbanded links end the same way a revoked one does; no re-proof can bring them back.
+            if (!link.MayRead) return ConnectedResult.Fail("guild.revoked");
             // Stale authority is refused here as well as at Global, so it costs nothing and says why.
             if (!link.MayMoveValue) return ConnectedResult.Fail("guild.reproof");
             if (!GuildStore.CanMoveGuildSilver(actor, out string why)) return Refuse(why);
-            if (ConnectedTreasuryStore.OpenOpForLink(link.LinkId) != null)
-                return ConnectedResult.Fail("operation.inflight");
             return null;
         }
 
@@ -375,26 +378,5 @@ namespace KMHServerAddon.Features.Global.Guilds
         private static ConnectedResult Remote(GlobalCallResult r)
             => new ConnectedResult { Code = Why(r), Detail = r == null ? "" : (r.ErrorCode ?? "") };
 
-        private static string Why(GlobalCallResult r)
-            => r == null ? "no response" : (r.Unreachable ? "global unreachable" : r.ErrorCode);
-
-        private static string ValueOf(JObject body, string key)
-        {
-            if (body == null) return "";
-            JToken t = body[key];
-            return t == null || t.Type == JTokenType.Null ? "" : t.ToString();
-        }
-
-        private static long LongOf(JToken o, string key)
-        {
-            JToken t = o?[key];
-            return t == null || t.Type == JTokenType.Null ? 0 : (long?)t ?? 0;
-        }
-
-        private static bool BoolOf(JToken o, string key)
-        {
-            JToken t = o?[key];
-            return t != null && t.Type != JTokenType.Null && ((bool?)t ?? false);
-        }
     }
 }

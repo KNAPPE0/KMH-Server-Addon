@@ -1,0 +1,145 @@
+name: Docker candidate
+
+# Tests a build before it is released, with the same checks docker-release.yml runs on a published release. The
+# release files come from a draft release, which only people with write access can see, and nothing made from them
+# leaves the runner: no artifacts, no image push, no SBOM or scan upload. Runs on pushes to a ci/docker-* branch.
+# GitHub lets a token read a draft release only if it may write the repository's contents, so each job's token can;
+# it is handed only to the download step, and these jobs run no third-party actions.
+on:
+  push:
+    branches: ["ci/docker-*"]
+
+permissions: {}
+
+concurrency:
+  group: docker-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CANDIDATE: ci-candidate-v1.4.0-rel293
+  VERSION: "1.4.0"
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  linux:
+    name: Release files and Linux guided setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the candidate (draft release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$CANDIDATE" -D dist -p SHA256SUMS -p colony-nexus-setup.sh -p Colony-Nexus-Server-Setup.exe \
+            -p "KMH-ColonyNexus-ServerAddon-v${VERSION}-linux-x64-selfcontained.zip" -p "KMH-ColonyNexus-ServerAddon-v${VERSION}-win-x64-selfcontained.zip"
+
+      - name: Check the release files
+        run: bash docker/test/check-release.sh dist "$VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: RimWorld Together server (checked against its pin)
+        run: |
+          set -euo pipefail
+          source docker/test/fixtures.env
+          curl -fL --retry 3 --proto '=https' -o "$RUNNER_TEMP/rwt.zip" \
+            "https://github.com/RimWorld-Together/Rimworld-Together/releases/download/${RWT_TAG}/Server-linux-x64.zip"
+          echo "$RWT_SHA256  $RUNNER_TEMP/rwt.zip" | sha256sum -c -
+
+      - name: Linux guided setup
+        run: bash docker/test/linux-setup.sh dist "KMH-ColonyNexus-ServerAddon-v${VERSION}-linux-x64-selfcontained.zip" "$RUNNER_TEMP/rwt.zip" "$RUNNER_TEMP/linux"
+
+  windows:
+    name: Windows setup program
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the candidate (draft release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download $env:CANDIDATE -D dist -p SHA256SUMS -p Colony-Nexus-Server-Setup.exe -p "KMH-ColonyNexus-ServerAddon-v$($env:VERSION)-win-x64-selfcontained.zip"
+
+      - name: Check them against SHA256SUMS
+        run: |
+          $want = @("Colony-Nexus-Server-Setup.exe", "KMH-ColonyNexus-ServerAddon-v$($env:VERSION)-win-x64-selfcontained.zip")
+          foreach ($f in $want) {
+            $lines = @(Get-Content dist/SHA256SUMS | Where-Object { $_ -match "^([0-9a-f]{64}) [ *]$([regex]::Escape($f))$" })
+            if ($lines.Count -ne 1) { throw "SHA256SUMS lists $f $($lines.Count) times" }
+            if ((Get-FileHash "dist/$f").Hash.ToLower() -ne $lines[0].Substring(0, 64)) { throw "$f does not match SHA256SUMS" }
+            "$f`: OK"
+          }
+
+      - name: RimWorld Together server (checked against its pin)
+        run: |
+          $f = Get-Content docker/test/fixtures.env | Where-Object { $_ -notmatch '^#' } | ConvertFrom-StringData
+          $tag = $f.RWT_TAG.Trim("'"); $sha = $f.RWT_WIN_SHA256.Trim("'")
+          Invoke-WebRequest "https://github.com/RimWorld-Together/Rimworld-Together/releases/download/$tag/Server-win-x64.zip" -OutFile "$env:RUNNER_TEMP\rwt-win.zip"
+          if ((Get-FileHash "$env:RUNNER_TEMP\rwt-win.zip").Hash -ne $sha) { throw "the RimWorld Together download does not match its pin" }
+
+      - name: Windows setup program
+        run: ./docker/test/windows-setup.ps1 -Dist dist -Version $env:VERSION -RwtZip "$env:RUNNER_TEMP\rwt-win.zip" -Work "$env:RUNNER_TEMP\win"
+
+  image:
+    name: Docker image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the candidate (draft release) and the older release the upgrade test starts from
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source docker/test/fixtures.env
+          gh release download "$CANDIDATE" -D dist -p SHA256SUMS -p colony-nexus-setup.sh -p Colony-Nexus-Server-Setup.exe \
+            -p "KMH-ColonyNexus-ServerAddon-v${VERSION}-linux-x64-selfcontained.zip" -p "KMH-ColonyNexus-ServerAddon-v${VERSION}-win-x64-selfcontained.zip"
+          mkdir -p "$RUNNER_TEMP/fixtures"
+          gh release download "$OLD_TAG" -p "KMH-ColonyNexus-ServerAddon-${OLD_TAG}-linux-x64-selfcontained.zip" -O "$RUNNER_TEMP/fixtures/old.zip"
+
+      - name: Check the release files
+        id: files
+        run: bash docker/test/check-release.sh dist "$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: RimWorld Together servers (each checked against its pin)
+        run: |
+          set -euo pipefail
+          source docker/test/fixtures.env
+          cd "$RUNNER_TEMP/fixtures"
+          base=https://github.com/RimWorld-Together/Rimworld-Together/releases/download
+          curl -fL --retry 3 --proto '=https' -o rwt.zip "$base/${RWT_TAG}/Server-linux-x64.zip"
+          curl -fL --retry 3 --proto '=https' -o old-rwt.zip "$base/${OLD_RWT_TAG}/Server-linux-x64.zip"
+          printf '%s  %s\n' "$RWT_SHA256" rwt.zip "$OLD_RWT_SHA256" old-rwt.zip "$OLD_SHA256" old.zip | sha256sum -c -
+
+      - name: Build
+        env:
+          BUILD: ${{ steps.files.outputs.build }}
+          PACKAGE_SHA256: ${{ steps.files.outputs.package_sha256 }}
+        run: |
+          docker buildx build --load --platform linux/amd64 --provenance=false -f docker/Dockerfile -t colony-nexus:candidate \
+            --build-arg "CN_VERSION=$VERSION" --build-arg "CN_BUILD=$BUILD" --build-arg "CN_REVISION=$GITHUB_SHA" \
+            --build-arg "CN_CREATED=$(git log -1 --format=%cI)" --build-arg "CN_PACKAGE_SHA256=$PACKAGE_SHA256" .
+
+      - name: Test the image
+        run: |
+          set -o pipefail
+          bash docker/test/run-tests.sh colony-nexus:candidate --rwt-zip "$RUNNER_TEMP/fixtures/rwt.zip" \
+            --old-package "$RUNNER_TEMP/fixtures/old.zip" --old-rwt-zip "$RUNNER_TEMP/fixtures/old-rwt.zip" | tee image-tests.txt
+          echo "Image: $(docker image inspect -f '{{.Size}}' colony-nexus:candidate) bytes; $(tail -n 1 image-tests.txt)" >> "$GITHUB_STEP_SUMMARY"

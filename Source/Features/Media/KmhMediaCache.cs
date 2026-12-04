@@ -38,31 +38,18 @@ namespace KMHServerAddon.Features.Media
                 _totalBytes = 0;
                 try
                 {
+                    // Top level only: the video cache subfolder is meant to survive a restart.
                     string dir = KmhDataPaths.MediaCacheDir;
-                    if (Directory.Exists(dir)) Directory.Delete(dir, true);
                     Directory.CreateDirectory(dir);
+                    foreach (string f in Directory.EnumerateFiles(dir, "*.bin", SearchOption.TopDirectoryOnly).ToList()) File.Delete(f);
                 }
                 catch (Exception ex) { ServerLog.Warn($"Media cache: could not reset the cache directory: {ex.Message}"); }
             }
         }
 
-        internal static string IdFor(string url)
-        {
-            using SHA256 sha = SHA256.Create();
-            byte[] h = sha.ComputeHash(Encoding.UTF8.GetBytes(url ?? ""));
-            var sb = new StringBuilder(24);
-            for (int i = 0; i < 12; i++) sb.Append(h[i].ToString("x2"));
-            return sb.ToString();
-        }
+        internal static string IdFor(string url) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(url ?? "")), 0, 12);
 
-        internal static string HashOf(byte[] bytes)
-        {
-            using SHA256 sha = SHA256.Create();
-            byte[] h = sha.ComputeHash(bytes ?? new byte[0]);
-            var sb = new StringBuilder(64);
-            foreach (byte b in h) sb.Append(b.ToString("x2"));
-            return sb.ToString();
-        }
+        internal static string HashOf(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes ?? Array.Empty<byte>()));
 
         internal static string Register(string sourceUrl)
         {
@@ -73,8 +60,30 @@ namespace KMHServerAddon.Features.Media
             {
                 if (_byId.TryGetValue(id, out Entry existing)) { existing.LastUsedUtcTicks = now; return id; }
                 _byId[id] = new Entry { Id = id, SourceUrl = sourceUrl, CreatedUtcTicks = now, LastUsedUtcTicks = now };
+                // A failed resolve never reaches the other trim; the 10% slack keeps the sort rare.
+                if (_byId.Count > MaxRegistrations + MaxRegistrations / 10) TrimRegistrationsLocked();
             }
             return id;
+        }
+
+        private static void TrimRegistrationsLocked()
+        {
+            if (_byId.Count <= MaxRegistrations) return;
+            foreach (Entry e in _byId.Values.Where(x => !x.HasBytes).OrderBy(x => x.LastUsedUtcTicks).ToList())
+            {
+                if (_byId.Count <= MaxRegistrations) break;
+                Forget(e);
+            }
+        }
+
+        internal static int DropRegistrationsForTest(string urlPrefix)
+        {
+            lock (_lock)
+            {
+                List<Entry> mine = _byId.Values.Where(x => !x.HasBytes && x.SourceUrl.StartsWith(urlPrefix, StringComparison.Ordinal)).ToList();
+                foreach (Entry e in mine) Forget(e);
+                return mine.Count;
+            }
         }
 
         internal static string SourceUrlFor(string id)
@@ -92,7 +101,7 @@ namespace KMHServerAddon.Features.Media
             lock (_lock)
             {
                 if (!_byId.TryGetValue(id ?? "", out Entry e) || !e.HasBytes) return null;
-                if (!File.Exists(e.File)) { Forget(e); return null; }
+                if (!File.Exists(e.File)) { DropBytes(e); return null; }
                 e.LastUsedUtcTicks = DateTime.UtcNow.Ticks;
                 return e;
             }
@@ -138,31 +147,26 @@ namespace KMHServerAddon.Features.Media
             return entry;
         }
 
-        // Both paths evict through Forget, or the bytes stay on disk and the cache only ever grows.
+        // Both paths drop bytes through DropBytes, or the files stay on disk and the cache only ever grows.
         internal static void Sweep(MediaConfig cfg)
         {
             if (cfg == null) return;
             lock (_lock)
             {
-                // Bytes only: byte-less rows are id -> url registrations; expiring one turns an older gif into a still.
+                // Bytes only: the id -> url registration stays; losing it turns an older gif into a still for good.
                 long cutoff = DateTime.UtcNow.AddMinutes(-cfg.Cache.TtlMinutes).Ticks;
                 foreach (Entry e in _byId.Values.Where(x => ExpiresOnTtl(x.HasBytes, x.LastUsedUtcTicks, cutoff)).ToList())
-                    Forget(e);
+                    DropBytes(e);
 
                 if (_totalBytes > cfg.Cache.MaxBytes)
                     foreach (Entry e in _byId.Values.Where(x => x.HasBytes).OrderBy(x => x.LastUsedUtcTicks).ToList())
                     {
                         if (_totalBytes <= cfg.Cache.MaxBytes) break;
-                        Forget(e);
+                        DropBytes(e);
                     }
 
                 // Registrations are one per distinct media url and cost only memory, but a server runs for months.
-                if (_byId.Count <= MaxRegistrations) return;
-                foreach (Entry e in _byId.Values.Where(x => !x.HasBytes).OrderBy(x => x.LastUsedUtcTicks).ToList())
-                {
-                    if (_byId.Count <= MaxRegistrations) break;
-                    Forget(e);
-                }
+                TrimRegistrationsLocked();
             }
         }
 
@@ -173,22 +177,31 @@ namespace KMHServerAddon.Features.Media
         internal static bool ExpiresOnTtl(bool hasBytes, long lastUsedTicks, long cutoffTicks)
             => hasBytes && lastUsedTicks < cutoffTicks;
 
+        // Caller holds _lock. Replaced, not cleared, so a send already holding the old entry keeps reading its fields.
+        private static void DropBytes(Entry e)
+        {
+            if (e == null || !e.HasBytes) return;
+            _byId[e.Id] = new Entry { Id = e.Id, SourceUrl = e.SourceUrl, CreatedUtcTicks = e.CreatedUtcTicks, LastUsedUtcTicks = e.LastUsedUtcTicks };
+            ReleaseFile(e);
+        }
+
         // Caller holds _lock.
         private static void Forget(Entry e)
         {
             if (e == null) return;
-            if (e.HasBytes)
-            {
-                _totalBytes -= e.Bytes;
-                // Two urls can convert to identical bytes and share one file, so it goes only when nothing points at it.
-                bool sharedElsewhere = _byId.Values.Any(x => !ReferenceEquals(x, e) && x.File == e.File);
-                if (!sharedElsewhere)
-                {
-                    try { if (File.Exists(e.File)) File.Delete(e.File); }
-                    catch (Exception ex) { ServerLog.Warn($"Media cache: could not delete {e.File}: {ex.Message}"); }
-                }
-            }
             _byId.Remove(e.Id);
+            ReleaseFile(e);
+        }
+
+        // Caller holds _lock and has already taken e out of the table.
+        private static void ReleaseFile(Entry e)
+        {
+            if (!e.HasBytes) return;
+            _totalBytes -= e.Bytes;
+            // Two urls can convert to identical bytes and share one file, so it goes only when nothing points at it.
+            if (_byId.Values.Any(x => x.File == e.File)) return;
+            try { if (File.Exists(e.File)) File.Delete(e.File); }
+            catch (Exception ex) { ServerLog.Warn($"Media cache: could not delete {e.File}: {ex.Message}"); }
         }
 
         internal static (int entries, int withBytes, long bytes) Stats()

@@ -11,10 +11,12 @@ namespace KMHServerAddon.Maintenance
         private static readonly object _lock = new object();
 
         // Derived from the two independent conditions rather than stored, so they can't drift apart.
-        public static bool IsActive => _depth > 0 || FrozenForPersistence;
+        public static bool IsActive => _depth > 0 || _ownerHold || FrozenForPersistence;
 
+        // The operator's pause names itself whatever else holds the gate: it is the one 'off' can lift.
         public static KmhMaintenanceReason Reason
-            => _depth > 0             ? _maintenanceReason
+            => _ownerHold             ? KmhMaintenanceReason.OwnerMaintenance
+             : _depth > 0             ? _maintenanceReason
              : FrozenForPersistence   ? KmhMaintenanceReason.PersistenceFailure
              : KmhMaintenanceReason.None;
 
@@ -49,21 +51,18 @@ namespace KMHServerAddon.Maintenance
             }
         }
 
-        private static int _ownerHolds;
+        private static volatile bool _ownerHold;
 
-        // The operator's own pause, counted apart: 'off' must never lift a hold a reset or a restore still needs.
-        public static void EnterOwner()
-        {
-            lock (_lock) { _ownerHolds++; Enter(KmhMaintenanceReason.OwnerMaintenance); }
-        }
+        // The operator's own pause, apart from the scopes: 'off' must never lift a hold a reset or a restore still needs,
+        // and 'on' twice is still one pause.
+        public static void EnterOwner() { lock (_lock) _ownerHold = true; }
 
         public static bool ReleaseOwner()
         {
             lock (_lock)
             {
-                if (_ownerHolds == 0) return false;
-                _ownerHolds--;
-                Release();
+                if (!_ownerHold) return false;
+                _ownerHold = false;
                 return true;
             }
         }

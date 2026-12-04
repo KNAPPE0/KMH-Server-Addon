@@ -24,15 +24,7 @@ namespace KMHServerAddon.Features.Marketplace
                  + $"items(buyer {BuyerItems} seller {SellerItems} listing {ListingItems} held {HeldItems} = {TotalItems})";
         }
 
-        private static int ItemsOf(string user)
-        {
-            int n = 0;
-            var snap = TreasuryStore.GetSnapshotFor(user);
-            if (snap?.Items != null)
-                foreach (KeyValuePair<string, int> kv in snap.Items)
-                    if (Util.ItemKey.Matches(kv.Key, Steel, "", 0)) n += kv.Value;
-            return n;
-        }
+        private static int ItemsOf(string user) => TreasuryStore.UnitsOfForTest(user, Steel);
 
         private static int ItemsInListing(string seller, long listingId)
         {
@@ -43,37 +35,16 @@ namespace KMHServerAddon.Features.Marketplace
             return 0;
         }
 
+        // Value a failed delivery parked still counts, or "parked for triage" reads the same as "gone".
         private static void AddHolds(ref Ledger g, string user)
         {
-            // Value a failed delivery parked still counts, or "parked for triage" reads the same as "gone".
-            foreach (Recovery.Dto.RecoveryRecord rec in Recovery.RecoveryStore.ForUser(user))
-            {
-                if (rec == null || rec.Status == "resolved") continue;
-                if (rec.Kind == "silver") g.HeldSilver += rec.Silver;
-                else if (rec.Payload != null) g.HeldItems += rec.Payload.StackCount;
-            }
+            (long silver, int items) = Recovery.RecoveryStore.HeldTotalsForTest(user);
+            g.HeldSilver += silver; g.HeldItems += items;
         }
 
         // A mid-flight sale is an IOU an operator can see, not a loss, but only while some open ledger row names it.
         private static (long Silver, int Items) OwedByLedger(string buyer, string seller)
-        {
-            long silver = 0;
-            int items = 0;
-            foreach (KmhTransaction t in KmhTransactionRepository.Pending())
-            {
-                bool mine = t.Player == buyer || t.Player == seller
-                         || t.CounterPlayer == buyer || t.CounterPlayer == seller;
-                if (!mine) continue;
-                silver += t.EscrowSilver + t.CounterSilver;
-                foreach (KeyValuePair<string, int> kv in t.EscrowItems)
-                    if (Util.ItemKey.Matches(kv.Key, Steel, "", 0)) items += kv.Value;
-                foreach (KeyValuePair<string, int> kv in t.CounterItems)
-                    if (Util.ItemKey.Matches(kv.Key, Steel, "", 0)) items += kv.Value;
-                items += Items.KmhPayloadEscrow.TotalUnits(t.EscrowPayloads);
-                items += Items.KmhPayloadEscrow.TotalUnits(t.CounterPayloads);
-            }
-            return (silver, items);
-        }
+            => KmhTransactionRepository.OwedToForTest(buyer, seller, Steel);
 
         private static Ledger Measure(string buyer, string seller, long listingId)
         {
@@ -115,7 +86,7 @@ namespace KMHServerAddon.Features.Marketplace
                         if (interrupted++ > 0) return;
                         MarketplaceStore.Buy(buyer, listingId, 9, out _, out bought, out _);
                     };
-                    try { closed = expire ? MarketplaceStore.ExpireListing(listingId, out _) : MarketplaceStore.Cancel(seller, listingId); }
+                    try { closed = expire ? MarketplaceStore.ExpireListing(listingId, out _, out _, out _) : MarketplaceStore.Cancel(seller, listingId); }
                     finally { MarketplaceStore.AtStorePhaseForTest = null; }
 
                     int sellerItems = ItemsOf(seller), buyerItems = ItemsOf(buyer), listed = ItemsInListing(seller, listingId);
@@ -143,34 +114,35 @@ namespace KMHServerAddon.Features.Marketplace
                     long listingId = MarketplaceStore.Post(seller, Steel, 10, 10, "public", 0, out string postWhy);
                     if (listingId == 0) throw new InvalidOperationException("post: " + postWhy);
                     // The buyer has no silver: the buy reserves 4 units, then cannot pay.
-                    MarketplaceStore.AtBuyPhaseForTest = p => { if (p == "recorded") { reserved.Set(); go.Wait(5000); } };
+                    // Durable writes on a slow disk take seconds each, so every wait allows 30 s.
+                    MarketplaceStore.AtBuyPhaseForTest = p => { if (p == "recorded") { reserved.Set(); go.Wait(30000); } };
                     buy = System.Threading.Tasks.Task.Run(() => MarketplaceStore.Buy(buyer, listingId, 4, out _, out _, out _));
                     bool closed = false;
-                    if (reserved.Wait(5000))
+                    int interrupted = 0;
+                    if (reserved.Wait(30000))
                     {
-                        int interrupted = 0;
                         MarketplaceStore.AtStorePhaseForTest = p =>
                         {
                             if (p != "cancel-recorded" || interrupted++ > 0) return;
                             go.Set();
-                            buy.Wait(5000);
+                            buy.Wait(30000);
                         };
                         try { closed = MarketplaceStore.Cancel(seller, listingId); }
                         finally { MarketplaceStore.AtStorePhaseForTest = null; }
                     }
                     go.Set();
-                    bool bought = buy.Wait(5000) && buy.Result;
+                    bool bought = buy.Wait(30000) && buy.Result;
                     int sellerItems = ItemsOf(seller), listed = ItemsInListing(seller, listingId);
-                    bool ok = closed && !bought && sellerItems == 10 && listed == 0;
+                    bool ok = closed && interrupted > 0 && !bought && sellerItems == 10 && listed == 0;
                     r.Add((name, ok, ok ? "all 10 back with the seller"
-                                        : $"closed={closed}, bought={bought}, seller {sellerItems} + still listed {listed} of 10"
+                                        : $"closed={closed}, interleaved={interrupted > 0}, bought={bought}, seller {sellerItems} + still listed {listed} of 10"
                                           + (sellerItems + listed < 10 ? " - UNITS LOST WITH THE LISTING" : "")));
                 }
                 catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
                 finally
                 {
                     go.Set();
-                    buy?.Wait(5000);
+                    buy?.Wait(30000);
                     MarketplaceStore.AtBuyPhaseForTest = null;
                     MarketplaceStore.AtStorePhaseForTest = null;
                     TreasuryStore.PurgeOwnerForTest(seller);
@@ -178,24 +150,22 @@ namespace KMHServerAddon.Features.Marketplace
                 }
             }
 
-            (bool ok, string detail) AtPhase(string phase)
+            (bool ok, string detail) AtPhase(string phase, int buyerSilver = 5000)
             {
                 string seller = User("s"), buyer = User("b");
                 long listingId = 0;
                 try
                 {
                     if (!TreasuryStore.DepositItem(seller, Steel, 20, "selftest seed")) return (false, "seed goods");
-                    if (!TreasuryStore.DepositSilver(buyer, 5000, "selftest seed")) return (false, "seed silver");
+                    if (!TreasuryStore.DepositSilver(buyer, buyerSilver, "selftest seed")) return (false, "seed silver");
                     listingId = MarketplaceStore.Post(seller, Steel, 20, 100, "public", 0, out string why);
                     if (listingId == 0) return (false, "post: " + why);
 
                     Ledger before = Measure(buyer, seller, listingId);
 
                     // Stops Buy exactly as a crash would, with every durable row so far written by the real code.
-                    MarketplaceStore.AtBuyPhaseForTest = p =>
-                    {
-                        if (p == phase) throw new OperationCanceledException("selftest: process died at " + p);
-                    };
+                    var cut = new Diagnostics.KmhSelfTestResult.CrashPoint(phase);
+                    MarketplaceStore.AtBuyPhaseForTest = cut.At;
                     bool returned;
                     try
                     {
@@ -204,6 +174,7 @@ namespace KMHServerAddon.Features.Marketplace
                     }
                     catch (OperationCanceledException) { returned = false; }
                     finally { MarketplaceStore.AtBuyPhaseForTest = null; }
+                    if (phase != "" && !cut.Fired) return (false, $"the buy never reached '{phase}', so nothing was interrupted");
 
                     // Main's boot order on the ledger as last written: a leg paid but not cleared on disk must not pay again.
                     KmhTransactionRepository.LoadFromDisk();
@@ -248,10 +219,10 @@ namespace KMHServerAddon.Features.Marketplace
                 }
             }
 
-            void Phase(string phase, string what)
+            void Phase(string phase, string what, int buyerSilver = 5000)
             {
                 string name = $"Marketplace restart: a crash {what} conserves value";
-                try { (bool ok, string detail) = AtPhase(phase); r.Add((name, ok, detail)); }
+                try { (bool ok, string detail) = AtPhase(phase, buyerSilver); r.Add((name, ok, detail)); }
                 catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
             }
 
@@ -260,9 +231,52 @@ namespace KMHServerAddon.Features.Marketplace
             Phase("charged",   "after the buyer is charged, before the record is approved");
             Phase("approved",  "after the record is approved, before the taxes are taken");
             Phase("settled",   "after the taxes are taken, before the seller is paid");
+            Phase("charge-failed", "after a refused charge returns the units, before the row says so", buyerSilver: 100);
             Phase("paid",      "after the seller is paid, before the goods are delivered");
             Phase("delivered", "after the goods are delivered, before the record is closed");
             Phase("",          "nowhere (the sale completes)");
+
+            {
+                const string name = "Marketplace restart: units a refused charge put back, in a listing the disk never took, come back at boot";
+                string seller = User("s"), buyer = User("b");
+                long listingId = 0;
+                try
+                {
+                    if (!TreasuryStore.DepositItem(seller, Steel, 20, "selftest seed") || !TreasuryStore.DepositSilver(buyer, 100, "selftest seed"))
+                        throw new InvalidOperationException("seed");
+                    listingId = MarketplaceStore.Post(seller, Steel, 20, 100, "public", 0, out string why);
+                    if (listingId == 0) throw new InvalidOperationException("post: " + why);
+                    IDisposable down = null;
+                    MarketplaceStore.AtBuyPhaseForTest = p =>
+                    {
+                        if (p == "recorded" && down == null) down = Persistence.JsonFileStore.FailWritesForTest(f => f == Persistence.KmhDataPaths.MarketplaceFile ? "selftest: disk full" : null);
+                    };
+                    bool bought, diskWentDown;
+                    try { bought = MarketplaceStore.Buy(buyer, listingId, 8, out _, out _, out _, "op-" + Guid.NewGuid().ToString("N")); }
+                    finally { MarketplaceStore.AtBuyPhaseForTest = null; diskWentDown = down != null; down?.Dispose(); }
+                    if (!diskWentDown) throw new InvalidOperationException("the buy never reached 'recorded', so the disk never went down");
+
+                    // The process dies before the save retry: every store comes back from disk, then boot recovers.
+                    MarketplaceStore.LoadFromDisk();
+                    KmhTransactionRepository.LoadFromDisk();
+                    KmhTransactionRepository.RecoverOnBoot();
+                    MarketplaceStore.RecoverPendingReserves();
+                    int listed = ItemsInListing(seller, listingId), home = ItemsOf(seller), buyerGot = ItemsOf(buyer);
+                    bool ok = !bought && listed + home == 20 && buyerGot == 0;
+                    r.Add((name, ok, $"refused={!bought}; listed {listed} + seller {home} = {listed + home} of 20; buyer {buyerGot}"
+                                   + (listed + home < 20 ? " - RESERVED UNITS LOST" : "")));
+                }
+                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
+                finally
+                {
+                    MarketplaceStore.AtBuyPhaseForTest = null;
+                    if (listingId != 0) MarketplaceStore.Cancel(seller, listingId);
+                    TreasuryStore.PurgeOwnerForTest(seller);
+                    TreasuryStore.PurgeOwnerForTest(buyer);
+                    Recovery.RecoveryStore.ClearUser(seller);
+                    Recovery.RecoveryStore.ClearUser(buyer);
+                }
+            }
 
             {
                 const string name = "Marketplace restart: a sale stranded before a reset closes unpaid at boot, never paying into the wiped vaults";
@@ -322,7 +336,7 @@ namespace KMHServerAddon.Features.Marketplace
                     int stranded = KmhTransactionRepository.PendingCountFor(buyer);
 
                     if (!Economy.KmhEconomyReset.Begin(reset, "", out string beginWhy)) throw new InvalidOperationException("begin: " + beginWhy);
-                    Economy.KmhEconomyReset.Run(reset, "");
+                    Economy.KmhEconomyReset.Run(reset);
                     bool finished = !Economy.KmhEconomyReset.InProgress;
                     long paid = TreasuryStore.GetPersonalSilver(seller) - sellerBefore;
                     int goods = ItemsOf(buyer);
@@ -366,8 +380,8 @@ namespace KMHServerAddon.Features.Marketplace
                     finally { MarketplaceStore.AtBuyPhaseForTest = null; }
 
                     if (!Economy.KmhEconomyReset.Begin(buyer, "", out string beginWhy)) throw new InvalidOperationException("begin: " + beginWhy);
-                    using (Persistence.JsonFileStore.FailWritesForTest(p => p == Persistence.KmhDataPaths.TreasuryFile ? "selftest: disk full" : null))
-                        Economy.KmhEconomyReset.Run(buyer, "");
+                    using (Persistence.JsonFileStore.FailWritesForTest(p => Persistence.KmhDataPaths.IsTreasuryStorePath(p) ? "selftest: disk full" : null))
+                        Economy.KmhEconomyReset.Run(buyer);
                     bool waited = Economy.KmhEconomyReset.Resetting(buyer) && TreasuryStore.GetPersonalSilver(seller) == sellerBefore;
                     Economy.KmhEconomyReset.ResumeStalled();
                     long paid = TreasuryStore.GetPersonalSilver(seller) - sellerBefore;
@@ -404,17 +418,16 @@ namespace KMHServerAddon.Features.Marketplace
                     if (listingId == 0) { r.Add((name, false, "post: " + why)); return; }
                     int afterPost = ItemsOf(seller);
 
-                    MarketplaceStore.AtStorePhaseForTest = p =>
-                    {
-                        if (p == phase) throw new OperationCanceledException("selftest: process died at " + p);
-                    };
+                    var cut = new Diagnostics.KmhSelfTestResult.CrashPoint(phase);
+                    MarketplaceStore.AtStorePhaseForTest = cut.At;
                     try
                     {
-                        if (expire) MarketplaceStore.ExpireListing(listingId, out _);
+                        if (expire) MarketplaceStore.ExpireListing(listingId, out _, out _, out _);
                         else MarketplaceStore.Cancel(seller, listingId);
                     }
                     catch (OperationCanceledException) { }
                     finally { MarketplaceStore.AtStorePhaseForTest = null; }
+                    if (!cut.Fired) { r.Add((name, false, $"the close never reached '{phase}', so nothing was interrupted")); return; }
 
                     KmhTransactionRepository.RecoverOnBoot();
                     MarketplaceStore.RecoverPendingReserves();
@@ -446,26 +459,17 @@ namespace KMHServerAddon.Features.Marketplace
                 try
                 {
                     if (!TreasuryStore.DepositItem(seller, Steel, 20, "selftest seed")) { r.Add((name, false, "seed goods")); return; }
-                    MarketplaceStore.AtStorePhaseForTest = p =>
-                    {
-                        if (p == phase) throw new OperationCanceledException("selftest: process died at " + p);
-                    };
+                    var cut = new Diagnostics.KmhSelfTestResult.CrashPoint(phase);
                     try
                     {
+                        if (!crashPost) listingId = MarketplaceStore.Post(seller, Steel, 20, 100, "public", 0, out _);
+                        MarketplaceStore.AtStorePhaseForTest = cut.At;
                         if (crashPost) MarketplaceStore.Post(seller, Steel, 20, 100, "public", 0, out _);
-                        else
-                        {
-                            MarketplaceStore.AtStorePhaseForTest = null;
-                            listingId = MarketplaceStore.Post(seller, Steel, 20, 100, "public", 0, out _);
-                            MarketplaceStore.AtStorePhaseForTest = p =>
-                            {
-                                if (p == phase) throw new OperationCanceledException("selftest: process died at " + p);
-                            };
-                            MarketplaceStore.Cancel(seller, listingId);
-                        }
+                        else MarketplaceStore.Cancel(seller, listingId);
                     }
                     catch (OperationCanceledException) { }
                     finally { MarketplaceStore.AtStorePhaseForTest = null; }
+                    if (!cut.Fired) { r.Add((name, false, $"the run never reached '{phase}', so nothing was interrupted")); return; }
 
                     if (listingId == 0)
                         foreach (Dto.MarketplaceListing l in MarketplaceStore.BuildSnapshot(seller)?.Listings ?? new List<Dto.MarketplaceListing>())
@@ -605,7 +609,61 @@ namespace KMHServerAddon.Features.Marketplace
                 }
             }
 
+            {
+                const string name = "Marketplace: a taxed buy writes the file twice, its house credit carrying the cleared reservation; an untaxed one still clears it on disk";
+                string seller = User("s"), buyer = User("b");
+                long poolBefore = MarketplaceStore.HousePoolBalance();
+                try
+                {
+                    if (!TreasuryStore.DepositItem(seller, Steel, 10, "selftest seed")) throw new InvalidOperationException("seed goods");
+                    if (!TreasuryStore.DepositSilver(buyer, 5000, "selftest seed")) throw new InvalidOperationException("seed silver");
+                    long dear = MarketplaceStore.Post(seller, Steel, 5, 200, "public", 0, out string why1);
+                    long cheap = MarketplaceStore.Post(seller, Steel, 5, 1, "public", 0, out string why2);
+                    if (dear == 0 || cheap == 0) throw new InvalidOperationException("post: " + why1 + " " + why2);
+
+                    long pool0 = MarketplaceStore.HousePoolBalance(), w0 = MarketWrites();
+                    bool taxed = MarketplaceStore.Buy(buyer, dear, 1, out _, out _, out _);
+                    long taxedWrites = MarketWrites() - w0;
+                    bool taxPaid = MarketplaceStore.HousePoolBalance() > pool0;
+                    int notesAfterTaxed = NotesOnDisk();
+
+                    long pool1 = MarketplaceStore.HousePoolBalance(), w1 = MarketWrites();
+                    bool untaxed = MarketplaceStore.Buy(buyer, cheap, 1, out _, out _, out _);
+                    long untaxedWrites = MarketWrites() - w1;
+                    bool noTax = MarketplaceStore.HousePoolBalance() == pool1;
+                    int notesAfterUntaxed = NotesOnDisk();
+
+                    bool ok = taxed && taxPaid && taxedWrites == 2 && notesAfterTaxed == 0
+                           && untaxed && noTax && untaxedWrites == 2 && notesAfterUntaxed == 0;
+                    r.Add((name, ok, $"taxed: bought={taxed} tax={taxPaid} writes={taxedWrites} notes={notesAfterTaxed}; "
+                                   + $"untaxed: bought={untaxed} noTax={noTax} writes={untaxedWrites} notes={notesAfterUntaxed}"));
+                }
+                catch (Exception ex) { r.Add((name, false, "threw: " + ex.Message)); }
+                finally
+                {
+                    long poolGain = MarketplaceStore.HousePoolBalance() - poolBefore;
+                    if (poolGain > 0) MarketplaceStore.TryDebitHousePool(poolGain, "selftest tax removed");
+                    MarketplaceStore.PurgeSeller(seller);
+                    TreasuryStore.PurgeOwnerForTest(seller);
+                    TreasuryStore.PurgeOwnerForTest(buyer);
+                }
+            }
+
             return r;
+        }
+
+        private static long MarketWrites()
+        {
+            foreach (Persistence.JsonFileStore.StoreStats s in Persistence.JsonFileStore.StatsSnapshot())
+                if (string.Equals(s.File, System.IO.Path.GetFileName(Persistence.KmhDataPaths.MarketplaceFile), StringComparison.OrdinalIgnoreCase))
+                    return System.Threading.Interlocked.Read(ref s.Saves);
+            return 0;
+        }
+
+        private static int NotesOnDisk()
+        {
+            var file = Newtonsoft.Json.Linq.JObject.Parse(System.IO.File.ReadAllText(Persistence.KmhDataPaths.MarketplaceFile));
+            return (file["PendingReserves"] as Newtonsoft.Json.Linq.JArray)?.Count ?? -1;
         }
     }
 }

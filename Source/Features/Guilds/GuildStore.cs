@@ -46,13 +46,19 @@ namespace KMHServerAddon.Features.Guilds
                 new KMH.Sdk.Server.Events.GuildChangedEvent { GuildName = guildName, Reason = reason ?? "", Actor = actor ?? "" });
         }
 
+        // The name stays taken until a disbanded guild's vault is handed back, or a guild re-created in that gap
+        // could withdraw or set aside the old vault. Guarded by _lock.
+        private static readonly HashSet<string> _disbanding = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        internal static Action<string> BeforeVaultHandBackForTest;
+
         public static bool CreateGuild(string name)
         {
             if (!GuildNames.TryNormalize(name, out name, out _)) return false;
-            Treasury.TreasuryStore.PrepareGuildName(name);
             bool ok = false;
             lock (_lock)
             {
+                if (_disbanding.Contains(name)) return false;
+                Treasury.TreasuryStore.PrepareGuildName(name);
                 AuthorityPoint before = AuthorityPointLocked();
                 if (_guilds.ContainsKey(name)) return false;
                 foreach (GuildSnapshot other in _guilds.Values) ForgetNameLocked(other, name);
@@ -111,11 +117,16 @@ namespace KMHServerAddon.Features.Guilds
             if (!GuildHallRules.CanCreate(hallTile, out errorReason)) return false;
             // The name is the treasury key too, so it goes through the one rule that keeps it off a personal vault.
             if (!GuildNames.TryNormalize(guildName, out guildName, out errorReason)) return false;
-            // Outside the guild lock: whatever an earlier guild of this name left is set aside before the new one exists.
-            Treasury.TreasuryStore.PrepareGuildName(guildName);
             bool ok = false;
             lock (_lock)
             {
+                if (_disbanding.Contains(guildName))
+                {
+                    errorReason = $"The name '{guildName}' is still being released - try again in a moment.";
+                    return false;
+                }
+                // Whatever an earlier guild of this name left is set aside before the new one exists.
+                Treasury.TreasuryStore.PrepareGuildName(guildName);
                 AuthorityPoint before = AuthorityPointLocked();
                 if (_guilds.ContainsKey(guildName))
                 {
@@ -163,9 +174,8 @@ namespace KMHServerAddon.Features.Guilds
             lock (_lock)
             {
                 AuthorityPoint before = AuthorityPointLocked();
-                if (!_userToGuild.TryGetValue(actor, out string gname) || !_guilds.TryGetValue(gname, out GuildSnapshot g))
-                    return (false, "You are not in a guild.");
-                if (RankOrder(FindRankLocked(g, actor)) > RankOrder(GuildMemberDto.RankAdmin))
+                if (!(ActorGuildLocked(actor, out string why) is GuildSnapshot g)) return (false, why);
+                if (!GuildPermissions.Can(FindRankLocked(g, actor), GuildCapability.SetHall))
                     return (false, "Only the guild admin can set the Guild Hall.");
                 g.Hall = NewHall(tile, actor);
                 guildName = g.Name;
@@ -191,9 +201,8 @@ namespace KMHServerAddon.Features.Guilds
             lock (_lock)
             {
                 AuthorityPoint before = AuthorityPointLocked();
-                if (!_userToGuild.TryGetValue(actor, out string gname) || !_guilds.TryGetValue(gname, out GuildSnapshot g))
-                    return (false, "You are not in a guild.");
-                if (RankOrder(FindRankLocked(g, actor)) > RankOrder(GuildMemberDto.RankAdmin))
+                if (!(ActorGuildLocked(actor, out string why) is GuildSnapshot g)) return (false, why);
+                if (!GuildPermissions.Can(FindRankLocked(g, actor), GuildCapability.SetHall))
                     return (false, "Only the guild admin can remove the Guild Hall.");
                 g.Hall = null;
                 guildName = g.Name;
@@ -244,8 +253,13 @@ namespace KMHServerAddon.Features.Guilds
         }
 
         public static bool Invite(string actor, string target, out string guildName, out string errorReason, Economy.EconomyContext ctx = default)
+            => Invite(actor, target, out guildName, out errorReason, out _, ctx);
+
+        // alreadyInvited: a recent invite stands as it was, uncommitted, so a repeat notifies nobody.
+        public static bool Invite(string actor, string target, out string guildName, out string errorReason, out bool alreadyInvited,
+                                  Economy.EconomyContext ctx = default)
         {
-            errorReason = null; guildName = null;
+            errorReason = null; guildName = null; alreadyInvited = false;
             if (string.IsNullOrEmpty(actor) || string.IsNullOrWhiteSpace(target))
             { errorReason = "Caller + target are required."; return false; }
             target = target.Trim();
@@ -256,8 +270,7 @@ namespace KMHServerAddon.Features.Guilds
             bool ok = false;
             lock (_lock)
             {
-                if (!_userToGuild.TryGetValue(actor, out string gname)) { errorReason = "You're not in a guild."; return false; }
-                if (!_guilds.TryGetValue(gname, out GuildSnapshot g))   { errorReason = "Your guild record is missing."; return false; }
+                if (!(ActorGuildLocked(actor, out errorReason) is GuildSnapshot g)) return false;
                 if (!GuildPermissions.Can(FindRankLocked(g, actor), GuildCapability.Invite))
                 { errorReason = "Only an Admin or Moderator can invite."; return false; }
                 if (!GuildHallRules.CanInvite(g, ctx, out errorReason)) return false;
@@ -267,11 +280,17 @@ namespace KMHServerAddon.Features.Guilds
                 if (g.PendingInvites.Count >= MaxPendingInvites
                     && !g.PendingInvites.Exists(u => string.Equals(u, target, StringComparison.OrdinalIgnoreCase)))
                 { errorReason = $"This guild already has {MaxPendingInvites} pending invites."; return false; }
-                if (!g.PendingInvites.Exists(u => string.Equals(u, target, StringComparison.OrdinalIgnoreCase)))
-                    g.PendingInvites.Add(target);
+                bool pending = g.PendingInvites.Exists(u => string.Equals(u, target, StringComparison.OrdinalIgnoreCase));
+                if (pending && g.InviteMeta != null && g.InviteMeta.TryGetValue(target, out GuildInviteMetaDto had) && had != null
+                    && had.CreatedUtcTicks > DateTime.UtcNow.Ticks - TimeSpan.FromDays(InviteLifetimeDays / 2.0).Ticks)
+                {
+                    guildName = g.Name; alreadyInvited = true;
+                    return true;
+                }
+                if (!pending) g.PendingInvites.Add(target);
                 (g.InviteMeta ?? (g.InviteMeta = new Dictionary<string, GuildInviteMetaDto>(StringComparer.OrdinalIgnoreCase)))[target]
                     = new GuildInviteMetaDto { Inviter = actor, CreatedUtcTicks = DateTime.UtcNow.Ticks };
-                guildName = gname;
+                guildName = g.Name;
                 ok = CommitAuthorityLocked(before);
             }
             if (!ok) errorReason = "The server couldn't save that invite - nothing changed. Try again shortly.";
@@ -341,9 +360,8 @@ namespace KMHServerAddon.Features.Guilds
             bool ok = false;
             lock (_lock)
             {
-                if (!_userToGuild.TryGetValue(actor, out string gname)) { errorReason = "You're not in a guild."; return false; }
-                if (!_guilds.TryGetValue(gname, out GuildSnapshot g))   { errorReason = "Your guild record is missing."; return false; }
-                if (RankOrder(FindRankLocked(g, actor)) > RankOrder(GuildMemberDto.RankAdmin))
+                if (!(ActorGuildLocked(actor, out errorReason) is GuildSnapshot g)) return false;
+                if (!GuildPermissions.Can(FindRankLocked(g, actor), GuildCapability.SetOpenJoin))
                 { errorReason = "Only an Admin can change join mode."; return false; }
                 if (g.OpenJoin == open) { errorReason = "noop"; return false; }   // already in that mode - no save, no log
                 AuthorityPoint before = AuthorityPointLocked();
@@ -395,6 +413,13 @@ namespace KMHServerAddon.Features.Guilds
                     return false;
                 }
 
+                // Under this lock, which escrow and federation credits also take: an op's marker lives in the vault a disband hands out.
+                if (callerM != null && g.Members.Count == 1 && Global.Treasury.ConnectedTreasuryStore.HasOpenGuildOp(gname))
+                {
+                    errorReason = "Your guild has a vault transfer still settling - leaving now would disband it with that silver in flight. Try again shortly.";
+                    return false;
+                }
+
                 g.Members.RemoveAll(m => string.Equals(m.Username, username, StringComparison.OrdinalIgnoreCase));
                 _userToGuild.Remove(username);
 
@@ -403,6 +428,7 @@ namespace KMHServerAddon.Features.Guilds
                 if (g.Members.Count == 0)
                 {
                     _guilds.Remove(gname); guildDestroyed = true;
+                    _disbanding.Add(gname);
                     // Dropped with the guild, so the commit publishes it dead before the vault is handed back below.
                     _incarnation.Remove(gname);
                     foreach (GuildSnapshot other in _guilds.Values) ForgetNameLocked(other, gname);
@@ -410,14 +436,25 @@ namespace KMHServerAddon.Features.Guilds
 
                 // Commit before the vault moves, or a disband the disk never took leaves the guild its silver already handed out.
                 ok = CommitAuthorityLocked(before);
-                if (!ok) { guildDestroyed = false; errorReason = "The server could not save that - you are still in the guild. Try again shortly."; }
+                if (!ok)
+                {
+                    if (guildDestroyed) _disbanding.Remove(gname);
+                    guildDestroyed = false;
+                    errorReason = "The server could not save that - you are still in the guild. Try again shortly.";
+                }
             }
             if (ok)
             {
-                // Handed back outside the guild lock, so re-creating the name cannot resurrect the vault.
+                // Handed back outside the guild lock; the disbanding mark blocks re-creating the name meanwhile.
                 if (guildDestroyed)
                 {
-                    long moved = Treasury.TreasuryStore.MoveGuildVaultToPersonal(gname, username);
+                    long moved;
+                    try
+                    {
+                        BeforeVaultHandBackForTest?.Invoke(gname);
+                        moved = Treasury.TreasuryStore.MoveGuildVaultToPersonal(gname, username);
+                    }
+                    finally { lock (_lock) _disbanding.Remove(gname); }
                     AfterVaultHandBackForTest?.Invoke(gname);
                     if (moved > 0) Diagnostics.ServerLog.Info($"Guild '{gname}' disbanded - {moved}s vault returned to {username}");
                     int orphaned = Sites.SiteStore.CountGuildSites(gname);
@@ -462,7 +499,7 @@ namespace KMHServerAddon.Features.Guilds
             }
             if (string.Equals(callerUsername, targetUsername, StringComparison.OrdinalIgnoreCase))
             {
-                errorReason = "Cannot transfer Admin to yourself.";
+                errorReason = "Cannot transfer ownership to yourself.";
                 return false;
             }
 
@@ -522,13 +559,12 @@ namespace KMHServerAddon.Features.Guilds
                     actor, "guild", Transactions.KmhTxType.GuildContribution, $"{amount}s to '{guildName}'");
                 tx.Guild = guildName;
                 tx.Validated = tx.Requested;
-                if (!Transactions.KmhTransactionRepository.Add(tx)) return "";
+                // The silver already moved, so the row goes to disk once and finished, never half-way for recovery to read.
                 foreach (Transactions.KmhTxState s in new[]
                 { Transactions.KmhTxState.Validating, Transactions.KmhTxState.Reserved, Transactions.KmhTxState.Approved,
                   Transactions.KmhTxState.Delivered, Transactions.KmhTxState.Confirmed })
                     tx.Advance(s);
-                Transactions.KmhTransactionRepository.Update(tx);
-                return tx.Id;
+                return Transactions.KmhTransactionRepository.Add(tx) ? tx.Id : "";
             }
             catch { return ""; }
         }
@@ -631,18 +667,26 @@ namespace KMHServerAddon.Features.Guilds
 
             lock (_lock)
             {
-                if (!_guilds.TryGetValue(guild, out Dto.GuildSnapshot g) || g?.Members == null || g.Members.Count == 0) return 0;
-                long mine = 0, total = 0; bool member = false;
+                if (!_guilds.TryGetValue(guild, out Dto.GuildSnapshot g) || g?.Members == null) return 0;
+                var contributions = new List<long>(g.Members.Count);
+                int me = -1;
                 foreach (Dto.GuildMemberDto m in g.Members)
                 {
                     if (m == null) continue;
-                    long c = Math.Max(0L, m.SilverContributed);
-                    total += c;
-                    if (string.Equals(m.Username, username, StringComparison.OrdinalIgnoreCase)) { mine = c; member = true; }
+                    if (string.Equals(m.Username, username, StringComparison.OrdinalIgnoreCase)) me = contributions.Count;
+                    contributions.Add(m.SilverContributed);
                 }
-                if (!member) return 0;
-                return total > 0 ? (long)(vault * ((double)mine / total)) : vault / g.Members.Count;
+                return ShareOf(vault, contributions, me);
             }
+        }
+
+        // Contribution-weighted (a negative tally counts as none), even when nobody contributed; shares never exceed the vault.
+        internal static long ShareOf(long vault, IReadOnlyList<long> contributions, int me)
+        {
+            if (vault <= 0 || me < 0 || me >= contributions.Count) return 0;
+            long total = 0;
+            foreach (long c in contributions) total += Math.Max(0L, c);
+            return total > 0 ? (long)(vault * ((double)Math.Max(0L, contributions[me]) / total)) : vault / contributions.Count;
         }
 
         public static string CurrentGuildOf(string username)
@@ -652,6 +696,41 @@ namespace KMHServerAddon.Features.Guilds
             {
                 return _userToGuild.TryGetValue(username, out string g) ? g : null;
             }
+        }
+
+        // One lock pass rather than one guild-lock round trip per known player.
+        internal static List<string> GuildlessAmong(IEnumerable<string> names)
+        {
+            List<string> outList = new List<string>();
+            if (names == null) return outList;
+            lock (_lock)
+                foreach (string u in names)
+                    if (!string.IsNullOrEmpty(u) && !_userToGuild.ContainsKey(u)) outList.Add(u);
+            return outList;
+        }
+
+        internal static GuildVisibility.Reach ReachOf(string caller, IEnumerable<string> posters)
+        {
+            HashSet<string> guilds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, string> posterGuild = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            lock (_lock)
+            {
+                if (!string.IsNullOrEmpty(caller) && _userToGuild.TryGetValue(caller, out string mine) && !string.IsNullOrEmpty(mine))
+                {
+                    guilds.Add(mine);
+                    if (_guilds.TryGetValue(mine, out GuildSnapshot gm) && gm.Relationships != null)
+                        foreach (KeyValuePair<string, string> rel in gm.Relationships)
+                            if (rel.Value == GuildSnapshot.RelationAllied && !string.Equals(rel.Key, mine, StringComparison.OrdinalIgnoreCase)
+                                && _guilds.TryGetValue(rel.Key, out GuildSnapshot other) && other.Relationships != null
+                                && other.Relationships.TryGetValue(mine, out string back) && back == GuildSnapshot.RelationAllied)
+                                guilds.Add(rel.Key);
+                }
+                if (posters != null)
+                    foreach (string p in posters)
+                        if (!string.IsNullOrEmpty(p) && _userToGuild.TryGetValue(p, out string g) && !string.IsNullOrEmpty(g))
+                            posterGuild[p] = g;
+            }
+            return new GuildVisibility.Reach(guilds, posterGuild);
         }
 
         // The guild now holding this name existed no later than its earliest member joined; 0 when that is unknown.
@@ -732,20 +811,6 @@ namespace KMHServerAddon.Features.Guilds
         {
             if (string.IsNullOrEmpty(guildName)) return 0;
             lock (_lock) { return _guilds.TryGetValue(guildName, out GuildSnapshot g) ? g.Perks.SiteMaxWorkersBonus : 0; }
-        }
-
-        // Cached member summary, exactly like SilverContributed - the contribution ledger stays authoritative.
-        public static void AddItemsContributed(string guildName, string actor, long qty)
-        {
-            if (string.IsNullOrEmpty(guildName) || string.IsNullOrEmpty(actor) || qty <= 0) return;
-            lock (_lock)
-            {
-                if (!_guilds.TryGetValue(guildName, out GuildSnapshot g) || g == null) return;
-                GuildMemberDto m = g.Members.Find(x => string.Equals(x.Username, actor, StringComparison.OrdinalIgnoreCase));
-                if (m == null) return;
-                m.ItemsContributed += qty;
-            }
-            SaveToDisk();
         }
 
         // Bounded, or nothing but accepting or declining would ever remove a pending invite.
@@ -887,10 +952,9 @@ namespace KMHServerAddon.Features.Guilds
             lock (_lock)
             {
                 AuthorityPoint before = AuthorityPointLocked();
-                if (!_userToGuild.TryGetValue(actor, out string aGuild)) { reason = "You are not in a guild."; return false; }
-                if (!_userToGuild.TryGetValue(target, out string tGuild)
-                    || !string.Equals(aGuild, tGuild, StringComparison.OrdinalIgnoreCase)) { reason = $"'{target}' is not in your guild."; return false; }
-                if (!_guilds.TryGetValue(aGuild, out GuildSnapshot g)) { reason = "Your guild record is missing."; return false; }
+                if (!(ActorGuildLocked(actor, out reason) is GuildSnapshot g)) return false;
+                if (!_userToGuild.TryGetValue(target, out string tGuild) || !string.Equals(g.Name, tGuild, StringComparison.OrdinalIgnoreCase))
+                { reason = $"'{target}' is not in your guild."; return false; }
 
                 if (!GuildPermissions.CanActOnMember(FindRankLocked(g, actor), FindRankLocked(g, target)))
                 { reason = $"Your rank cannot kick {target}: only a Moderator or above can kick, and only lower ranks."; return false; }
@@ -900,7 +964,7 @@ namespace KMHServerAddon.Features.Guilds
                 // So a later re-invite starts clean.
                 g.PendingInvites?.RemoveAll(u => string.Equals(u, target, StringComparison.OrdinalIgnoreCase));
                 g.InviteMeta?.Remove(target);
-                guildName = aGuild;
+                guildName = g.Name;
                 ok = CommitAuthorityLocked(before);
                 if (!ok) reason = NotSaved;
             }
@@ -1020,9 +1084,8 @@ namespace KMHServerAddon.Features.Guilds
             lock (_lock)
             {
                 ticket = AuthorityTicketLocked();
-                if (!_userToGuild.TryGetValue(actor, out string aGuild) || !_guilds.TryGetValue(aGuild, out GuildSnapshot g))
-                { reason = "You are not in a guild."; return false; }
-                if (RankOrder(FindRankLocked(g, actor)) > RankOrder(GuildMemberDto.RankAdmin))
+                if (!(ActorGuildLocked(actor, out reason) is GuildSnapshot g)) return false;
+                if (!GuildPermissions.Can(FindRankLocked(g, actor), GuildCapability.BuyPerk))
                 { reason = "Only the guild admin can buy perks."; return false; }
 
                 int current = CurrentPerkLevelLocked(g.Perks, perkKey);
@@ -1111,7 +1174,7 @@ namespace KMHServerAddon.Features.Guilds
                 if (!SaveToDisk()) Diagnostics.ServerLog.Warn($"Guild '{p.Guild}': perk '{p.Perk}' was bought but could not be saved yet - boot re-applies it from its purchase record.");
                 return true;
             }
-            string refund = p.Marker + ":refund";
+            string refund = p.Marker + RefundSuffix;
             bool live = GuildIdentity.IsLive(p.Guild, p.Identity);
             bool back = live
                 ? Treasury.TreasuryStore.DepositGuildSilverOnce(p.Guild, refund, p.Cost, p.Actor, note: $"guild perk '{p.Perk}' purchase refund", identity: p.Identity)
@@ -1151,33 +1214,37 @@ namespace KMHServerAddon.Features.Guilds
         internal static int PendingPerkCountForTest { get { lock (_lock) return _pendingPerks.Count; } }
         internal static int PerkLevelForTest(string guild, string perk) { lock (_lock) return _guilds.TryGetValue(guild ?? "", out GuildSnapshot g) ? CurrentPerkLevelLocked(g.Perks, perk) : -1; }
 
-        // Must match the client's Guild Hall perk rows.
-        public static string PerkLabel(string perkKey)
+        // One row per perk, so the key a purchase accepts, its level, its labels and its bump can never disagree.
+        // HallLabel must match the client's Guild Hall perk rows.
+        private sealed class PerkRow
         {
-            switch (perkKey)
-            {
-                case "site_max_workers":     return "Site Max Workers";
-                case "marketplace_tax_cut":  return "Market Tax Cut";
-                case "worker_xp_bonus":      return "Worker XP Bonus";
-                case "custom_site_cost_cut": return "Custom Site Cost";
-                default:                     return perkKey;
-            }
+            public string Key, HallLabel, ChatLabel;
+            public Func<GuildPerksDto, int> Get;
+            public Action<GuildPerksDto, int> Set;
         }
 
-        public static int PerkCostForLevel(int currentLevel) => GuildPerksDto.CostFor(currentLevel);
-
-        // Must accept exactly the keys BumpPerkLocked does; -1 for an unknown key.
-        private static int CurrentPerkLevelLocked(GuildPerksDto p, string perkKey)
+        private static readonly PerkRow[] Perks =
         {
-            switch (perkKey)
-            {
-                case "site_max_workers":    return p.SiteMaxWorkersBonusLevel;
-                case "marketplace_tax_cut": return p.MarketplaceTaxReductionLevel;
-                case "worker_xp_bonus":     return p.WorkerXpBonusLevel;
-                case "custom_site_cost_cut":return p.CustomSiteCostDiscountLevel;
-                default:                    return -1;
-            }
+            new PerkRow { Key = "site_max_workers",     HallLabel = "Site Max Workers", ChatLabel = "Site max workers",
+                          Get = p => p.SiteMaxWorkersBonusLevel,     Set = (p, v) => p.SiteMaxWorkersBonusLevel = v },
+            new PerkRow { Key = "marketplace_tax_cut",  HallLabel = "Market Tax Cut",   ChatLabel = "Marketplace tax cut",
+                          Get = p => p.MarketplaceTaxReductionLevel, Set = (p, v) => p.MarketplaceTaxReductionLevel = v },
+            new PerkRow { Key = "worker_xp_bonus",      HallLabel = "Worker XP Bonus",  ChatLabel = "Worker XP bonus",
+                          Get = p => p.WorkerXpBonusLevel,           Set = (p, v) => p.WorkerXpBonusLevel = v },
+            new PerkRow { Key = "custom_site_cost_cut", HallLabel = "Custom Site Cost", ChatLabel = "Custom site cost cut",
+                          Get = p => p.CustomSiteCostDiscountLevel,  Set = (p, v) => p.CustomSiteCostDiscountLevel = v },
+        };
+
+        private static PerkRow PerkOf(string key)
+        {
+            foreach (PerkRow r in Perks) if (r.Key == key) return r;
+            return null;
         }
+
+        public static string PerkLabel(string perkKey) => PerkOf(perkKey)?.HallLabel ?? perkKey;
+
+        // -1 for an unknown key.
+        private static int CurrentPerkLevelLocked(GuildPerksDto p, string perkKey) => PerkOf(perkKey)?.Get(p) ?? -1;
 
         public static bool DepositToGuild(string actor, int amount, out string errorReason, Economy.EconomyContext ctx = default, string txnId = null)
         {
@@ -1217,7 +1284,7 @@ namespace KMHServerAddon.Features.Guilds
         public static void FinalizeDonation(string actor, string guildName, int amount, string identity)
         {
             if (string.IsNullOrEmpty(actor) || string.IsNullOrEmpty(guildName) || amount <= 0) return;
-            bool exists;
+            bool exists, record = false;
             lock (_lock)
             {
                 exists = _guilds.ContainsKey(guildName) && GuildIdentity.IsLive(guildName, identity ?? "");
@@ -1225,11 +1292,14 @@ namespace KMHServerAddon.Features.Guilds
                 {
                     GuildMemberDto m = g.Members.Find(x => string.Equals(x.Username, actor, StringComparison.OrdinalIgnoreCase));
                     if (m != null) m.SilverContributed += amount;   // cached summary; the ledger below is authoritative
-
-                    // Audit only: the donation already committed above.
-                    string txId = RecordCompletedDonationTx(actor, guildName, amount);
-                    Contributions.KmhGuildContributionLedger.RecordSilver(guildName, actor, amount, txId);
+                    record = true;
                 }
+            }
+            // Audit only, after the lock: each write is a durable save every guild would wait on.
+            if (record)
+            {
+                string txId = RecordCompletedDonationTx(actor, guildName, amount);
+                Contributions.KmhGuildContributionLedger.RecordSilver(guildName, actor, amount, txId);
             }
             if (!exists)
             {
@@ -1276,8 +1346,8 @@ namespace KMHServerAddon.Features.Guilds
             lock (_lock)
             {
                 ticket = AuthorityTicketLocked();
-                if (!_userToGuild.TryGetValue(actor, out guildName)) { errorReason = "You are not in a guild."; return false; }
-                if (!_guilds.TryGetValue(guildName, out GuildSnapshot g)) { errorReason = "Your guild record is missing."; return false; }
+                if (!(ActorGuildLocked(actor, out errorReason) is GuildSnapshot g)) return false;
+                guildName = g.Name;
                 GuildMemberDto m = g.Members.Find(x => string.Equals(x.Username, actor, StringComparison.OrdinalIgnoreCase));
                 if (m == null) { errorReason = "Member record not found."; return false; }
 
@@ -1345,6 +1415,7 @@ namespace KMHServerAddon.Features.Guilds
             bool byPayload = !string.IsNullOrEmpty(fingerprint);
             if (string.IsNullOrEmpty(actor)) { reason = "Caller username is empty."; return ItemWithdrawOutcome.Refused; }
             if (qty <= 0) { reason = "Quantity must be positive."; return ItemWithdrawOutcome.Refused; }
+            qty = Treasury.TreasuryHandler.CappedItemQty(qty);
             if (!byPayload && string.IsNullOrEmpty(itemKey)) { reason = "That names no item."; return ItemWithdrawOutcome.Refused; }
             if (VaultDisabled(out reason)) return ItemWithdrawOutcome.Refused;
             if (!Economy.EconomyAccess.CheckAccess(actor, isWithdraw: true, isGuild: true, isItem: true, ctx, out reason))
@@ -1357,8 +1428,8 @@ namespace KMHServerAddon.Features.Guilds
             lock (_lock)
             {
                 ticket = AuthorityTicketLocked();
-                if (!_userToGuild.TryGetValue(actor, out guildName) || !_guilds.TryGetValue(guildName, out GuildSnapshot g))
-                { reason = "You are not in a guild."; return ItemWithdrawOutcome.Refused; }
+                if (!(ActorGuildLocked(actor, out reason) is GuildSnapshot g)) return ItemWithdrawOutcome.Refused;
+                guildName = g.Name;
                 GuildMemberDto m = g.Members.Find(x => string.Equals(x.Username, actor, StringComparison.OrdinalIgnoreCase));
                 if (m == null) { reason = "Member record not found."; return ItemWithdrawOutcome.Refused; }
                 int cap = DailyCapFor(g.Settings, m.Rank);
@@ -1380,7 +1451,7 @@ namespace KMHServerAddon.Features.Guilds
                     if (Treasury.TreasuryStore.GuildItemCount(guildName, itemKey) < qty)
                     { reason = "The guild vault doesn't hold that many."; return ItemWithdrawOutcome.Refused; }
                     legs = new Dictionary<string, int>(StringComparer.Ordinal) { { itemKey, qty } };
-                    value = UnitValue(itemKey.Split('|')[0]) * qty;
+                    value = UnitValue(itemKey) * qty;
                 }
 
                 if (cap > 0)
@@ -1462,6 +1533,9 @@ namespace KMHServerAddon.Features.Guilds
         // At least one silver a unit, so goods the catalog has no price for still count against a capped rank.
         private static long UnitValue(string defName) => Math.Max(1L, Items.KmhItemSafety.GetTrustedMarketValue(defName ?? ""));
 
+        // A take's marker plus this marks its return, so the refund of one take can be paid once whichever path pays it.
+        internal const string RefundSuffix = ":refund";
+
         // Same authority, cap and mid-flight membership check as WithdrawFromGuild, or routing via Global makes the cap
         // advisory; idempotent on the marker, so a retry after a crash takes it once.
         public static bool EscrowForFederation(string actor, int amount, string marker, out string guildName,
@@ -1478,8 +1552,8 @@ namespace KMHServerAddon.Features.Guilds
             lock (_lock)
             {
                 ticket = AuthorityTicketLocked();
-                if (!_userToGuild.TryGetValue(actor, out guildName)) { errorReason = "You are not in a guild."; return false; }
-                if (!_guilds.TryGetValue(guildName, out GuildSnapshot g)) { errorReason = "Your guild record is missing."; return false; }
+                if (!(ActorGuildLocked(actor, out errorReason) is GuildSnapshot g)) return false;
+                guildName = g.Name;
                 GuildMemberDto m = g.Members.Find(x => string.Equals(x.Username, actor, StringComparison.OrdinalIgnoreCase));
                 if (m == null) { errorReason = "Member record not found."; return false; }
                 identity = GuildIdentity.Of(guildName) ?? "";
@@ -1519,7 +1593,8 @@ namespace KMHServerAddon.Features.Guilds
             {
                 if (reservedTally) ReleaseWithdrawTally(guildName, actor, amount, reservedDayStart);
                 Treasury.TreasuryStore.ReturnGuildSilver(guildName, amount, actor,
-                                                         $"connected escrow by {actor} - membership changed mid-operation");
+                                                         $"connected escrow by {actor} - membership changed mid-operation",
+                                                         marker + RefundSuffix, identity);
                 errorReason = "Your guild membership changed while that was processing - nothing was taken.";
                 return false;
             }
@@ -1528,7 +1603,8 @@ namespace KMHServerAddon.Features.Guilds
             {
                 if (reservedTally) ReleaseWithdrawTally(guildName, actor, amount, reservedDayStart);
                 Treasury.TreasuryStore.ReturnGuildSilver(guildName, amount, actor,
-                                                         $"connected escrow by {actor} could not be recorded");
+                                                         $"connected escrow by {actor} could not be recorded",
+                                                         marker + RefundSuffix, identity);
                 errorReason = "The server couldn't record that - the vault was untouched. Try again shortly.";
                 return false;
             }
@@ -1537,14 +1613,14 @@ namespace KMHServerAddon.Features.Guilds
         }
 
         // Idempotent on its own marker, so a retried refund of an abandoned federated operation cannot pay twice.
-        public static bool RefundFederationEscrow(string guildName, int amount, string actor, string marker)
+        public static bool RefundFederationEscrow(string guildName, int amount, string actor, string marker, long escrowedUtcTicks)
         {
             if (string.IsNullOrEmpty(guildName) || amount <= 0) return false;
             bool replay = !string.IsNullOrEmpty(marker) && Treasury.TreasuryStore.KnowsGuildTxnMarker(guildName, marker);
             bool ok = Treasury.TreasuryStore.DepositGuildSilverOnce(guildName, marker, amount, actor,
                                                                      note: $"connected treasury refund for {actor}");
-            // The escrow counted against the officer's daily cap; returning it gives that back, once.
-            if (ok && !replay) ReleaseWithdrawTally(guildName, actor, amount, DateTime.UtcNow.Date.Ticks);
+            // The escrow counted against the cap of the day it was taken; returning it gives that day's back, once.
+            if (ok && !replay) ReleaseWithdrawTally(guildName, actor, amount, new DateTime(escrowedUtcTicks, DateTimeKind.Utc).Date.Ticks);
             if (ok) RaiseChanged(guildName, "treasury", actor);
             return ok;
         }
@@ -1577,8 +1653,7 @@ namespace KMHServerAddon.Features.Guilds
             if (string.IsNullOrEmpty(actor)) { reason = "Caller username is empty."; return false; }
             lock (_lock)
             {
-                if (!_userToGuild.TryGetValue(actor, out string gname)) { reason = "You are not in a guild."; return false; }
-                if (!_guilds.TryGetValue(gname, out GuildSnapshot g)) { reason = "Your guild record is missing."; return false; }
+                if (!(ActorGuildLocked(actor, out reason) is GuildSnapshot g)) return false;
                 if (DailyCapFor(g.Settings, FindRankLocked(g, actor)) == 0) { reason = RankCannotMoveSilver; return false; }
             }
             return true;
@@ -1597,8 +1672,8 @@ namespace KMHServerAddon.Features.Guilds
             if (string.IsNullOrEmpty(actor)) { code = "player.unknown"; reason = "Caller username is empty."; return false; }
             lock (_lock)
             {
-                if (!_userToGuild.TryGetValue(actor, out string gname)) { code = "guild.none"; reason = "You are not in a guild."; return false; }
-                if (!_guilds.TryGetValue(gname, out GuildSnapshot g)) { code = "guild.missing"; reason = "Your guild record is missing."; return false; }
+                if (!(ActorGuildLocked(actor, out reason) is GuildSnapshot g))
+                { code = _userToGuild.ContainsKey(actor) ? "guild.missing" : "guild.none"; return false; }
                 if (!GuildPermissions.Can(FindRankLocked(g, actor), lead ? GuildCapability.Disband : GuildCapability.SaveSettings))
                 {
                     code   = lead ? "rank.lead" : "rank.manage";
@@ -1619,20 +1694,14 @@ namespace KMHServerAddon.Features.Guilds
             lock (_lock)
             {
                 if (!_guilds.TryGetValue(guildName, out GuildSnapshot g)) return lines;
-                AppendPerkLine(lines, "site_max_workers",     "Site max workers",      g.Perks.SiteMaxWorkersBonusLevel);
-                AppendPerkLine(lines, "marketplace_tax_cut",  "Marketplace tax cut",   g.Perks.MarketplaceTaxReductionLevel);
-                AppendPerkLine(lines, "worker_xp_bonus",      "Worker XP bonus",       g.Perks.WorkerXpBonusLevel);
-                AppendPerkLine(lines, "custom_site_cost_cut", "Custom site cost cut",  g.Perks.CustomSiteCostDiscountLevel);
+                foreach (PerkRow r in Perks)
+                {
+                    int level = r.Get(g.Perks);
+                    string next = level >= GuildPerksDto.MaxLevel ? "MAX" : $"next {GuildPerksDto.CostFor(level)}s";
+                    lines.Add($"  {r.Key}  ({r.ChatLabel})  lvl {level}/{GuildPerksDto.MaxLevel}  [{next}]");
+                }
             }
             return lines;
-        }
-
-        private static void AppendPerkLine(List<string> lines, string key, string label, int level)
-        {
-            string next = level >= GuildPerksDto.MaxLevel
-                ? "MAX"
-                : $"next {PerkCostForLevel(level)}s";
-            lines.Add($"  {key}  ({label})  lvl {level}/{GuildPerksDto.MaxLevel}  [{next}]");
         }
 
         public static bool SetMotd(string actor, string motd) => SetMotd(actor, motd, out _);
@@ -1644,9 +1713,8 @@ namespace KMHServerAddon.Features.Guilds
             bool ok = false;
             lock (_lock)
             {
-                if (!_userToGuild.TryGetValue(actor, out string aGuild)) { reason = "You are not in a guild."; return false; }
-                if (!_guilds.TryGetValue(aGuild, out GuildSnapshot g)) { reason = "Your guild record is missing."; return false; }
-                if (RankOrder(FindRankLocked(g, actor)) > RankOrder(GuildMemberDto.RankAdmin))
+                if (!(ActorGuildLocked(actor, out reason) is GuildSnapshot g)) return false;
+                if (!GuildPermissions.Can(FindRankLocked(g, actor), GuildCapability.SetMotd))
                 { reason = "Only a guild Admin or the Owner can change the message of the day."; return false; }
                 AuthorityPoint before = AuthorityPointLocked();
                 g.Motd = Util.KmhSafe.Cap(motd ?? "", MaxMotdLength);
@@ -1673,10 +1741,9 @@ namespace KMHServerAddon.Features.Guilds
             bool ok = false;
             lock (_lock)
             {
-                if (!_userToGuild.TryGetValue(actor, out string aGuild)) { reason = "You are not in a guild."; return false; }
-                if (!_guilds.TryGetValue(aGuild, out GuildSnapshot g)) { reason = "Your guild record is missing."; return false; }
+                if (!(ActorGuildLocked(actor, out reason) is GuildSnapshot g)) return false;
                 string rank = FindRankLocked(g, actor);
-                if (RankOrder(rank) > RankOrder(GuildMemberDto.RankAdmin)) { reason = "Only a guild Admin or the Owner can change guild settings."; return false; }
+                if (!GuildPermissions.Can(rank, GuildCapability.SaveSettings)) { reason = "Only a guild Admin or the Owner can change guild settings."; return false; }
                 // The admin cap binds the admins, so only the owner moves it.
                 settings = settings.ShallowClone();
                 if (rank != GuildMemberDto.RankOwner)
@@ -1743,8 +1810,7 @@ namespace KMHServerAddon.Features.Guilds
             bool ok = false;
             lock (_lock)
             {
-                if (!_userToGuild.TryGetValue(actor, out string aGuild)) { reason = "You are not in a guild."; return false; }
-                if (!_guilds.TryGetValue(aGuild, out GuildSnapshot g)) { reason = "Your guild record is missing."; return false; }
+                if (!(ActorGuildLocked(actor, out reason) is GuildSnapshot g)) return false;
                 if (!GuildPermissions.Can(FindRankLocked(g, actor), GuildCapability.SetRelationship))
                 { reason = "Only a guild Admin or the Owner can change diplomacy."; return false; }
                 GuildSnapshot og = _guilds.TryGetValue(otherGuild.Trim(), out GuildSnapshot found) ? found : null;
@@ -1826,15 +1892,16 @@ namespace KMHServerAddon.Features.Guilds
             lock (_lock)
             {
                 AuthorityPoint before = AuthorityPointLocked();
-                if (!_userToGuild.TryGetValue(actor,  out string aGuild)) { reason = "You are not in a guild."; return false; }
-                if (!_userToGuild.TryGetValue(target, out string tGuild)
-                    || !string.Equals(aGuild, tGuild, StringComparison.OrdinalIgnoreCase)) { reason = $"'{target}' is not in your guild."; return false; }
-                if (!_guilds.TryGetValue(aGuild, out GuildSnapshot g)) { reason = "Your guild record is missing."; return false; }
+                if (!(ActorGuildLocked(actor, out reason) is GuildSnapshot g)) return false;
+                if (!_userToGuild.TryGetValue(target, out string tGuild) || !string.Equals(g.Name, tGuild, StringComparison.OrdinalIgnoreCase))
+                { reason = $"'{target}' is not in your guild."; return false; }
 
-                int actorOrder  = RankOrder(FindRankLocked(g, actor));
-                int targetOrder = RankOrder(FindRankLocked(g, target));
-                if (actorOrder  > RankOrder(GuildMemberDto.RankModerator)) { reason = $"Only a Moderator or above can {verb} members."; return false; }
-                if (targetOrder <= actorOrder) { reason = $"You can only {verb} members ranked below you."; return false; }
+                string actorRank = FindRankLocked(g, actor), targetRank = FindRankLocked(g, target);
+                int actorOrder  = RankOrder(actorRank);
+                int targetOrder = RankOrder(targetRank);
+                // Split from CanActOnMember only to say which half refused.
+                if (!GuildPermissions.Can(actorRank, GuildCapability.ManageMembers)) { reason = $"Only a Moderator or above can {verb} members."; return false; }
+                if (!GuildPermissions.CanActOnMember(actorRank, targetRank)) { reason = $"You can only {verb} members ranked below you."; return false; }
 
                 GuildMemberDto m = g.Members.Find(x => string.Equals(x.Username, target, StringComparison.OrdinalIgnoreCase));
                 if (m == null) { reason = "Member record not found."; return false; }
@@ -1851,7 +1918,7 @@ namespace KMHServerAddon.Features.Guilds
                     if (newOrder > RankOrder(GuildMemberDto.RankMember)) { reason = $"{target} is already a Member - there is no lower rank."; return false; }
                     m.Rank = RankFromOrder(newOrder);
                 }
-                guildName = aGuild;
+                guildName = g.Name;
                 ok = CommitAuthorityLocked(before);
                 if (!ok) reason = NotSaved;
             }
@@ -1861,23 +1928,10 @@ namespace KMHServerAddon.Features.Guilds
 
         private static bool BumpPerkLocked(GuildPerksDto p, string key)
         {
-            switch (key)
-            {
-                case "site_max_workers":
-                    if (p.SiteMaxWorkersBonusLevel >= GuildPerksDto.MaxLevel) return false;
-                    p.SiteMaxWorkersBonusLevel += 1;  return true;
-                case "marketplace_tax_cut":
-                    if (p.MarketplaceTaxReductionLevel >= GuildPerksDto.MaxLevel) return false;
-                    p.MarketplaceTaxReductionLevel += 1; return true;
-                case "worker_xp_bonus":
-                    if (p.WorkerXpBonusLevel >= GuildPerksDto.MaxLevel) return false;
-                    p.WorkerXpBonusLevel += 1; return true;
-                case "custom_site_cost_cut":
-                    if (p.CustomSiteCostDiscountLevel >= GuildPerksDto.MaxLevel) return false;
-                    p.CustomSiteCostDiscountLevel += 1; return true;
-                default:
-                    return false;
-            }
+            PerkRow r = PerkOf(key);
+            if (r == null || r.Get(p) >= GuildPerksDto.MaxLevel) return false;
+            r.Set(p, r.Get(p) + 1);
+            return true;
         }
 
         // Caller holds _lock. Reserved with the check, or two concurrent withdraws could both pass the daily cap.
@@ -1937,6 +1991,15 @@ namespace KMHServerAddon.Features.Guilds
                 case GuildMemberDto.RankOfficer:   return s.OfficerDailyWithdrawCap;
                 default:                           return s.MemberDailyWithdrawCap;
             }
+        }
+
+        // The actor's guild, or the one refusal every actor path gives.
+        private static GuildSnapshot ActorGuildLocked(string actor, out string why)
+        {
+            GuildSnapshot g = null;
+            why = actor == null || !_userToGuild.TryGetValue(actor, out string name) ? "You are not in a guild."
+                : !_guilds.TryGetValue(name, out g) ? "Your guild record is missing." : null;
+            return g;
         }
 
         private static string FindRankLocked(GuildSnapshot g, string username)
@@ -2009,6 +2072,7 @@ namespace KMHServerAddon.Features.Guilds
                     _pendingPerks.Clear();
                     if (state.PendingPerks != null)
                         foreach (PendingPerk pp in state.PendingPerks) if (!string.IsNullOrEmpty(pp?.Marker)) _pendingPerks[pp.Marker] = pp;
+                    SeedTally(state.WithdrawTally, DateTime.UtcNow.Date.Ticks, _withdrawTally);
                     // A guild from before ids existed keeps a stable one derived from its name until it disbands.
                     if (state.Incarnations != null)
                         foreach (KeyValuePair<string, string> kv in state.Incarnations)
@@ -2027,17 +2091,11 @@ namespace KMHServerAddon.Features.Guilds
                                                          + $"Members: {string.Join(", ", who)}. It is dropped on the next save.");
                                 continue;
                             }
-                            _guilds[g.Name] = g;
+                            _guilds[g.Name] = KmhLoadRepair.Defaults(g);
                             RepairOwnerLocked(g);   // pre-owner-era guilds: promote the first admin/founder to Owner
                             // Rebuilt rather than persisted separately, so the two views cannot disagree after a load.
-                            if (g.Members != null)
-                            {
-                                foreach (GuildMemberDto m in g.Members)
-                                {
-                                    if (string.IsNullOrEmpty(m?.Username)) continue;
-                                    _userToGuild[m.Username] = g.Name;
-                                }
-                            }
+                            foreach (GuildMemberDto m in g.Members)
+                                if (!string.IsNullOrEmpty(m.Username)) _userToGuild[m.Username] = g.Name;
                         }
                     }
                     PublishIdentityLocked();
@@ -2057,6 +2115,7 @@ namespace KMHServerAddon.Features.Guilds
                 foreach (string name in _guilds.Keys)
                     if (_incarnation.TryGetValue(name, out string id)) state.Incarnations[name] = id;
                 state.PendingPerks = new List<PendingPerk>(_pendingPerks.Values);
+                state.WithdrawTally = TallyToSave(_withdrawTally, DateTime.UtcNow.Date.Ticks);
                 seq = JsonFileStore.NextSequence();
             }
             return JsonFileStore.Save(KmhDataPaths.GuildsFile, state, seq);
@@ -2108,6 +2167,28 @@ namespace KMHServerAddon.Features.Guilds
             public Dictionary<string, string> Incarnations { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             // Absent in older files, which had no perk purchase in flight.
             public List<PendingPerk> PendingPerks { get; set; } = new List<PendingPerk>();
+            // Today's withdraw tally by guild+user: Leave drops the member-row mirror, so a rejoin would reset the cap.
+            // Absent in older files, which fall back to the mirror.
+            public Dictionary<string, long[]> WithdrawTally { get; set; } = new Dictionary<string, long[]>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        internal static Dictionary<string, long[]> TallyToSave(IEnumerable<KeyValuePair<string, (long DayStartUtc, long Withdrawn)>> tally, long today)
+        {
+            var outp = new Dictionary<string, long[]>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, (long DayStartUtc, long Withdrawn)> kv in tally)
+                if (kv.Value.DayStartUtc == today && kv.Value.Withdrawn > 0) outp[kv.Key] = new[] { kv.Value.DayStartUtc, kv.Value.Withdrawn };
+            return outp;
+        }
+
+        internal static void SeedTally(Dictionary<string, long[]> saved, long today, Dictionary<string, (long DayStartUtc, long Withdrawn)> into)
+        {
+            if (saved == null) return;
+            foreach (KeyValuePair<string, long[]> kv in saved)
+            {
+                if (string.IsNullOrEmpty(kv.Key) || kv.Value == null || kv.Value.Length < 2 || kv.Value[0] != today) continue;
+                if (into.TryGetValue(kv.Key, out (long DayStartUtc, long Withdrawn) have) && have.DayStartUtc == today && have.Withdrawn >= kv.Value[1]) continue;
+                into[kv.Key] = (today, Math.Max(0, kv.Value[1]));
+            }
         }
     }
 }

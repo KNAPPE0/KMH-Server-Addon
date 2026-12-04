@@ -75,6 +75,14 @@ namespace KMHServerAddon.Features.Discord
             _client = null;
             if (old != null)
             {
+                // Detached first: while it logs out in the background it would otherwise relay beside the new client.
+                old.MessageReceived      -= OnMessage;
+                old.MessageDeleted       -= OnMessageDeleted;
+                old.MessageUpdated       -= OnMessageUpdated;
+                old.ButtonExecuted       -= OnButton;
+                old.SlashCommandExecuted -= DiscordDirectSlash.HandleAsync;
+                old.Ready                -= OnReady;
+                old.Disconnected         -= DiscordHealth.OnDisconnected;
                 Task.Run(async () =>
                 {
                     try { await old.LogoutAsync().ConfigureAwait(false); } catch { /* best effort */ }
@@ -94,7 +102,7 @@ namespace KMHServerAddon.Features.Discord
             => _config?.IsEnabled == true
             && (_config.CoordinatorMode ? DiscordCoordinatorLink.Active : _client?.ConnectionState == ConnectionState.Connected);
 
-        // The coordinator wire returns no message ids, so nothing posted through it can be edited later.
+        // Live boards edit images in place, and the coordinator wire carries no files.
         internal static bool CanEdit => _config?.IsEnabled == true && !_config.CoordinatorMode;
 
         private static long _sendFailures;
@@ -128,6 +136,7 @@ namespace KMHServerAddon.Features.Discord
             try
             {
                 _config = DiscordConfig.LoadOrDefault();
+                DiscordHealth.OnStart();
                 foreach (string named in DiscordConfig.NamedRoleEntries(_config.Roles))
                     ServerLog.Warn($"Discord: role \"{named}\" in DiscordConfig.json Roles is a name, not an id - it is ignored. "
                                  + "Copy the role's id (Developer Mode, right-click the role) instead.");
@@ -169,6 +178,7 @@ namespace KMHServerAddon.Features.Discord
                 _client.MessageUpdated     += OnMessageUpdated;
                 _client.ButtonExecuted     += OnButton;
                 _client.SlashCommandExecuted += DiscordDirectSlash.HandleAsync;
+                _client.Disconnected       += DiscordHealth.OnDisconnected;
 
                 // Fire-and-forget, so a Discord outage never stops the server from starting.
                 Task.Run(async () =>
@@ -202,9 +212,7 @@ namespace KMHServerAddon.Features.Discord
                     else                       ServerLog.Error(line);
                     break;
                 case LogSeverity.Warning:
-                    // Discord.Net's "Serializer Error" carries the payload it could not read only in the exception.
-                    ServerLog.Warn(msg.Exception == null ? line
-                        : line + " (" + Util.KmhSafe.Cap(msg.Exception.GetType().Name + ": " + (msg.Exception.InnerException ?? msg.Exception).Message.Replace('\n', ' ').Replace('\r', ' '), 240) + ")");
+                    ServerLog.Warn(WarningLine(line, msg));
                     break;
                 case LogSeverity.Info:
                     ServerLog.Info(line);
@@ -216,16 +224,41 @@ namespace KMHServerAddon.Features.Discord
             return Task.CompletedTask;
         }
 
+        // Discord.Net reports a serializer error as the bare exception, so the Discord.Net frame that threw names what it could not read.
+        internal static string WarningLine(string line, LogMessage msg)
+        {
+            Exception ex = msg.Exception;
+            if (ex == null) return line;
+            Exception cause = ex.InnerException ?? ex;
+            string at = msg.Message == "Serializer Error" ? DiscordFrame(cause) ?? DiscordFrame(ex) : null;
+            return line + " (" + Util.KmhSafe.Cap(ex.GetType().Name + ": " + cause.Message.Replace('\n', ' ').Replace('\r', ' '), 240)
+                 + (at == null ? "" : " in " + at) + ")";
+        }
+
+        private static string DiscordFrame(Exception ex)
+        {
+            foreach (System.Diagnostics.StackFrame f in new System.Diagnostics.StackTrace(ex, false).GetFrames())
+            {
+                System.Reflection.MethodBase m = f.GetMethod();
+                if (m?.DeclaringType?.Namespace?.StartsWith("Discord", StringComparison.Ordinal) == true)
+                    return m.DeclaringType.Name + "." + m.Name;
+            }
+            return null;
+        }
+
         private static Task OnReady()
         {
             string who = _client?.CurrentUser?.Username ?? "?";
             ulong  id  = _client?.CurrentUser?.Id ?? 0;
             ServerLog.Info($"Discord: connected as {who} (id {id})");
+            DiscordHealth.OnReady(_client);
 
             // Ready re-fires on reconnect, so the previous updater is cancelled to keep one per session.
             try { _presenceCts?.Cancel(); } catch { }
-            _presenceCts = new CancellationTokenSource();
-            Task.Run(() => PresenceLoop(_presenceCts.Token));
+            // Captured: a Reload nulls the field, and the loop must still get the token it was started with.
+            var presence = new CancellationTokenSource();
+            _presenceCts = presence;
+            Task.Run(() => PresenceLoop(presence.Token));
 
             // Registered here because the guild cache is only populated once Ready fires.
             if (_config?.Bot?.UseSlashCommands == true)
@@ -434,13 +467,17 @@ namespace KMHServerAddon.Features.Discord
             {
                 if (hasFiles) Once("coordinator-files", "Discord: coordinator mode carries no files, so images are sent as their text line only.");
                 if (prevMessageId == 0 && !postIfMissing) return 0;
-                DiscordCoordinatorLink.Enqueue(new KmhDiscordOutbound
+                KmhDiscordOutbound op = new KmhDiscordOutbound
                 {
                     Op = prevMessageId == 0 ? KmhDiscordOp.Post : KmhDiscordOp.Edit,
                     ChannelRole = DiscordCoordinatorLink.RoleForChannel(channelId),
                     MessageId = prevMessageId,
                     Content = DiscordText.NoMentions(content),
-                });
+                };
+                // The new id comes back once the coordinator posts; a link that is down keeps the id it had.
+                Task<ulong> answered = DiscordCoordinatorLink.EnqueueForId(op);
+                if (await Task.WhenAny(answered, Task.Delay(TimeSpan.FromSeconds(20))).ConfigureAwait(false) == answered) return answered.Result;
+                DiscordCoordinatorLink.ForgetId(op);
                 return prevMessageId;
             }
             if (_client == null) return 0;
@@ -457,29 +494,9 @@ namespace KMHServerAddon.Features.Discord
 
                 if (prevMessageId != 0)
                 {
-                    try
-                    {
-                        IMessage prev = await channel.GetMessageAsync(prevMessageId).ConfigureAwait(false);
-                        if (prev is IUserMessage own && own.Author?.Id == _client.CurrentUser?.Id)
-                        {
-                            attach = hasFiles ? Attachments(files) : null;
-                            await own.ModifyAsync(p =>
-                            {
-                                p.Content = content;
-                                p.Embeds = Array.Empty<Embed>();
-                                p.AllowedMentions = AllowedMentions.None;
-                                if (attach != null) p.Attachments = attach;
-                            }).ConfigureAwait(false);
-                            return prevMessageId;
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        // A manually deleted message lands here, and so does a refused edit.
-                        ServerLog.Verbose($"Discord: edit of {prevMessageId} failed: {ex.Message}");
-                    }
-                    finally { Dispose(attach); attach = null; }
-                    if (!postIfMissing) return 0;
+                    ulong kept = await EditInPlaceAsync(() => channel.GetMessageAsync(prevMessageId), prevMessageId, _client.CurrentUser?.Id,
+                                                        content, files, postIfMissing).ConfigureAwait(false);
+                    if (kept != 0 || !postIfMissing) return kept;
                 }
 
                 IUserMessage posted;
@@ -500,19 +517,39 @@ namespace KMHServerAddon.Features.Discord
             finally { Dispose(attach); }
         }
 
-        private static List<FileAttachment> Attachments(IReadOnlyList<(string Name, byte[] Bytes)> files)
+        // 0 when Discord says the message is gone or not ours. Any other failure keeps it for an edit-only caller, as
+        // coordinator mode does, or one outage orphans a showcase for good; a posting caller gets 0 and posts anew.
+        internal static async Task<ulong> EditInPlaceAsync(Func<Task<IMessage>> lookup, ulong messageId, ulong? selfId, string content,
+                                                          IReadOnlyList<(string Name, byte[] Bytes)> files, bool postIfMissing)
         {
-            var list = new List<FileAttachment>();
-            foreach ((string name, byte[] bytes) in files)
-                if (bytes != null && bytes.Length > 0) list.Add(new FileAttachment(new System.IO.MemoryStream(bytes), name));
-            return list;
+            List<FileAttachment> attach = null;
+            try
+            {
+                IMessage prev = await lookup().ConfigureAwait(false);
+                if (!(prev is IUserMessage own) || own.Author?.Id != selfId) return 0;
+                attach = files != null && files.Count > 0 ? Attachments(files) : null;
+                await own.ModifyAsync(p =>
+                {
+                    p.Content = content;
+                    p.Embeds = Array.Empty<Embed>();
+                    p.AllowedMentions = AllowedMentions.None;
+                    if (attach != null) p.Attachments = attach;
+                }).ConfigureAwait(false);
+                return messageId;
+            }
+            catch (Exception ex)
+            {
+                // A refused edit lands here, and so does a message deleted since it was looked up.
+                ServerLog.Verbose($"Discord: edit of {messageId} failed: {ex.Message}");
+                bool gone = ex is global::Discord.Net.HttpException h && h.HttpCode == System.Net.HttpStatusCode.NotFound;
+                return gone || postIfMissing ? 0 : messageId;
+            }
+            finally { Dispose(attach); }
         }
 
-        private static void Dispose(List<FileAttachment> files)
-        {
-            if (files == null) return;
-            foreach (FileAttachment f in files) { try { f.Dispose(); } catch { /* already closed */ } }
-        }
+        private static List<FileAttachment> Attachments(IReadOnlyList<(string Name, byte[] Bytes)> files) => KmhInteractionResponder.Attachments(files);
+
+        private static void Dispose(List<FileAttachment> files) => KmhInteractionResponder.DisposeAll(files);
 
         internal static async Task<bool> DeleteMessageAsync(ulong channelId, ulong messageId)
         {
@@ -763,7 +800,8 @@ namespace KMHServerAddon.Features.Discord
                 {
                     Id        = message.Author?.Id ?? 0,
                     Username  = message.Author?.Username ?? "",
-                    Display   = ResolveDisplay(message.Author),
+                    Discriminator = message.Author?.Discriminator ?? "",
+                    Display   = KmhSlashTree.Display(message.Author),
                     IsBot     = message.Author?.IsBot ?? false,
                     IsWebhook = message.Author?.IsWebhook ?? false,
                 },
@@ -823,7 +861,7 @@ namespace KMHServerAddon.Features.Discord
                 GuildId = ev.GuildId,
                 Author = new KmhDiscordUser
                 {
-                    Id = ev.AuthorId, Username = ev.AuthorName, Display = ev.AuthorDisplay,
+                    Id = ev.AuthorId, Username = ev.AuthorName, Discriminator = ev.AuthorDiscriminator, Display = ev.AuthorDisplay,
                     IsBot = ev.AuthorIsBot, IsWebhook = ev.AuthorIsWebhook,
                 },
                 Channel = new KmhDiscordChannel(ev.ChannelId, ev.IsDirectMessage, SendViaCoordinator),
@@ -834,8 +872,7 @@ namespace KMHServerAddon.Features.Discord
         }
 
         // KmhDiscordChannel has already turned any card into text, so nothing here carries an embed.
-        private static Task SendViaCoordinator(ulong channelId, string text, KmhEmbedSpec[] specs,
-                                               KmhComponentSpec components)
+        private static Task SendViaCoordinator(ulong channelId, string text, KmhComponentSpec components)
         {
             DiscordCoordinatorLink.Enqueue(new KmhDiscordOutbound
             {
@@ -860,7 +897,7 @@ namespace KMHServerAddon.Features.Discord
                 {
                     Id       = c.User?.Id ?? 0,
                     Username = c.User?.Username ?? "",
-                    Display  = ResolveDisplay(c.User),
+                    Display  = KmhSlashTree.Display(c.User),
                 },
                 Responder         = (text, eph) => c.HasResponded ? c.FollowupAsync(text, ephemeral: eph, allowedMentions: AllowedMentions.None)
                                                                   : c.RespondAsync(text, ephemeral: eph, allowedMentions: AllowedMentions.None),
@@ -868,8 +905,7 @@ namespace KMHServerAddon.Features.Discord
                 FollowupResponder = (text, eph) => c.FollowupAsync(text, ephemeral: eph, allowedMentions: AllowedMentions.None),
             };
 
-        private static async Task SendViaGateway(ulong channelId, string text, KmhEmbedSpec[] specs,
-                                                 KmhComponentSpec components)
+        private static async Task SendViaGateway(ulong channelId, string text, KmhComponentSpec components)
         {
             if (_client?.GetChannel(channelId) is IMessageChannel ch)
                 await ch.SendMessageAsync(text == null ? null : Redact(text), allowedMentions: AllowedMentions.None,
@@ -887,6 +923,13 @@ namespace KMHServerAddon.Features.Discord
             finally { Dispose(attach); }
         }
 
+        // In coordinator mode there is no local client; the coordinator named its bot when this server registered.
+        private static ulong SelfId => _client?.CurrentUser?.Id ?? DiscordCoordinatorLink.BotUserId;
+
+        // A banned account's linked Discord user is out of every chat, not only Colony Nexus's.
+        internal static bool RelaysFrom(ulong discordUserId)
+            => !DiscordIdentity.AnyLinkedAccountBanned(discordUserId);
+
         private static async Task HandleMessageAsync(KmhDiscordMessage message)
         {
             try
@@ -894,7 +937,7 @@ namespace KMHServerAddon.Features.Discord
                 if (message == null)                 return;
                 if (message.Author == null)          return;
                 // This bot is always skipped; other bots are an owner's choice because their posts often matter.
-                ulong meId = _client?.CurrentUser?.Id ?? 0;
+                ulong meId = SelfId;
                 bool fromBot = message.Author.IsBot || message.Author.IsWebhook;
                 if (fromBot)
                 {
@@ -918,10 +961,9 @@ namespace KMHServerAddon.Features.Discord
                 bool mentionedMe = false;
                 if (_config.RequireMentionForCommands)
                 {
-                    ulong myId = _client?.CurrentUser?.Id ?? 0;
-                    if (myId != 0)
+                    if (meId != 0)
                     {
-                        string mA = $"<@{myId}>", mB = $"<@!{myId}>";
+                        string mA = $"<@{meId}>", mB = $"<@!{meId}>";
                         if (text.Contains(mA) || text.Contains(mB))
                         {
                             mentionedMe = true;
@@ -932,13 +974,16 @@ namespace KMHServerAddon.Features.Discord
 
                 // Both bridges see every message, or a shared channel would silently starve one of them.
                 bool notCommand = string.IsNullOrEmpty(text) || !text.StartsWith(prefix, StringComparison.Ordinal);
-                bool hasText    = !string.IsNullOrEmpty(text) && notCommand;
-                string image    = notCommand ? FirstImageAttachment(message) : null;
+                ulong chId      = message.Channel?.Id ?? 0;
+                // Every relay below is to one of these channels; elsewhere the link lookup and picture scan were wasted work.
+                bool bridged    = chId != 0 && (chId == _config.ChatBridgeChannelId || chId == _config.KmhChatChannelId || chId == _config.WorldChatChannelId);
+                bool mayRelay   = notCommand && bridged && RelaysFrom(message.Author.Id);
+                bool hasText    = mayRelay && !string.IsNullOrEmpty(text);
+                string image    = mayRelay ? FirstImageAttachment(message) : null;
 
                 // An attachment with no caption is still a message, so relayability cannot test the body alone.
                 bool relayable  = hasText || !string.IsNullOrEmpty(image);
                 bool relayed    = false;
-                ulong chId      = message.Channel?.Id ?? 0;
 
                 // The RWT bridge relays a line of text and has nowhere to put a picture.
                 bool rwtTookIt = false;
@@ -981,6 +1026,13 @@ namespace KMHServerAddon.Features.Discord
 
                 if (!text.StartsWith(prefix, StringComparison.Ordinal)) return;
 
+                // Relayed as chat at most, never obeyed: a webhook posts under whatever name it is given.
+                if (fromBot)
+                {
+                    ServerLog.Debug($"Discord: ignored a command from bot or webhook '{message.Author.Username}' - commands are taken from people only.");
+                    return;
+                }
+
                 // A DM is already per-bot, so it needs no mention.
                 if (_config.RequireMentionForCommands && !mentionedMe && !message.Channel.IsDirectMessage) return;
 
@@ -1005,78 +1057,115 @@ namespace KMHServerAddon.Features.Discord
                 if (parts.Length == 0) return;
 
                 string cmd = parts[0].ToLowerInvariant();
-                switch (cmd)
-                {
-                    case "kmh-link":
-                        await HandleLink(message, parts).ConfigureAwait(false);
-                        break;
-                    case "kmh-unlink":
-                        await HandleUnlink(message).ConfigureAwait(false);
-                        break;
-                    case "kmh-whois":
-                        await HandleWhois(message, parts).ConfigureAwait(false);
-                        break;
-                    case "kmh-rep":
-                        await HandleReputation(message, parts).ConfigureAwait(false);
-                        break;
-                    case "kmh-rank":
-                        await HandleRank(message, parts).ConfigureAwait(false);
-                        break;
-                    case "kmh-leaderboard":
-                    case "kmh-lb":
-                        await HandleLeaderboard(message, parts).ConfigureAwait(false);
-                        break;
-                    case "kmh-help":
-                        await Reply(message,
-                            "Colony Nexus bot commands:\n" +
-                            $"  `{prefix}kmh-link <code>`        - bind a Discord identity to an in-game account\n" +
-                            $"  `{prefix}kmh-link status`        - show your current link\n" +
-                            $"  `{prefix}kmh-unlink`              - remove your link\n" +
-                            $"  `{prefix}kmh-whois <player>`     - show who an in-game player is linked to\n" +
-                            $"  `{prefix}kmh-rep <player>`       - a player's quest reputation + tier\n" +
-                            $"  `{prefix}kmh-rank [player]`      - full stat card with per-metric ranks\n" +
-                            $"  `{prefix}kmh-leaderboard [sort]` - top players (sort: " +
-                            string.Join(", ", DiscordLeaderboardBuilder.SupportedSorts) + ")\n" +
-                            $"  `{prefix}kmh-leaderboard guilds [sort]` - top guilds (sort: " +
-                            string.Join(", ", DiscordLeaderboardBuilder.SupportedGuildSorts) + ")\n" +
-                            $"  `{prefix}kmh-leaderboard rep`    - top players by quest reputation\n" +
-                            $"  `{prefix}kmh-market [page|mine]` - browse open marketplace listings\n" +
-                            $"  `{prefix}kmh-quests [page]`      - browse open quest board\n" +
-                            $"  `{prefix}kmh-treasury`           - your treasury contents (requires link)\n" +
-                            $"  `{prefix}kmh-buy <id> [qty]`     - buy from a listing (requires link)\n" +
-                            $"  `{prefix}kmh-sell <item> <qty> <price>` - post a listing from your treasury\n" +
-                            $"  `{prefix}kmh-cancel <id>`        - cancel your listing (refunds items)\n" +
-                            $"  `{prefix}kmh-find <query>`       - search open listings by name\n" +
-                            $"  `{prefix}kmh-compare <item>`     - price summary + cheapest listings\n" +
-                            $"  `{prefix}kmh-history [n]`        - your last N treasury transactions (requires link)\n" +
-                            $"  `{prefix}kmh-items [query]`      - browse the server's known item catalog\n" +
-                            $"  `{prefix}kmh-showcase`            - publish your marketplace as one live message\n" +
-                            $"  `{prefix}kmh-showcase tagline …`  - set the headline on your showcase\n" +
-                            $"  `{prefix}kmh-showcase delete`     - remove your showcase post\n" +
-                            $"  `{prefix}kmh-wtb add <item> <qty> <max-price>` - record what you want to buy\n" +
-                            $"  `{prefix}kmh-wtb` / `tagline`/`delete` - publish/manage your Want-To-Buy board\n" +
-                            (_config.ChatBridgeChannelId != 0
-                                ? "_Chat bridge active - non-command messages in the bridge channel relay to in-game._"
-                                : "_Chat bridge is not configured for this server._"))
-                            .ConfigureAwait(false);
-                        break;
-                    default:
-                        bool handled = await DiscordBrowseCommands.TryHandleAsync(message, cmd, parts).ConfigureAwait(false);
-                        if (!handled)
-                            handled = await DiscordTradeCommands.TryHandleAsync(message, cmd, parts).ConfigureAwait(false);
-                        if (!handled)
-                            handled = await DiscordShowcaseCommands.TryHandleAsync(message, cmd, parts).ConfigureAwait(false);
-                        if (!handled)
-                            handled = await DiscordWtbCommands.TryHandleAsync(message, cmd, parts).ConfigureAwait(false);
-                        if (!handled)
-                            // Last, so a core command wins any name collision.
-                            DiscordExtensionCommands.TryDispatch(message, cmd, parts);
-                        break;
-                }
+                QueueCommand(() => RunCommandAsync(message, prefix, cmd, parts));
             }
             catch (Exception ex)
             {
                 ServerLog.Error("Discord: OnMessage threw", ex);
+            }
+        }
+
+        // Off the gateway and coordinator loops, which a store read or a 1080px picture would stall; still one at a time, in order.
+        private static readonly object _commandGate = new object();
+        private static Task _commandTail = Task.CompletedTask;
+        private static int _commandsWaiting;
+        internal const int MaxWaitingCommands = 64;
+
+        internal static bool QueueForTest(Func<Task> run) => QueueCommand(run);
+        internal static Task HandleMessageForTest(KmhDiscordMessage message) => HandleMessageAsync(message);
+        internal static int WaitingForTest => Volatile.Read(ref _commandsWaiting);
+
+        private static bool QueueCommand(Func<Task> run)
+        {
+            if (Interlocked.Increment(ref _commandsWaiting) > MaxWaitingCommands)
+            {
+                Interlocked.Decrement(ref _commandsWaiting);
+                ServerLog.Warn($"Discord: {MaxWaitingCommands} commands are already waiting - this one was dropped.");
+                return false;
+            }
+            lock (_commandGate)
+                _commandTail = _commandTail.ContinueWith(async _ =>
+                {
+                    try { await run().ConfigureAwait(false); }
+                    catch (Exception ex) { ServerLog.Error("Discord: a command threw", ex); }
+                    finally { Interlocked.Decrement(ref _commandsWaiting); }
+                }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default).Unwrap();
+            return true;
+        }
+
+        private static async Task RunCommandAsync(KmhDiscordMessage message, string prefix, string cmd, string[] parts)
+        {
+            switch (cmd)
+            {
+                case "kmh-link":
+                    await HandleLink(message, parts).ConfigureAwait(false);
+                    break;
+                case "kmh-unlink":
+                    await HandleUnlink(message).ConfigureAwait(false);
+                    break;
+                case "kmh-whois":
+                    await HandleWhois(message, parts).ConfigureAwait(false);
+                    break;
+                case "kmh-rep":
+                    await HandleReputation(message, parts).ConfigureAwait(false);
+                    break;
+                case "kmh-rank":
+                    await HandleRank(message, parts).ConfigureAwait(false);
+                    break;
+                case "kmh-leaderboard":
+                case "kmh-lb":
+                    await HandleLeaderboard(message, parts).ConfigureAwait(false);
+                    break;
+                case "kmh-help":
+                    await Reply(message,
+                        "Colony Nexus bot commands:\n" +
+                        $"  `{prefix}kmh-link <code>`        - bind a Discord identity to an in-game account\n" +
+                        $"  `{prefix}kmh-link status`        - show your current link\n" +
+                        $"  `{prefix}kmh-unlink`              - remove your link\n" +
+                        $"  `{prefix}kmh-whois <player>`     - show who an in-game player is linked to\n" +
+                        $"  `{prefix}kmh-rep <player>`       - a player's quest reputation + tier\n" +
+                        $"  `{prefix}kmh-rank [player]`      - full stat card with per-metric ranks\n" +
+                        $"  `{prefix}kmh-leaderboard [sort]` - top players (sort: " +
+                        string.Join(", ", DiscordLeaderboardBuilder.SupportedSorts) + ")\n" +
+                        $"  `{prefix}kmh-leaderboard guilds [sort]` - top guilds (sort: " +
+                        string.Join(", ", DiscordLeaderboardBuilder.SupportedGuildSorts) + ")\n" +
+                        $"  `{prefix}kmh-leaderboard rep`    - top players by quest reputation\n" +
+                        $"  `{prefix}kmh-market [page|mine]` - browse open marketplace listings\n" +
+                        $"  `{prefix}kmh-quests [page]`      - browse open quest board\n" +
+                        $"  `{prefix}kmh-treasury`           - your treasury contents (requires link)\n" +
+                        $"  `{prefix}kmh-buy <id> [qty]`     - buy from a listing (requires link)\n" +
+                        $"  `{prefix}kmh-sell <item> <qty> <price>` - post a listing from your treasury\n" +
+                        $"  `{prefix}kmh-cancel <id>`        - cancel your listing (refunds items)\n" +
+                        $"  `{prefix}kmh-find <query>`       - search open listings by name\n" +
+                        $"  `{prefix}kmh-compare <item>`     - price summary + cheapest listings\n" +
+                        $"  `{prefix}kmh-history [n]`        - your last N treasury transactions (requires link)\n" +
+                        $"  `{prefix}kmh-items [query]`      - browse the server's known item catalog\n" +
+                        $"  `{prefix}kmh-showcase`            - publish your marketplace as one live message\n" +
+                        $"  `{prefix}kmh-showcase tagline …`  - set the headline on your showcase\n" +
+                        $"  `{prefix}kmh-showcase delete`     - remove your showcase post\n" +
+                        $"  `{prefix}kmh-wtb add <item> <qty> <max-price>` - record what you want to buy\n" +
+                        $"  `{prefix}kmh-wtb` / `tagline`/`delete` - publish/manage your Want-To-Buy board\n" +
+                        ((_config?.ChatBridgeChannelId ?? 0) != 0
+                            ? "_Chat bridge active - non-command messages in the bridge channel relay to in-game._"
+                            : "_Chat bridge is not configured for this server._"))
+                        .ConfigureAwait(false);
+                    break;
+                default:
+                    bool handled = await DiscordBrowseCommands.TryHandleAsync(message, cmd, parts).ConfigureAwait(false);
+                    if (!handled)
+                        handled = await DiscordTradeCommands.TryHandleAsync(message, cmd, parts).ConfigureAwait(false);
+                    if (!handled)
+                        handled = await DiscordShowcaseCommands.TryHandleAsync(message, cmd, parts).ConfigureAwait(false);
+                    if (!handled)
+                        handled = await DiscordWtbCommands.TryHandleAsync(message, cmd, parts).ConfigureAwait(false);
+                    if (!handled)
+                    {
+                        // An extension may act as the author, so the act evidence is renewed before it is read.
+                        await DiscordIdentity.ConfirmAsync(message.Author?.Id ?? 0, DiscordIdentity.Act).ConfigureAwait(false);
+                        // Last, so a core command wins any name collision.
+                        DiscordExtensionCommands.TryDispatch(message, cmd, parts);
+                    }
+                    break;
             }
         }
 
@@ -1085,7 +1174,7 @@ namespace KMHServerAddon.Features.Discord
             if (parts.Length >= 2 && string.Equals(parts[1], "status", StringComparison.OrdinalIgnoreCase))
             {
                 ulong  authorIdStatus = message.Author?.Id ?? 0;
-                string bound   = LinkedAccountsStore.FindUsernameByDiscordId(authorIdStatus);   // id-only; display is impersonable
+                string bound   = DiscordIdentity.PlayerFor(authorIdStatus, DiscordIdentity.Display);   // id-only; display is impersonable
                 if (string.IsNullOrEmpty(bound))
                 {
                     await Reply(message, "Your Discord identity is not currently linked to any Colony Nexus account.")
@@ -1099,6 +1188,12 @@ namespace KMHServerAddon.Features.Discord
                 return;
             }
 
+            if (!DiscordIdentity.LegacyAllowed)
+            {
+                await Reply(message, "This server no longer links with codes. In RimWorld, connect Discord on the Account page "
+                                   + "(Colony Nexus menu); the server asks you once when you join.").ConfigureAwait(false);
+                return;
+            }
             if (parts.Length < 2)
             {
                 await Reply(message,
@@ -1109,7 +1204,8 @@ namespace KMHServerAddon.Features.Discord
             string code = parts[1];
             string display2 = message.Author?.Display;
             ulong  authorId = message.Author?.Id ?? 0;
-            if (!DiscordLinkFlow.Redeem(code, display2, authorId, out string username))
+            string unique   = message.Author?.Username ?? "";
+            if (!DiscordLinkFlow.Redeem(code, display2, unique, authorId, out string username))
             {
                 await Reply(message,
                     "That code is invalid or expired. Run `/kmh link` in-game to get a new one.")
@@ -1117,8 +1213,9 @@ namespace KMHServerAddon.Features.Discord
                 return;
             }
 
-            ServerLog.Info($"Discord: '{display2}' used {username}'s link code; waiting for {username} to confirm in game.");
-            Patches.Patch_PM_Chat_LinkCommands.TellAboutPendingLink(username, display2);
+            string who = DiscordLinkFlow.Describe(unique, message.Author?.Discriminator, authorId);
+            ServerLog.Info($"Discord: {who} used {username}'s link code; waiting for {username} to confirm in game.");
+            Patches.Patch_PM_Chat_LinkCommands.TellAboutPendingLink(username, who);
             await Reply(message,
                 "Almost done: in RimWorld, type `/kmh link confirm` within 10 minutes. Nothing is linked until you do.")
                 .ConfigureAwait(false);
@@ -1126,6 +1223,11 @@ namespace KMHServerAddon.Features.Discord
 
         internal static bool ConfirmLink(string username, out string reply)
         {
+            if (!DiscordIdentity.LegacyAllowed)
+            {
+                reply = LinkedAccountsHandler.LegacyOffNotice;
+                return false;
+            }
             if (!DiscordLinkFlow.TryTakeConfirmation(username, out string display, out ulong discordId))
             {
                 reply = "Nothing to confirm. Run /kmh link, use the code on Discord with !kmh-link, then type /kmh link confirm here within 10 minutes.";
@@ -1149,12 +1251,20 @@ namespace KMHServerAddon.Features.Discord
             ulong authorId = message.Author?.Id ?? 0;
             string display  = message.Author.Display;
             // Id only: a display fallback would let someone unlink another player by copying their display name.
-            string victim   = LinkedAccountsStore.FindUsernameByDiscordId(authorId);
+            string victim   = DiscordIdentity.PlayerFor(authorId, DiscordIdentity.Display);
             if (string.IsNullOrEmpty(victim))
             {
                 await Reply(message,
                     "No Colony Nexus account is currently linked to your Discord identity.")
                     .ConfigureAwait(false);
+                return;
+            }
+            // The link is how the ban knows this Discord account, so it stays until an admin lifts the ban or unlinks it.
+            if (Features.Moderation.BanGate.IsBannedAccount(victim))
+            {
+                ServerLog.Info($"Discord: unlink of banned account '{victim}' refused (requested via Discord by '{display}').");
+                await Reply(message, "That Colony Nexus account is banned on this server, so its Discord link stays until a server admin "
+                                   + "lifts the ban or unlinks it.").ConfigureAwait(false);
                 return;
             }
             bool saved = LinkedAccountsStore.Unlink(victim);
@@ -1187,8 +1297,9 @@ namespace KMHServerAddon.Features.Discord
 
             Leaderboards.LeaderboardEngine.Inputs inputs = Leaderboards.LeaderboardEngine.Live();
             Leaderboards.LeaderboardBoardDto board = Leaderboards.LeaderboardEngine.Build(Leaderboards.LeaderboardCatalog.Find(key), inputs);
-            KmhDiscordCommandResult answer = DiscordLeaderboardPoster.CommandResult(board, _config ?? new DiscordConfig(), inputs,
-                                                                                    message.Channel.CanSendFiles);
+            // The same per-user picture limit the slash command has; past it the standings come as text.
+            bool picture = message.Channel.CanSendFiles && DiscordLeaderboardPoster.MaySendImage(message.Author.Id, DateTime.UtcNow.Ticks);
+            KmhDiscordCommandResult answer = DiscordLeaderboardPoster.CommandResult(board, _config ?? new DiscordConfig(), inputs, picture);
             if (answer == null)
             {
                 await Reply(message, empty).ConfigureAwait(false);
@@ -1210,7 +1321,7 @@ namespace KMHServerAddon.Features.Discord
             string query = parts.Length >= 2 ? string.Join(" ", parts, 1, parts.Length - 1).Trim() : "";
             if (query.Length == 0)
             {
-                query = LinkedAccounts.LinkedAccountsStore.FindUsernameByDiscordId(message.Author.Id);   // id-only; no impersonable display fallback
+                query = DiscordIdentity.PlayerFor(message.Author.Id, DiscordIdentity.Display);   // id-only; no impersonable display fallback
                 if (string.IsNullOrEmpty(query))
                 {
                     await Reply(message, "Usage: `!kmh-rank <player>` (or link your account with `!kmh-link` to use it bare).")
@@ -1223,8 +1334,8 @@ namespace KMHServerAddon.Features.Discord
             if (card == null)
             {
                 string msg = matches != null && matches.Count > 0
-                    ? $"Multiple players match \"{query}\": {string.Join(", ", matches)}"
-                    : $"No player named \"{query}\" has been seen on this server.";
+                    ? $"Multiple players match \"{DiscordText.SafeName(query)}\": {string.Join(", ", matches.ConvertAll(DiscordText.SafeName))}"
+                    : $"No player named \"{DiscordText.SafeName(query)}\" has been seen on this server.";
                 await Reply(message, msg).ConfigureAwait(false);
                 return;
             }
@@ -1273,17 +1384,6 @@ namespace KMHServerAddon.Features.Discord
             {
                 ServerLog.Warn($"Discord: reply send failed: {ex.Message}");
             }
-        }
-
-        // A migrated account carries #0000, which is dropped rather than shown.
-        private static string ResolveDisplay(IUser user)
-        {
-            string g = user?.GlobalName;
-            if (!string.IsNullOrEmpty(g)) return g;
-            string u = user?.Username;
-            string d = user?.Discriminator;
-            if (!string.IsNullOrEmpty(d) && d != "0" && d != "0000") return $"{u}#{d}";
-            return u ?? "(unknown)";
         }
     }
 }

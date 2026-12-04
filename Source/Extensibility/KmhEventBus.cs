@@ -41,6 +41,15 @@ namespace KMHServerAddon.Extensibility
         public event Action<MailSentEvent>             MailSent;
         public event Action<ChatMessagePostedEvent>    ChatMessagePosted;
 
+        // Every subscriber on every event, so a check can see one left behind.
+        internal int SubscribersForTest()
+        {
+            int n = 0;
+            foreach (System.Reflection.FieldInfo f in typeof(KmhEventBus).GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic))
+                if (f.GetValue(this) is Delegate d) n += d.GetInvocationList().Length;
+            return n;
+        }
+
         // SafeRaise walks the delegate chain by hand: Action<T>.Invoke stops at the first subscriber that throws.
         internal void RaisePlayerJoined    (PlayerJoinedEvent     e) => SafeRaise(PlayerJoined,     e, nameof(PlayerJoined));
         internal void RaisePlayerLeft      (PlayerLeftEvent       e) => SafeRaise(PlayerLeft,       e, nameof(PlayerLeft));
@@ -81,7 +90,9 @@ namespace KMHServerAddon.Extensibility
                 try { ((Action<T>)d)(payload); }
                 catch (Exception ex)
                 {
-                    ServerLog.Warn($"Extension event subscriber on '{name}' threw: {ex.Message}");
+                    string who = d.Method.DeclaringType?.Assembly.GetName().Name ?? "?";
+                    KmhHooks.NoteExtensionError($"event:{name}:{who}", $"Extension event subscriber on '{name}' ({who}) threw: {ex.Message}",
+                                                m => ServerLog.Warn(m));
                 }
             }
         }

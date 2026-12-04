@@ -6,18 +6,10 @@ namespace KMHServerAddon.Features.Sites
     // Guild and system sites leave OwnerUsername empty, so a bare comparison hands control to a nameless caller.
     internal static class SiteOwnership
     {
-        public static string NormalizeKind(string kind)
-        {
-            if (string.IsNullOrWhiteSpace(kind)) return SiteEntry.OwnerPlayer;
-            string k = kind.Trim().ToLowerInvariant();
-            switch (k)
-            {
-                case SiteEntry.OwnerGuildKind:
-                case SiteEntry.OwnerSystem:
-                case SiteEntry.OwnerNeutral: return k;
-                default:                     return SiteEntry.OwnerPlayer;   // unknown degrades to the safe kind
-            }
-        }
+        private static readonly string[] Kinds = { SiteEntry.OwnerPlayer, SiteEntry.OwnerGuildKind, SiteEntry.OwnerSystem, SiteEntry.OwnerNeutral };
+
+        // Unknown degrades to the safe kind.
+        public static string NormalizeKind(string kind) => Util.KmhVocabulary.Canonical(kind, Kinds, SiteEntry.OwnerPlayer);
 
         public static string KindOf(SiteEntry s) => s == null ? SiteEntry.OwnerPlayer : NormalizeKind(s.OwnerKind);
 
@@ -26,8 +18,6 @@ namespace KMHServerAddon.Features.Sites
             string k = KindOf(s);
             return k == SiteEntry.OwnerPlayer || k == SiteEntry.OwnerGuildKind;
         }
-
-        public static bool IsSystemControlled(SiteEntry s) => !IsPlayerControlled(s);
 
         // Personal ownership only. A blank caller never owns anything, whatever the site says.
         public static bool IsOwnedBy(SiteEntry s, string username)
@@ -98,13 +88,11 @@ namespace KMHServerAddon.Features.Sites
         // Presentation only - never consulted for permission.
         public static string ControllerLabel(SiteEntry s)
         {
-            if (s == null) return "";
             switch (KindOf(s))
             {
-                case SiteEntry.OwnerPlayer:    return s.OwnerUsername ?? "";
-                case SiteEntry.OwnerGuildKind: return s.ControllingGuild ?? "";
-                case SiteEntry.OwnerNeutral:   return "Unclaimed";
-                default:                       return string.IsNullOrEmpty(s.ControllerFaction) ? "Hostile" : s.ControllerFaction;
+                case SiteEntry.OwnerNeutral: return "Unclaimed";
+                case SiteEntry.OwnerSystem:  return string.IsNullOrEmpty(s.ControllerFaction) ? "Hostile" : s.ControllerFaction;
+                default:                     return ProductionAccount(s);
             }
         }
     }

@@ -11,8 +11,7 @@ namespace KMHServerAddon.Features.Media
         // Only a test sets this: a sweep run against the real folder would evict what players are watching.
         internal static string FolderOverride;
 
-        public static string Folder => FolderOverride
-                                    ?? System.IO.Path.Combine(KmhDataPaths.Folder, "MediaCache", "Video");
+        public static string Folder => FolderOverride ?? System.IO.Path.Combine(KmhDataPaths.MediaCacheDir, "Video");
 
         public static string PathFor(string videoId, int height)
         {

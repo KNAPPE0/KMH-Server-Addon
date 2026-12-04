@@ -34,10 +34,10 @@ namespace KMHServerAddon.AdminCommands
             if (issues.Count == 0) reply("  semantics: OK (no range or coherence issues)");
             else foreach (var i in issues) reply($"  {i}");
             Features.Economy.EconomyConfig ec = Features.Economy.EconomyConfig.Current;
-            if (string.Equals(ec.EconomyMode ?? "Standard", "Standard", StringComparison.OrdinalIgnoreCase))
-                reply("  [REVIEW] EconomyMode=Standard - remote off-map wealth; Balanced/Localized/Hardcore are safer for public servers.");
             // Configured and effective side by side: reporting only one is what makes a config look ignored.
             Features.Economy.EconomyPolicy pol = ec.ResolvePolicy();
+            if (string.Equals(pol.Mode, "Standard", StringComparison.OrdinalIgnoreCase))
+                reply("  [REVIEW] EconomyMode=Standard - remote off-map wealth; Balanced/Localized/Hardcore are safer for public servers.");
             bool restrictive = !string.Equals(pol.PersonalAccess, "Remote", StringComparison.OrdinalIgnoreCase)
                             || !string.Equals(pol.GuildAccess, "Remote", StringComparison.OrdinalIgnoreCase);
             if (restrictive)

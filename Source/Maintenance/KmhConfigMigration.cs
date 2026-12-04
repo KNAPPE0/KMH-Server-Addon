@@ -44,7 +44,16 @@ namespace KMHServerAddon.Maintenance
             new Step(5, "keep Colony Nexus Global off where its owner turned it off", KeepGlobalOffWhereDisabled),
             new Step(6, "count the world quest activity window in minutes", ActivityWindowToMinutes),
             new Step(7, "group listing, transport and badge settings, and keep Global's identity beside its key", TidyOwnerConfigs),
+            new Step(Features.Discord.DiscordConfig.TrustDecidedAtSchema, "decide Discord Administrator trust once, by install age",
+                     Features.Discord.DiscordConfig.DecideTrustStep),
         };
+
+        // -1 when the step is not registered.
+        internal static int VersionOf(StepAction run)
+        {
+            foreach (Step s in Steps) if (s.Run == run) return s.ToVersion;
+            return -1;
+        }
 
         // Derived from the step list rather than restated, so upgrade documentation cannot outlive the step itself.
         internal static bool RegeneratesConfigs
@@ -85,7 +94,7 @@ namespace KMHServerAddon.Maintenance
                 ServerLog.Info($"Config schema: verified pre-migration backup at {name}.");
                 return new KmhConfigMigrationPlan(true, applied, target, name, null);
             }
-            catch (Exception ex) { return Block(0, 0, $"the migration could not be prepared ({ex.Message})"); }
+            catch (Exception ex) { return Block(0, 0, $"the migration could not be prepared ({Util.KmhJsonText.SafeError(ex)})"); }
         }
 
         private static KmhConfigMigrationPlan Block(int from, int to, string why)
@@ -111,7 +120,7 @@ namespace KMHServerAddon.Maintenance
                 int changed;
                 string failure;
                 try { (changed, failure) = s.Run(report); }
-                catch (Exception ex) { failure = ex.ToString(); changed = 0; }
+                catch (Exception ex) { failure = Util.KmhJsonText.SafeError(ex) + Environment.NewLine + ex.StackTrace; changed = 0; }
 
                 if (failure != null)
                 {
@@ -148,7 +157,7 @@ namespace KMHServerAddon.Maintenance
                     : $"Config schema: stamped v{plan.To} (nothing to migrate).");
                 return null;
             }
-            catch (Exception ex) { return $"the migration threw ({ex.Message})"; }
+            catch (Exception ex) { return $"the migration threw ({Util.KmhJsonText.SafeError(ex)})"; }
         }
 
         // Apply sets the boot-wide state the doctor reads, so a test that runs it puts that state back.
@@ -183,26 +192,31 @@ namespace KMHServerAddon.Maintenance
         internal static (int, string) PruneObsoleteConfigKeysIn(IEnumerable<(string name, string path, object sample)> targets, List<string> report)
         {
             int total = 0, files = 0;
+            var unwritten = new List<string>();
             foreach ((string name, string path, object defaults) in targets)
             {
                 files++;
-                total += JsonFileStore.PruneUnknownFields(path, defaults, KeptForLaterSteps(name));
+                int removed = JsonFileStore.PruneUnknownFields(path, defaults, KeptForLaterSteps(name));
+                if (removed < 0) unwritten.Add(name); else total += removed;
             }
             if (total > 0) report.Add($"removed {total} obsolete config key(s) across {files} file(s)");
-            return (total, null);
+            return (total, unwritten.Count == 0 ? null : $"{string.Join(", ", unwritten)} could not be written after pruning");
         }
 
         // Read again by the v7 tidy, which moves them; pruned first, a server migrating from v0 or v1 loses its identity and listing.
         internal static readonly string[] GlobalIdentityKeys =
             { "RegisteredServerId", "LastSequence", "LastMetadataRevision", "SigningGeneration", "PublicListingAcknowledgedUtc" };
 
+        // Where an older file's keys live now, by ConfigTargets name; null for a config that never moved a key.
+        internal static IReadOnlyList<(string From, string To)> MovesFor(string config)
+            => config == "Global"    ? Features.Global.GlobalConfig.Moves :
+               config == "Transport" ? Features.Transport.TransportConfig.Moves :
+               config == "Staff"     ? Features.Identity.StaffConfig.Moves : null;
+
         // By ConfigTargets name.
         internal static ICollection<string> KeptForLaterSteps(string config)
         {
-            IReadOnlyList<(string From, string To)> moves =
-                config == "Global"    ? Features.Global.GlobalConfig.Moves :
-                config == "Transport" ? Features.Transport.TransportConfig.Moves :
-                config == "Staff"     ? Features.Identity.StaffConfig.Moves : null;
+            IReadOnlyList<(string From, string To)> moves = MovesFor(config);
             if (moves == null) return null;
             HashSet<string> keep = new HashSet<string>(StringComparer.Ordinal);
             foreach ((string from, string _) in moves) keep.Add(from.Split('.')[0]);
@@ -219,7 +233,7 @@ namespace KMHServerAddon.Maintenance
             if (!File.Exists(path)) return (0, null);
             Newtonsoft.Json.Linq.JObject o;
             try { o = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(path)); }
-            catch (Exception ex) { return (0, $"Features.json could not be read ({ex.Message})"); }
+            catch (Exception ex) { return (0, $"Features.json could not be read ({Util.KmhJsonText.SafeError(ex)})"); }
 
             bool wasConnected = o["Connected"]?.Type == Newtonsoft.Json.Linq.JTokenType.Boolean && (bool)o["Connected"];
             int changed = 0;
@@ -251,7 +265,7 @@ namespace KMHServerAddon.Maintenance
             if (!File.Exists(path)) return (0, null);
             Newtonsoft.Json.Linq.JObject o;
             try { o = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(path)); }
-            catch (Exception ex) { return (0, $"World.json could not be read ({ex.Message})"); }
+            catch (Exception ex) { return (0, $"World.json could not be read ({Util.KmhJsonText.SafeError(ex)})"); }
 
             if (!(o.SelectToken("WorldQuests.Scaling") is Newtonsoft.Json.Linq.JObject scaling)) return (0, null);
             Newtonsoft.Json.Linq.JToken hours = scaling["ActivityWindowHours"];
@@ -328,7 +342,7 @@ namespace KMHServerAddon.Maintenance
             if (!File.Exists(path)) return (0, null);
             Newtonsoft.Json.Linq.JObject before;
             try { before = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(path)); }
-            catch (Exception ex) { return (0, $"{label} could not be read ({ex.Message})"); }
+            catch (Exception ex) { return (0, $"{label} could not be read ({Util.KmhJsonText.SafeError(ex)})"); }
 
             List<string> old = new List<string>();
             foreach ((string from, string to) in moves) if (before.SelectToken(from) != null) old.Add(from + " -> " + to);
@@ -341,7 +355,7 @@ namespace KMHServerAddon.Maintenance
 
             Newtonsoft.Json.Linq.JObject after;
             try { after = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(path)); }
-            catch (Exception ex) { return (0, $"{label} could not be read back ({ex.Message})"); }
+            catch (Exception ex) { return (0, $"{label} could not be read back ({Util.KmhJsonText.SafeError(ex)})"); }
             foreach ((string from, string _) in moves)
                 if (after.SelectToken(from) != null) return (0, $"{label} still has {from} after the rewrite");
             foreach (string key in alsoGone ?? Array.Empty<string>())

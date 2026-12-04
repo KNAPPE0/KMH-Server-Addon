@@ -50,30 +50,37 @@ namespace WelcomeBonus
             _host = null;
         }
 
+        // Joins are raised on several threads: one lock, or two joins could both pay the bonus.
+        private readonly object _gate = new object();
+
         private void OnPlayerJoined(PlayerJoinedEvent e)
         {
-            if (string.IsNullOrEmpty(e?.Username)) return;
+            IKmhServerHost host = _host;
+            if (host == null || string.IsNullOrEmpty(e?.Username)) return;
 
-            foreach (string u in _state.Welcomed)
+            lock (_gate)
             {
-                if (string.Equals(u, e.Username, StringComparison.OrdinalIgnoreCase))
+                foreach (string u in _state.Welcomed)
                 {
-                    _host.Log.Verbose($"{e.Username} already welcomed previously - skipping bonus.");
+                    if (string.Equals(u, e.Username, StringComparison.OrdinalIgnoreCase))
+                    {
+                        host.Log.Verbose($"{e.Username} already welcomed previously - skipping bonus.");
+                        return;
+                    }
+                }
+
+                // Checked, or a refused deposit still marks the player welcomed and the bonus is never paid.
+                if (!host.Treasury.DepositSilver(e.Username, BonusAmount, note: $"{Name} extension"))
+                {
+                    host.Log.Warn($"Treasury rejected the bonus deposit for {e.Username}.");
                     return;
                 }
+
+                _state.Welcomed.Add(e.Username);
+                _storage.Save("welcomed_users.json", _state);
             }
 
-            // Checked, or a refused deposit still marks the player welcomed and the bonus is never paid.
-            if (!_host.Treasury.DepositSilver(e.Username, BonusAmount, note: $"{Name} extension"))
-            {
-                _host.Log.Warn($"Treasury rejected the bonus deposit for {e.Username}.");
-                return;
-            }
-
-            _state.Welcomed.Add(e.Username);
-            _storage.Save("welcomed_users.json", _state);
-
-            _host.Log.Info($"Welcomed {e.Username} with {BonusAmount} silver. ({WelcomeMessage})");
+            host.Log.Info($"Welcomed {e.Username} with {BonusAmount} silver. ({WelcomeMessage})");
         }
     }
 }

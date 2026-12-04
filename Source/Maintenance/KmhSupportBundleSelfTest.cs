@@ -14,8 +14,9 @@ namespace KMHServerAddon.Maintenance
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
+            using IDisposable secretsScope = KmhRedact.SecretsScopeForTest();
 
-            string made = null, planted = null, savedName = null;
+            string made = null, planted = null, savedName = null, plantedLog = null;
             var replies = new List<string>();
             try
             {
@@ -26,6 +27,12 @@ namespace KMHServerAddon.Maintenance
                 int plantedBundles = PlantOldBundles(7);
                 savedName = MaintenanceConfig.Current?.ServerName;
                 if (MaintenanceConfig.Current != null) MaintenanceConfig.Current.ServerName = "srv-" + FakeToken;
+
+                // What a real log holds: a player's address in a refusal line. status.json names the data folder.
+                Directory.CreateDirectory(Persistence.KmhDataPaths.DebugDir);
+                plantedLog = Path.Combine(Persistence.KmhDataPaths.DebugDir, "KMH-selftest-bundle.log");
+                File.WriteAllText(plantedLog, "[info] support bundle selftest: refused a connection from 203.0.113.77\n");
+                KmhStatusExport.WriteToDisk();
 
                 bool ok = KmhSupportBundle.Create(replies.Add);
                 r.Add(("support bundle: it builds", ok, string.Join(" | ", replies)));
@@ -80,6 +87,13 @@ namespace KMHServerAddon.Maintenance
                 r.Add(("support bundle: a secret pasted into the server name does not survive either",
                        !all.Contains("srv-" + FakeToken) && all.Contains(KmhRedact.Mask), ""));
 
+                // The path is looked for as written in JSON too, where every backslash is doubled.
+                string hostPath = Persistence.KmhDataPaths.Folder.TrimEnd('/', '\\');
+                r.Add(("support bundle: player addresses and the host's data path do not leave in it",
+                       all.Contains("support bundle selftest: refused a connection") && !all.Contains("203.0.113.77")
+                       && !all.Contains(hostPath) && !all.Contains(hostPath.Replace("\\", "\\\\")) && entries.Contains("status.json"),
+                       all.Contains("support bundle selftest") ? "" : "the planted log line was not packed, so the check had nothing to find"));
+
                 r.Add(("support bundle: the README says what was removed and what was left out",
                        all.Contains(KmhRedact.Mask) || all.Contains("redaction"), ""));
 
@@ -99,7 +113,7 @@ namespace KMHServerAddon.Maintenance
                        && !Persistence.KmhDataBackup.WouldBackUp(Path.Combine(OutputDirOf(), "kmh-support-x.zip")),
                        ""));
                 r.Add(("support bundle: a real data file is still backed up, so the exclusion is not blanket",
-                       Persistence.KmhDataBackup.WouldBackUp(Persistence.KmhDataPaths.TreasuryFile), ""));
+                       Persistence.KmhDataBackup.WouldBackUp(Persistence.KmhDataPaths.TreasuryMetaFile), ""));
             }
             catch (Exception ex)
             {
@@ -111,6 +125,7 @@ namespace KMHServerAddon.Maintenance
                 KmhRedact.ClearSecrets();
                 try { if (made != null && File.Exists(made)) File.Delete(made); } catch { }
                 try { if (planted != null && File.Exists(planted)) File.Delete(planted); } catch { }
+                try { if (plantedLog != null && File.Exists(plantedLog)) File.Delete(plantedLog); } catch { }
                 try
                 {
                     foreach (string f in Directory.GetFiles(KmhSupportBundle.OutputDir, "kmh-support-selftest-*.zip"))

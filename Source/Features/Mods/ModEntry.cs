@@ -34,8 +34,6 @@ namespace KMHServerAddon.Features.Mods
         [JsonProperty("package_id")] public string PackageId = "";
         [JsonProperty("author")]     public string Author = "";
 
-        public bool Subscribable => Kind == ModKind.Workshop && LooksLikeWorkshopId(Id);
-
         // By the id RimWorld and RWT share; Core is deliberately absent, since every install has it.
         private static readonly HashSet<string> Expansions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {

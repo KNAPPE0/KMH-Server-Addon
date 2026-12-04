@@ -13,27 +13,9 @@ namespace KMHServerAddon.Features.Mail
 
         private static string User(string tag) => $"selftest_mr{tag}_" + Guid.NewGuid().ToString("N").Substring(0, 8);
 
-        private static int ItemsOf(string user)
-        {
-            int n = 0;
-            var snap = TreasuryStore.GetSnapshotFor(user);
-            if (snap?.Items != null)
-                foreach (KeyValuePair<string, int> kv in snap.Items)
-                    if (Util.ItemKey.Matches(kv.Key, Steel, "", 0)) n += kv.Value;
-            return n;
-        }
+        private static int ItemsOf(string user) => TreasuryStore.UnitsOfForTest(user, Steel);
 
-        private static (long Silver, int Items) Holds(string user)
-        {
-            long s = 0; int i = 0;
-            foreach (Recovery.Dto.RecoveryRecord rec in Recovery.RecoveryStore.ForUser(user))
-            {
-                if (rec == null || rec.Status == "resolved") continue;
-                if (rec.Kind == "silver") s += rec.Silver;
-                else if (rec.Payload != null) i += rec.Payload.StackCount;
-            }
-            return (s, i);
-        }
+        private static (long Silver, int Items) Holds(string user) => Recovery.RecoveryStore.HeldTotalsForTest(user);
 
         // Every place mail value can legitimately be, including a payout written down but not yet paid.
         private static (long Silver, int Items) Total(string a, string b)
@@ -65,10 +47,8 @@ namespace KMHServerAddon.Features.Mail
 
                     (long silver0, int items0) = Total(from, to);
 
-                    MailStore.AtPayoutPhaseForTest = p =>
-                    {
-                        if (p == phase) throw new OperationCanceledException("selftest: process died at " + p);
-                    };
+                    var cut = new Diagnostics.KmhSelfTestResult.CrashPoint(phase);
+                    MailStore.AtPayoutPhaseForTest = cut.At;
                     try
                     {
                         switch (action)
@@ -87,8 +67,10 @@ namespace KMHServerAddon.Features.Mail
                     catch (OperationCanceledException) { }
                     finally { MailStore.AtPayoutPhaseForTest = null; }
 
-                    if (recover) MailStore.RecoverPendingPayouts();
+                    // A restart keeps only what reached the disk, so recovery runs against the reloaded stores.
+                    if (recover) { MailStore.LoadFromDisk(); TreasuryStore.LoadFromDisk(); MailStore.RecoverPendingPayouts(); }
 
+                    if (!cut.Fired) return (false, $"the run never reached '{phase}', so nothing was interrupted");
                     (long silver1, int items1) = Total(from, to);
                     bool ok = silver1 == silver0 && items1 == items0;
                     return (ok, ok

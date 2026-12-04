@@ -21,6 +21,13 @@ namespace KMHServerAddon.Maintenance
 
             r.Add(("Chat: blank normalizes to empty", ChatStore.Normalize("   ") == "", ""));
 
+            string dmLogged = ChatChannels.Dm("amy", "bob");
+            string dmLine = ChatHandler.LogLine(dmLogged, "amy", "meet at the north gate");
+            string pubLine = ChatHandler.LogLine(ChatChannels.Server, "amy", "hello all");
+            r.Add(("Chat: a DM's words never reach the server log; public chat still does",
+                   !string.IsNullOrEmpty(dmLogged) && !dmLine.Contains("north gate") && dmLine.Contains("amy")
+                   && pubLine.Contains("hello all"), $"'{dmLine}' / '{pubLine}'"));
+
             long now = DateTime.UtcNow.Ticks;
             var ring = new List<ChatMessage>();
             for (int i = 0; i < ChatStore.MaxRecentPerChannel + 50; i++) ring.Add(new ChatMessage { Id = i + 1, SentUtcTicks = now });
@@ -86,6 +93,115 @@ namespace KMHServerAddon.Maintenance
             string dm = ChatChannels.Dm("amy", "bob");
             bool part = ChatChannels.IsDmParticipant("AMY", dm) && ChatChannels.IsDmParticipant("bob", dm) && !ChatChannels.IsDmParticipant("carl", dm);
             r.Add(("Chat: DM participant check", part, ""));
+
+            string me = "selftest-chat-" + Guid.NewGuid().ToString("N").Substring(0, 6), pal = me + "-pal", nobody = me + "-nobody";
+            string guildName = "selftest chat " + Guid.NewGuid().ToString("N").Substring(0, 6);
+            try
+            {
+                Features.PlayerStats.PlayerStatsStore.EnsurePlayer(me);
+                Features.PlayerStats.PlayerStatsStore.EnsurePlayer(pal);
+                bool dmOk      = ChatHandler.Canonical(me, "dm:" + pal.ToUpperInvariant() + "|" + me) == ChatChannels.Dm(me, pal);
+                bool stranger  = ChatHandler.Canonical(me, ChatChannels.Dm(me, nobody)) == null;
+                bool overlong  = ChatHandler.Canonical(me, "dm:" + me + "|" + new string('x', ChatChannels.MaxNamePart + 1)) == null
+                              && !ChatChannels.IsWellFormed("guild:" + new string('x', ChatChannels.MaxNamePart + 1));
+                bool notMember = ChatHandler.Canonical(me, "guild:" + guildName) == null;
+                bool joined    = Features.Guilds.GuildStore.CreateGuildAndJoinAsAdmin(me, guildName, out string gwhy);
+                string stored  = Features.Guilds.GuildStore.CurrentGuildOf(me) ?? "";
+                bool guildOk   = joined && stored != guildName.ToUpperInvariant()
+                              && ChatHandler.Canonical(me, "guild:" + guildName.ToUpperInvariant()) == ChatChannels.Guild(stored);
+                r.Add(("Chat: a channel is rebuilt from the server's records, never the client's spelling or an invented partner",
+                       dmOk && stranger && overlong && notMember && guildOk,
+                       $"dm={dmOk} stranger={stranger} overlong={overlong} notMember={notMember} guild={guildOk}{(joined ? "" : " (" + gwhy + ")")}"));
+
+                bool refusesStranger = !ChatModerationStore.SetBlock(me, nobody, true, out string strangerWhy) && strangerWhy != null;
+                bool blocksPlayer    = ChatModerationStore.SetBlock(me, pal, true, out _) && ChatModerationStore.IsBlocked(me, pal);
+                bool unblocks        = ChatModerationStore.SetBlock(me, pal, false, out _) && !ChatModerationStore.IsBlocked(me, pal);
+                r.Add(("Chat: only a player this server knows can be blocked, and an unblock always goes through",
+                       refusesStranger && blocksPlayer && unblocks, $"stranger={refusesStranger} player={blocksPlayer} unblock={unblocks}"));
+
+                // A season reset empties the standings; the RWT account is what says the player still exists.
+                string unseen = me + "-unseen";
+                try
+                {
+                    Features.Identity.StaffRegistry.AccountsForTest(new Dictionary<string, Features.Identity.StaffRegistry.RwtAccount>(StringComparer.Ordinal)
+                    { [unseen.ToUpperInvariant()] = new Features.Identity.StaffRegistry.RwtAccount(false, false) });
+                    bool notInStandings = !Features.PlayerStats.PlayerStatsStore.HasPlayer(unseen);
+                    bool dmUnseen    = ChatHandler.Canonical(me, ChatChannels.Dm(me, unseen)) == ChatChannels.Dm(me, unseen);
+                    bool blockUnseen = ChatModerationStore.SetBlock(me, unseen, true, out string unseenWhy) && ChatModerationStore.IsBlocked(me, unseen);
+                    bool stillNobody = ChatHandler.Canonical(me, ChatChannels.Dm(me, nobody)) == null && !ChatModerationStore.SetBlock(me, nobody, true, out _);
+                    r.Add(("Chat: a player with an account but not seen since a season reset can still be messaged and blocked",
+                           notInStandings && dmUnseen && blockUnseen && stillNobody,
+                           $"absentFromStandings={notInStandings} dm={dmUnseen} block={blockUnseen} ({unseenWhy ?? "ok"}) unknownStillRefused={stillNobody}"));
+                }
+                finally
+                {
+                    Features.Identity.StaffRegistry.AccountsForTest(null);
+                    ChatModerationStore.SetBlock(me, unseen, false, out _);
+                }
+
+                // Owner switch off: nothing enforced, nothing deleted, unblocking still works, switching back restores.
+                ChatConfig cfgB = ChatConfig.Current;
+                bool wasOn = cfgB.Blocking.Enabled;
+                var heard = new List<string>();
+                SubProtocol.KmhRouter.OutboundForTest = (cl, kind, data) => heard.Add(kind);
+                try
+                {
+                    ChatModerationStore.SetBlock(me, pal, true, out _);
+                    cfgB.Blocking.Enabled = false;
+                    bool lifted = !ChatModerationStore.Enforces(me, pal) && ChatModerationStore.EnforcedSetFor(me).Count == 0;
+                    bool listKept = ChatModerationStore.BlockedBy(me).Contains(pal);
+                    ServerClient client = new ServerClient(null, null, createListener: false);
+                    client.GetData<UserFile>(new UserFile { Username = me });
+                    typeof(ChatHandler).GetMethod("OnBlock", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+                        .Invoke(null, new object[] { client, new SubProtocol.KmhEnvelope(SubProtocol.KmhProtocol.Kind.ChatBlock, new { username = pal, on = false }) });
+                    bool unblockedWhileOff = !ChatModerationStore.IsBlocked(me, pal);
+                    ChatModerationStore.SetBlock(me, pal, true, out _);
+                    cfgB.Blocking.Enabled = true;
+                    bool restored = ChatModerationStore.Enforces(me, pal);
+                    r.Add(("Chat: blocking switched off enforces nothing and deletes nothing; unblocking still works; switching back restores",
+                           lifted && listKept && unblockedWhileOff && restored,
+                           $"not enforced={lifted} list kept={listKept} unblock while off={unblockedWhileOff} restored={restored}"));
+
+                    // A changed line re-sent to everyone: the blocker gets a filtered history, everyone else one shared copy.
+                    var verified = typeof(ServerClient).GetField("<IsVerified>k__BackingField", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                    ServerClient Online(string user)
+                    {
+                        var c = new ServerClient(null, null, createListener: false);
+                        verified.SetValue(c, true);
+                        c.GetData<UserFile>(new UserFile { Username = user });
+                        Network.ServerClients[c] = 0;
+                        return c;
+                    }
+                    ChatMessage line = ChatStore.Post(pal, ChatChannels.Server, "selftest rebroadcast", null, "selftest", out _);
+                    ServerClient blocker = Online(me), plainA = Online(pal), plainB = Online(nobody);
+                    var got = new Dictionary<ServerClient, object>();
+                    SubProtocol.KmhRouter.OutboundForTest = (cl, kind, data) => { if (kind == SubProtocol.KmhProtocol.Kind.ChatSnapshot) lock (got) got[cl] = data; };
+                    try { ChatHandler.RebroadcastServerChannel(); }
+                    finally
+                    {
+                        foreach (ServerClient c in new[] { blocker, plainA, plainB }) Network.ServerClients.TryRemove(c, out _);
+                        if (line != null) ChatStore.Remove(ChatChannels.Server, line.Id);
+                    }
+                    bool Holds(ServerClient c) => got.TryGetValue(c, out object d)
+                        && d.GetType().GetProperty("messages")?.GetValue(d) is List<ChatMessage> ms && ms.Exists(m => m.Id == line?.Id);
+                    bool blockerFiltered = line != null && got.ContainsKey(blocker) && !Holds(blocker) && Holds(plainA) && Holds(plainB);
+                    bool shared = got.TryGetValue(plainA, out object da) && got.TryGetValue(plainB, out object db) && ReferenceEquals(da, db);
+                    r.Add(("Chat: a re-sent history leaves out what each blocker blocked and is built once for everyone else",
+                           blockerFiltered && shared, $"posted={line != null} filtered={blockerFiltered} one shared copy={shared} recipients={got.Count}"));
+                }
+                finally
+                {
+                    cfgB.Blocking.Enabled = wasOn;
+                    SubProtocol.KmhRouter.OutboundForTest = null;
+                }
+            }
+            finally
+            {
+                Features.Guilds.GuildStore.Leave(me, out _);
+                ChatModerationStore.SetBlock(me, pal, false, out _);
+                Features.PlayerStats.PlayerStatsStore.RemoveUser(me);
+                Features.PlayerStats.PlayerStatsStore.RemoveUser(pal);
+            }
 
             var blocked = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "spammer" };
             var feed = new List<ChatMessage>
@@ -223,8 +339,21 @@ namespace KMHServerAddon.Maintenance
             r.Add(("Standings: reported playtime can never outrun the time that actually passed", clamps,
                    Features.PlayerStats.PlayerStatsStore.Believable(3600, tMinuteAgo, tNow).ToString()));
 
+            string burst = "selftest_active_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            try
+            {
+                Features.PlayerStats.PlayerStatsStore.EnsurePlayer(burst);
+                Features.PlayerStats.PlayerStatsStore.AddActiveSeconds(burst, 1, out long firstCredit);
+                long fromBurst = 0;
+                for (int i = 0; i < 50; i++) { Features.PlayerStats.PlayerStatsStore.AddActiveSeconds(burst, 1, out long c); fromBurst += c; }
+                r.Add(("Standings: a burst of tiny playtime reports earns no more than the time that passed", fromBurst <= 1,
+                       $"first={firstCredit}s, then {fromBurst}s from 50 reports in a moment"));
+            }
+            finally { Features.PlayerStats.PlayerStatsStore.RemoveUser(burst); }
+
             // Connected time is measured here rather than claimed, so only a clock that jumps can distort it.
-            long tHourAgo = DateTime.UtcNow.AddHours(-1).Ticks;
+            // From tNow, not a fresh clock: the burst above saves to disk, and under load that alone took two seconds.
+            long tHourAgo = tNow - TimeSpan.FromHours(1).Ticks;
             bool rolls = Features.PlayerStats.PlayerStatsStore.Rollable(tHourAgo, tNow) >= 3599
                       && Features.PlayerStats.PlayerStatsStore.Rollable(tHourAgo, tNow) <= 3601
                       && Features.PlayerStats.PlayerStatsStore.Rollable(0, tNow) == 0
@@ -233,6 +362,23 @@ namespace KMHServerAddon.Maintenance
                              == Features.PlayerStats.PlayerStatsStore.MaxSessionRollSeconds;
             r.Add(("Standings: a session credits the time it really ran, and a clock jump is capped", rolls,
                    Features.PlayerStats.PlayerStatsStore.Rollable(tHourAgo, tNow).ToString()));
+
+            // RWT logs a rejoin in before the dropped connection's disconnect runs.
+            string rejoiner = "selftest_presence_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            object oldLink = new object(), newLink = new object();
+            bool kept, ended;
+            try
+            {
+                Features.PlayerStats.PlayerStatsStore.BeginSession(rejoiner, oldLink);
+                Features.PlayerStats.PlayerStatsStore.BeginSession(rejoiner, newLink);
+                long creditedOld = Features.PlayerStats.PlayerStatsStore.RollSession(rejoiner, ending: true, owner: oldLink);
+                kept = creditedOld == 0 && Features.PlayerStats.PlayerStatsStore.OnlineNow().Contains(rejoiner);
+                Features.PlayerStats.PlayerStatsStore.RollSession(rejoiner, ending: true, owner: newLink);
+                ended = !Features.PlayerStats.PlayerStatsStore.OnlineNow().Contains(rejoiner);
+            }
+            finally { Features.PlayerStats.PlayerStatsStore.RollSession(rejoiner, ending: true); }
+            r.Add(("Standings: a dropped connection's late disconnect leaves the rejoined session online", kept && ended,
+                   $"keptAfterOldDisconnect={kept} endedByItsOwnDisconnect={ended}"));
 
             return r;
         }

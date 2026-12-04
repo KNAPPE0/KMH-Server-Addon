@@ -74,6 +74,7 @@ namespace KMHServerAddon.Features.Global
             || path == "/api/v1/guilds/invites"
             || path == "/api/v1/guilds/reprove"
             || path == "/api/v1/guilds/status"
+            || path == DiscordLookupBody.Path
             || path == Reports.ReportForwarder.Path;
 
         public static List<string> Fields(Type bodyType)
@@ -141,10 +142,11 @@ namespace KMHServerAddon.Features.Global
             reply("");
             if (backend)
             {
-                reply("  Guild Federation is on, so this server registers a private Colony Nexus Global identity on its own,");
-                reply("  even though nobody set Global up. Nothing below is sent until it has completed registration, and");
+                reply("  The private identity for Guild Federation is turned on, so this server registers with Colony Nexus");
+                reply("  Global although nobody set Global up. Nothing below is sent until it has completed registration, and");
                 reply("  it is never listed: no listing details or mod list - only the heartbeat below and the Guild");
                 reply("  Federation requests at the end. 'kmh global disable' stops all of it.");
+                Section(reply, "Once, to register", typeof(BackendRegisterBody));
             }
             else
             {
@@ -160,10 +162,17 @@ namespace KMHServerAddon.Features.Global
                 Section(reply, "When your mod list changes (mod profile)", typeof(ModProfileBody));
             }
 
-            if (Features.Discord.DiscordBridge.Config?.WorldChatChannelId != 0)
+            // '?? 0': a missing Discord config compared as null != 0 and claimed a bridge that does not exist.
+            bool chat = (Features.Discord.DiscordBridge.Config?.WorldChatChannelId ?? 0) != 0;
+            if (chat)
                 Section(reply, "Per message, only while world chat is bridged", typeof(ChatRelayBody));
             else
                 reply("  World chat relay: not configured, so no chat leaves this server.");
+
+            reply("  Only when a player who linked Discord trades from Discord and was last verified over an hour ago:");
+            Section(reply, "    whether that player is still linked to the same Discord account", typeof(DiscordLookupBody));
+            reply("    'player_global_id' is the id their own join ticket proved here; Global answers for no one else.");
+            reply("");
 
             bool share = cfg?.ShareDiagnostics == true;
             reply($"  Only if the directory asks AND Global.ShareDiagnostics is on (currently {(share ? "ON" : "off")}):");
@@ -176,8 +185,9 @@ namespace KMHServerAddon.Features.Global
             reply($"  Global.AllowOperatorConsole is on (currently {(console ? "ON" : "off")}):");
             if (console)
             {
-                reply("    your server console as it is printed, every few seconds, and the full status export");
-                reply("    including its data folder path and current leaderboard.");
+                reply("    your server console as it is printed, every few seconds, with addresses, paths and secrets masked,");
+                reply("    and a status summary: this server's name and id, build, health and counts. Console lines can");
+                reply("    still name players.");
             }
             else reply("    nothing - the session is declined, and the decline says only that.");
             reply("");
@@ -217,16 +227,19 @@ namespace KMHServerAddon.Features.Global
             }
             else reply("    nothing - the leaderboards stay in game and on your own Discord.");
 
-            bool names = console || reports || boards;
+            bool names = console || reports || boards || chat;
             reply(names
                 ? "  Never sent: player IP addresses, save files, colony contents, config files, or your Discord"
                 : "  Never sent: player IP addresses, player names, save files, colony contents, config files,");
             reply(console ? "  bot token. Console lines CAN contain player names and file paths - that is what a console is."
                 : reports ? "  bot token. A report names the player who sent it, and its console lines may name others."
                 : boards  ? "  bot token. Leaderboards name the players and guilds on them."
+                : chat    ? "  bot token. Relayed world chat names who wrote each line."
                           : "  your Discord bot token, file paths, or anything from KMH-Data other than the fields above.");
+            reply("  Colony Nexus Global also sees this server's own IP address on every request, and keeps it when");
+            reply("  the heartbeat endpoint names only a port.");
             reply("");
-            reply("  Turn it off:   kmh global disable        Unlink entirely: kmh global unlink");
+            reply("  Stop all contact: kmh global disable     Forget the registration here: kmh global unlink");
         }
 
         private static void Section(Action<string> reply, string when, Type body)

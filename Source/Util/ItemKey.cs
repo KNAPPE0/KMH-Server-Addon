@@ -38,6 +38,14 @@ namespace KMHServerAddon.Util
             if (parts.Length > 3) innerDefName = parts[3];
         }
 
+        // Same as (key ?? "").Split(Sep)[0] without the array.
+        public static string DefOf(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return "";
+            int bar = key.IndexOf(Sep);
+            return bar < 0 ? key : key.Substring(0, bar);
+        }
+
         // The def whose label a key should show: the building inside, when there is one.
         public static string DisplayDefOf(string key)
         {

@@ -10,8 +10,8 @@ namespace KMHServerAddon.Features.Quests
             KmhRouter.RegisterHandler(KmhProtocol.Kind.QuestRequest, OnRequest);
             KmhRouter.RegisterHandler(KmhProtocol.Kind.QuestClaim,   OnClaim);
             KmhRouter.RegisterHandler(KmhProtocol.Kind.QuestSubmit,  OnSubmit);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.QuestCancel,  OnCancel);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.QuestPost,    OnPost);
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.QuestCancel,  Util.KmhTradeThrottle.Wrap("quest", OnCancel));
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.QuestPost,    Util.KmhTradeThrottle.Wrap("quest", OnPost));
             KmhRouter.RegisterHandler(KmhProtocol.Kind.QuestApprove, OnApprove);
             KmhRouter.RegisterHandler(KmhProtocol.Kind.QuestAbandon,     OnAbandon);
             KmhRouter.RegisterHandler(KmhProtocol.Kind.QuestSubmitProof, OnSubmitProof);
@@ -48,11 +48,16 @@ namespace KMHServerAddon.Features.Quests
             }
 
             ServerLog.Info($"Quest: {username} posted quest #{id} '{draft.Title}' (bounty {draft.BountySilver}s, kind {draft.Kind})");
-            PlayerStats.PlayerStatsStore.BumpQuestsPosted(username);
             KmhRouter.Notify(client, "positive", $"Quest posted: {draft.Title}");
-
-            BroadcastSnapshot();
+            AfterPost(username);
             SendTreasurySnapshotTo(client);
+        }
+
+        // A player's post counts on the poster's standings; an extension's leaves that to the extension (SDK contract).
+        private static void AfterPost(string poster)
+        {
+            PlayerStats.PlayerStatsStore.BumpQuestsPosted(poster);
+            BroadcastSnapshot();
         }
 
         private static bool TryQuestId(ServerClient client, KmhEnvelope env, out string username, out long questId)
@@ -318,12 +323,7 @@ namespace KMHServerAddon.Features.Quests
         }
 
         // Built for the recipient, so CanDeposit/CanWithdraw reflect their permissions rather than the caller's.
-        private static void SendTreasurySnapshotToUsername(string username)
-        {
-            if (string.IsNullOrEmpty(username)) return;
-            Treasury.Dto.TreasurySnapshot snapshot = Treasury.TreasuryStore.GetSnapshotFor(username);
-            KmhRouter.SendToUsername(username, KmhProtocol.Kind.TreasurySnapshot, snapshot);
-        }
+        private static void SendTreasurySnapshotToUsername(string username) => Treasury.TreasuryHandler.PushTo(username);
 
         private static void SendSnapshotTo(ServerClient client)
         {
@@ -336,7 +336,7 @@ namespace KMHServerAddon.Features.Quests
         internal static void BroadcastSnapshot()
         {
             // Derived once per broadcast, not per recipient: viewers in one guild share a single build+serialize.
-            System.Collections.Generic.HashSet<string> nonPublic = QuestStore.PostersOfNonPublic();
+            System.Collections.Generic.HashSet<string> nonPublic = QuestStore.ViewersBuiltAlone();
             KmhRouter.BroadcastToInterested(KmhProtocol.Kind.QuestSnapshot,
                 u => Features.Guilds.GuildVisibility.SnapshotShareKey(u, nonPublic),
                 u => QuestStore.BuildSnapshot(u));
@@ -344,12 +344,6 @@ namespace KMHServerAddon.Features.Quests
             Features.Reputation.ReputationHandler.BroadcastSnapshot();
         }
 
-        private static void SendTreasurySnapshotTo(ServerClient client)
-        {
-            string username = client?.GetData<UserFile>()?.Username;
-            if (string.IsNullOrEmpty(username)) return;
-            Treasury.Dto.TreasurySnapshot snapshot = Treasury.TreasuryStore.GetSnapshotFor(username);
-            KmhRouter.SendTo(client, KmhProtocol.Kind.TreasurySnapshot, snapshot);
-        }
+        private static void SendTreasurySnapshotTo(ServerClient client) => Treasury.TreasuryHandler.SendSnapshotTo(client);
     }
 }

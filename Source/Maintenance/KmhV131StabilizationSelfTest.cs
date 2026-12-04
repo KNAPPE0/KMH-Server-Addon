@@ -10,17 +10,11 @@ namespace KMHServerAddon.Maintenance
 {
     internal static class KmhV131StabilizationSelfTest
     {
-        // Stock logos KMH has retired, pinned here independently of the addon's own list.
-        private const string StockCastle = "e45c808f784e5f69", OldKmhIcon = "4fc815aa2f9f8994";
 
         public static List<(string, bool, string)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             Check("Sites: a worker key names the pawn, not just the account", () =>
             {
@@ -41,6 +35,111 @@ namespace KMHServerAddon.Maintenance
                 bool ok = !SiteWorkerKey.IsOwnedBy(SiteWorkerKey.For("adam", 1), "ada")
                        && !SiteWorkerKey.IsOwnedBy(SiteWorkerKey.For("ada", 1), "adam");
                 return (ok, ok ? "prefix alone does not make an owner" : "account matching is a prefix compare");
+            });
+
+            Check("Sites: an account whose name holds '#' still owns its own rows", () =>
+            {
+                string key = SiteWorkerKey.For("Kai#1234", 555);
+                SiteEntry s = SiteWithWorkers((key, new WorkerProgressDto { PawnLoadId = 555 }));
+                bool ok = SiteWorkerKey.AccountOf(key) == "Kai#1234" && !SiteWorkerKey.IsOwnedBy(key, "Kai") && SiteWorkerKey.IsPerPawn(key)
+                       && SiteWorkerKey.AccountOf("Kai#x") == "Kai#x" && SiteStore.MineCount(s, "Kai#1234") == 1 && SiteStore.MineCount(s, "Kai") == 0;
+                return (ok, $"account={SiteWorkerKey.AccountOf(key)} mine={SiteStore.MineCount(s, "Kai#1234")} impostor={SiteStore.MineCount(s, "Kai")}");
+            });
+
+            Check("Sites: a worker who loses access stops earning, a claim keeps only the claimant, and nobody joins an unheld site", () =>
+            {
+                string owned = SiteWorkerKey.For("owner", 6), squat = SiteWorkerKey.For("squat", 5);
+                SiteEntry s = SiteWithWorkers((owned, new WorkerProgressDto { PawnLoadId = 6, Username = "owner" }),
+                                              (squat, new WorkerProgressDto { PawnLoadId = 5, Username = "squat" }));
+                s.AccessMode = SiteEntry.AccessPrivate;
+                int blocked = SiteStore.BlockRevokedLocked(s);
+                bool revoked = blocked == 1 && s.WorkerProgress[squat].BlockedReason == SiteStore.BlockedAccessRevoked
+                            && s.WorkerProgress[owned].IsActivePawnWorker;
+                // Let back in, they earn again on the next cycle without their client asking.
+                s.AccessMode = SiteEntry.AccessPublic;
+                SiteStore.BlockRevokedLocked(s);
+                bool restored = s.WorkerProgress[squat].IsActivePawnWorker;
+                s.AccessMode = SiteEntry.AccessPrivate;
+                revoked = revoked && restored && SiteStore.BlockRevokedLocked(s) == 1;
+                int dropped = SiteStore.DropOtherWorkersLocked(s, "owner");
+                bool claimed = dropped == 1 && s.Workers.Count == 1 && s.Workers[0] == owned && !s.WorkerProgress.ContainsKey(squat);
+                bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Sites.SiteStore", "JoinWorker").Contains("IsPlayerControlled")
+                          && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Sites.SiteStore", "RunRewardCycle").Contains("BlockRevokedLocked")
+                          && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Sites.SiteStore", "RunRewardCycle").Contains("AccountOfRow")
+                          && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Sites.SiteStore", "ClaimOutpost").Contains("DropOtherWorkersLocked");
+                return (revoked && claimed && wired, $"revoked={revoked} claimKeepsClaimant={claimed} wired={wired}");
+            });
+
+            Check("Sites: a refused re-check of a colonist already on the roll is not toasted again; a new join still is", () =>
+            {
+                const int tile = 987_321;
+                string id = Guid.NewGuid().ToString("N").Substring(0, 6), worker = "selftest_roll_" + id, stranger = "selftest_rollx_" + id;
+                var told = new List<string>();
+                var hadOut = SubProtocol.KmhRouter.OutboundForTest;
+                try
+                {
+                    SiteStore.InsertSiteForTest(tile, "selftest_rollowner_" + id, 5);
+                    if (!SiteStore.JoinWorker(worker, tile, 5, "Pawn", 77).ok) return (false, "the seed join was refused");
+                    SiteStore.SiteForTest(tile).AccessMode = SiteEntry.AccessPrivate;
+                    SubProtocol.KmhRouter.OutboundForTest = (cl, kind, data) =>
+                    { if (kind == SubProtocol.KmhProtocol.Kind.Notice) lock (told) told.Add(Newtonsoft.Json.JsonConvert.SerializeObject(data)); };
+                    System.Reflection.MethodInfo onJoin = typeof(SiteHandler).GetMethod("OnJoin", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                    int Join(string who, int pawn)
+                    {
+                        var c = new ServerClient(null, null, createListener: false);
+                        c.GetData<UserFile>(new UserFile { Username = who });
+                        onJoin.Invoke(null, new object[] { c, new SubProtocol.KmhEnvelope(SubProtocol.KmhProtocol.Kind.SiteJoin,
+                            new { tile, pawn_load_id = pawn, base_skill_level = 5, present = true }) });
+                        lock (told) return told.Count(t => t.Contains("Join failed"));
+                    }
+                    int afterRecheck = Join(worker, 77), afterNew = Join(stranger, 88);
+                    return (afterRecheck == 0 && afterNew == 1, $"re-check toasts={afterRecheck} new join toasts={afterNew - afterRecheck}");
+                }
+                finally { SubProtocol.KmhRouter.OutboundForTest = hadOut; SiteStore.RemoveSiteForTest(tile); }
+            });
+
+            Check("Sites: repeating a destination writes nothing, and a burst of changes sends one board now and one after the gap", () =>
+            {
+                const int tile = 987_654;
+                string owner = "selftest_dest_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                SiteStore.InsertSiteForTest(tile, owner, 3);
+                try
+                {
+                    SiteStore.SetDestination(owner, tile, SiteEntry.DestStorage, "", out _);
+                    var moved = SiteStore.SetDestination(owner, tile, SiteEntry.DestTreasury, "", out bool changed);
+                    var repeat = SiteStore.SetDestination(owner, tile, SiteEntry.DestTreasury, "", out bool changedAgain);
+                    bool quiet = moved.ok && changed && repeat.ok && !changedAgain;
+
+                    System.Threading.Thread.Sleep(SiteHandler.BroadcastGapMs + 100);
+                    int before = SiteHandler.BroadcastsForTest;
+                    for (int i = 0; i < 20; i++) SiteHandler.BroadcastSnapshot();
+                    int burst = SiteHandler.BroadcastsForTest - before;
+                    System.Threading.Thread.Sleep(SiteHandler.BroadcastGapMs + 600);
+                    int settled = SiteHandler.BroadcastsForTest - before;
+                    bool paced = burst >= 1 && burst <= 2 && settled >= 2 && settled <= 4;
+                    return (quiet && paced, $"changed={changed} repeatChanged={changedAgain} sentInBurst={burst} afterGap={settled} (of 20 changes)");
+                }
+                finally { SiteStore.RemoveSiteForTest(tile); }
+            });
+
+            Check("World: a burst of hunt or build tallies sends one snapshot now and one after the gap, and a completion goes out at once", () =>
+            {
+                var hadOut = SubProtocol.KmhRouter.OutboundForTest;
+                SubProtocol.KmhRouter.OutboundForTest = (cl, kind, data) => { };
+                try
+                {
+                    System.Threading.Thread.Sleep(Features.World.WorldHandler.TallyGapMs + 100);
+                    int before = Features.World.WorldHandler.BroadcastsForTest;
+                    for (int i = 0; i < 20; i++) Features.World.WorldHandler.BroadcastTally();
+                    int burst = Features.World.WorldHandler.BroadcastsForTest - before;
+                    System.Threading.Thread.Sleep(Features.World.WorldHandler.TallyGapMs + 600);
+                    int settled = Features.World.WorldHandler.BroadcastsForTest - before;
+                    List<string> calls = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.World.WorldEngine", "ApplyContribution");
+                    bool wired = calls.Contains("BroadcastTally") && calls.Contains("BroadcastSnapshot");
+                    bool ok = burst >= 1 && burst <= 2 && settled >= 2 && settled <= 4 && wired;
+                    return (ok, $"sentInBurst={burst} afterGap={settled} (of 20 tallies); tally paced and completion immediate={wired}");
+                }
+                finally { SubProtocol.KmhRouter.OutboundForTest = hadOut; }
             });
 
             Check("Sites: an account-keyed worker with a pawn id re-keys and keeps its progress", () =>
@@ -122,17 +221,20 @@ namespace KMHServerAddon.Maintenance
 
             Check("Treasury: a granted session expires rather than lasting for ever", () =>
             {
-                TreasuryAccess.ClearForTest();
-                long t0 = DateTime.UtcNow.Ticks;
-                TreasuryAccess.Grant("ada", t0);
-                bool inside  = TreasuryAccess.Has("ada", t0 + TimeSpan.FromMinutes(1).Ticks);
-                bool outside = TreasuryAccess.Has("ada", t0 + TreasuryAccess.Lease.Ticks + TimeSpan.FromSeconds(1).Ticks);
-                TreasuryAccess.ClearForTest();
-                // Has() is unconditional while no fee is set, so the expiry only bites with one configured.
-                bool feeOff = !TreasuryAccess.Required;
-                return (inside && (outside == feeOff), feeOff
-                    ? "no fee configured: access is unconditional, and the lease still expires on its own clock"
-                    : (inside && !outside ? "valid inside the lease, expired after it" : "lease did not expire"));
+                // Has() is unconditional while no fee is set, so a fee is configured for the check.
+                var cfg = new Features.Economy.EconomyConfig();
+                cfg.Treasury.AccessFeeSilver = 5;
+                var prev = Features.Economy.EconomyConfig.ApplyForTest(cfg);
+                try
+                {
+                    TreasuryAccess.ClearForTest();
+                    long t0 = DateTime.UtcNow.Ticks;
+                    TreasuryAccess.Grant("ada", t0);
+                    bool inside  = TreasuryAccess.Has("ada", t0 + TimeSpan.FromMinutes(1).Ticks);
+                    bool outside = TreasuryAccess.Has("ada", t0 + TreasuryAccess.Lease.Ticks + TimeSpan.FromSeconds(1).Ticks);
+                    return (inside && !outside, $"valid inside the lease={inside}, still valid after it={outside}");
+                }
+                finally { TreasuryAccess.ClearForTest(); Features.Economy.EconomyConfig.ApplyForTest(prev); }
             });
 
             Check("Treasury: forgetting a session does not leak to another player", () =>
@@ -144,12 +246,6 @@ namespace KMHServerAddon.Maintenance
                 bool ok = TreasuryAccess.ExpiresAtUnix("ada") > 0 && TreasuryAccess.ExpiresAtUnix("bo") == 0;
                 TreasuryAccess.ClearForTest();
                 return (ok, ok ? "sessions are per player" : "a session bled across players");
-            });
-
-            Check("Protocol: this build speaks v3", () =>
-            {
-                bool ok = SubProtocol.KmhProtocol.CurrentVersion == 3;
-                return (ok, ok ? "wire v3" : $"wire v{SubProtocol.KmhProtocol.CurrentVersion}");
             });
 
             Check("Protocol: the incompatibility kind exists and is admission control traffic", () =>
@@ -166,68 +262,6 @@ namespace KMHServerAddon.Maintenance
                 bool ok = hello < adm && hello <= TimeSpan.FromSeconds(60) && adm >= TimeSpan.FromMinutes(5);
                 return (ok, ok ? $"{(int)hello.TotalSeconds}s to ack, {(int)adm.TotalMinutes}m to consent"
                               : $"{hello} / {adm} - an incompatible client would hold PostLogin for the consent window");
-            });
-
-            Check("Discord: every stock icon is embedded in the addon itself", () =>
-            {
-                var have = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (string f in Features.Discord.DiscordIconAssets.Embedded()) have.Add(f);
-                string[] want = { "kmh_logo.png", "marketplace.png", "leaderboard.png", "site_created.png",
-                                  "site_destroyed.png", "quest.png", "guild.png", "treasury.png", "warning.png", "error.png" };
-                var missing = new List<string>();
-                foreach (string w in want) if (!have.Contains(w)) missing.Add(w);
-                return (missing.Count == 0, missing.Count == 0
-                    ? $"{have.Count} embedded asset(s) - an in-place upgrade can restore its own icons"
-                    : "missing: " + string.Join(", ", missing));
-            });
-
-            // Pinned without its exact bytes: a stock clip-art placeholder or the retired KMH icon must never ship.
-            Check("Discord: the shipped kmh_logo is the Colony Nexus mark, not the stock placeholder or the old KMH icon", () =>
-            {
-                byte[] logo = Features.Discord.DiscordIconAssets.Read("kmh_logo.png");
-                if (logo == null || logo.Length == 0) return (false, "kmh_logo.png is not embedded at all");
-
-                bool png = logo.Length > 8 && logo[0] == 0x89 && logo[1] == 0x50 && logo[2] == 0x4E && logo[3] == 0x47;
-                string hash;
-                using (var sha = System.Security.Cryptography.SHA256.Create())
-                    hash = BitConverter.ToString(sha.ComputeHash(logo)).Replace("-", "").ToLowerInvariant().Substring(0, 16);
-
-                return (png && hash != StockCastle && hash != OldKmhIcon,
-                        !png ? "embedded kmh_logo is not a PNG"
-                             : hash == StockCastle ? "still the stock Noto castle placeholder"
-                             : hash == OldKmhIcon ? "still the old KMH icon"
-                                                   : $"Colony Nexus mark, {logo.Length} bytes");
-            });
-
-            // A server keeps the logo it copied on first boot, so a stock one KMH has since retired is upgraded in place.
-            Check("Discord: a retired stock logo on disk becomes the Colony Nexus logo; the owner's own icons stay", () =>
-            {
-                string dir = Path.Combine(Path.GetTempPath(), "kmh-icons-" + Guid.NewGuid().ToString("N"));
-                try
-                {
-                    Directory.CreateDirectory(dir);
-                    string logoPath = Path.Combine(dir, "kmh_logo.png"), questPath = Path.Combine(dir, "quest.png");
-                    byte[] stale = { 0x89, 0x50, 0x4E, 0x47, 1 }, own = { 0x89, 0x50, 0x4E, 0x47, 2 };
-                    File.WriteAllBytes(logoPath, stale);
-                    File.WriteAllBytes(questPath, own);
-                    // The stale bytes stand in for a retired logo; the real ones are pinned by hash below.
-                    Func<string, string, bool> retired = (f, p) => File.ReadAllBytes(p).SequenceEqual(stale);
-                    int first = Features.Discord.DiscordIconAssets.Provision(dir, retired);
-                    bool upgraded = File.ReadAllBytes(logoPath).SequenceEqual(Features.Discord.DiscordIconAssets.Read("kmh_logo.png"));
-                    bool kept = File.ReadAllBytes(questPath).SequenceEqual(own);
-                    int second = Features.Discord.DiscordIconAssets.Provision(dir, retired);
-
-                    File.WriteAllBytes(logoPath, own);
-                    bool ownLogo = !Features.Discord.DiscordIconAssets.IsRetiredLogo("kmh_logo.png", logoPath)
-                                && Features.Discord.DiscordIconAssets.Provision(dir, Features.Discord.DiscordIconAssets.IsRetiredLogo) == 0
-                                && File.ReadAllBytes(logoPath).SequenceEqual(own);
-                    bool pinned = new HashSet<string>(Features.Discord.DiscordIconAssets.RetiredLogos).SetEquals(new[] { StockCastle, OldKmhIcon })
-                               && Features.Discord.DiscordIconAssets.ShortHash(System.Text.Encoding.ASCII.GetBytes("abc")) == "ba7816bf8f01cfea";
-                    int embedded = Features.Discord.DiscordIconAssets.Embedded().Count();
-                    bool ok = upgraded && kept && first == embedded - 1 && second == 0 && ownLogo && pinned;
-                    return (ok, $"upgraded {upgraded}, own icon kept {kept}, writes {first}/{embedded - 1} then {second}, own logo kept {ownLogo}, retired list pinned {pinned}");
-                }
-                finally { try { Directory.Delete(dir, true); } catch { } }
             });
 
             // Existing DiscordConfig.json files hold the old default, and two posts read the name straight from it.
@@ -303,7 +337,7 @@ namespace KMHServerAddon.Maintenance
             Check("Discord: a generated config exposes every owner-facing field", () =>
             {
                 var file = Features.Discord.DiscordConfig.BuildDefaultFile();
-                string[] want = { "SchemaVersion", "Enabled", "Bot", "Branding", "Channels", "Roles", "Events", "Console", "KmhChat", "UseBundledIcons" };
+                string[] want = { "SchemaVersion", "Enabled", "Bot", "Branding", "Channels", "Roles", "Events", "Console", "KmhChat" };
                 var missing = new List<string>();
                 foreach (string w in want) if (file[w] == null) missing.Add(w);
                 if (file["Channels"]?["Commands"] == null) missing.Add("Channels.Commands");

@@ -26,7 +26,12 @@ namespace KMHServerAddon.Features.Treasury
                 catch (Exception ex) { r.Add((name, false, $"threw: {ex.GetType().Name}: {ex.Message}")); }
                 finally { TreasuryStore.AtFeePhaseForTest = null; Mail.MailStore.AtSendPhaseForTest = null; }
             }
-            void Die(string at) => TreasuryStore.AtFeePhaseForTest = p => { if (p == at) throw new OperationCanceledException("selftest: died at " + p); };
+            Diagnostics.KmhSelfTestResult.CrashPoint Die(string at)
+            {
+                var cut = new Diagnostics.KmhSelfTestResult.CrashPoint(at);
+                TreasuryStore.AtFeePhaseForTest = cut.At;
+                return cut;
+            }
 
             (bool, string) Confirm(string phase, bool reconcile)
             {
@@ -37,7 +42,7 @@ namespace KMHServerAddon.Features.Treasury
                     if (!TreasuryStore.BeginPendingDeposit(who, new PendingDeposit { TxnId = txn, Kind = PendingDeposit.KindSilver, Silver = 198, Fee = 2 }))
                         return (false, "begin");
                     long pool0 = MarketplaceStore.HousePoolBalance();
-                    if (phase != null) Die(phase);
+                    var cut = phase != null ? Die(phase) : null;
                     try
                     {
                         if (reconcile) TreasuryStore.ReconcileDeposits(who, new[] { txn }, null, 0);
@@ -45,6 +50,7 @@ namespace KMHServerAddon.Features.Treasury
                     }
                     catch (OperationCanceledException) { }
                     TreasuryStore.AtFeePhaseForTest = null;
+                    if (cut?.Fired == false) return (false, $"the run never reached '{phase}', so nothing was interrupted");
                     long poolAtCrash = MarketplaceStore.HousePoolBalance() - pool0;
                     Restart();
                     Boot();
@@ -85,9 +91,10 @@ namespace KMHServerAddon.Features.Treasury
                             return (false, "begin");
                         TreasuryStore.ConfirmDeposits(who, new[] { txn });
                         long credited = MarketplaceStore.HousePoolBalance() - pool0;
-                        if (phase != null) Die(phase);
+                        var cut = phase != null ? Die(phase) : null;
                         try { TreasuryStore.ReverseRolledBackCommits(who, new string[0], null, 0); } catch (OperationCanceledException) { }
                         TreasuryStore.AtFeePhaseForTest = null;
+                        if (cut?.Fired == false) return (false, $"the run never reached '{phase}', so nothing was interrupted");
                         Restart();
                         Boot();
                         TreasuryStore.ReverseRolledBackCommits(who, new string[0], null, 0);
@@ -113,11 +120,12 @@ namespace KMHServerAddon.Features.Treasury
                 try
                 {
                     long pool0 = MarketplaceStore.HousePoolBalance();
-                    Die("vault-saved");
+                    var depositCut = Die("vault-saved");
                     try { TreasuryStore.DepositSilverOwingFee(who, 495, 5, "selftest deposit"); } catch (OperationCanceledException) { }
-                    Die("vault-saved");
+                    var feeCut = Die("vault-saved");
                     try { TreasuryStore.ChargeHouseFee(who, 7, "treasury access fee"); } catch (OperationCanceledException) { }
                     TreasuryStore.AtFeePhaseForTest = null;
+                    if (!depositCut.Fired || !feeCut.Fired) return (false, $"a run never reached 'vault-saved' (deposit={depositCut.Fired} fee={feeCut.Fired})");
                     long atCrash = MarketplaceStore.HousePoolBalance() - pool0;
                     Restart();
                     Boot();
@@ -140,10 +148,12 @@ namespace KMHServerAddon.Features.Treasury
                         cfg.AttachmentFeeFlat = 6; cfg.AttachmentFeePercent = 0;
                         if (!TreasuryStore.DepositSilver(from, 1000, "selftest seed")) return (false, "seed");
                         long pool0 = MarketplaceStore.HousePoolBalance();
-                        Mail.MailStore.AtSendPhaseForTest = p => { if (p == phase) throw new OperationCanceledException("selftest: died at " + p); };
+                        var cut = new Diagnostics.KmhSelfTestResult.CrashPoint(phase);
+                        Mail.MailStore.AtSendPhaseForTest = cut.At;
                         try { Mail.MailStore.Send(from, to, "s", "b", 100, null, null, out _, out _, out _); }
                         catch (OperationCanceledException) { }
                         Mail.MailStore.AtSendPhaseForTest = null;
+                        if (!cut.Fired) return (false, $"the send never reached '{phase}', so nothing was interrupted");
                         long atCrash = MarketplaceStore.HousePoolBalance() - pool0;
                         Transactions.KmhTransactionRepository.RecoverPendingForTest(from);
                         Transactions.KmhTransactionRepository.RecoverPendingForTest(from);

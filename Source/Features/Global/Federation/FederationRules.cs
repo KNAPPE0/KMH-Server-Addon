@@ -72,18 +72,26 @@ namespace KMHServerAddon.Features.Global.Federation
         public static string ProfileProblem(string name, string tag, string description, string color)
             => NameProblem(name) ?? TagProblem(tag) ?? DescriptionProblem(description) ?? ColorProblem(color);
 
-        // These are ceilings; Federation.json can only lower them.
-        public static double SiteOutputPercent(int level) => level >= 9 ? 3 : level >= 6 ? 2 : level >= 3 ? 1 : 0;
-        public static double RoadworksPercent(int level)  => level >= 9 ? 3 : level >= 6 ? 2 : 0;
+        // The one ladder: these are ceilings, which Federation.json can only lower.
+        private static readonly (string Key, int Level, double Value)[] Benefits =
+        {
+            ("tag", 1, 0),
+            ("site_output", 3, 1), ("site_output", 6, 2), ("site_output", 9, 3),
+            ("extra_objective", 5, 0),
+            ("roadworks", 6, 2), ("roadworks", 9, 3),
+            ("renowned", 10, 0),
+        };
 
-        public static List<(string Key, int Level, double Value)> BenefitTable()
-            => new List<(string, int, double)>
-            {
-                ("tag", 1, 0),
-                ("site_output", 3, 1), ("site_output", 6, 2), ("site_output", 9, 3),
-                ("extra_objective", 5, 0),
-                ("roadworks", 6, 2), ("roadworks", 9, 3),
-                ("renowned", 10, 0),
-            };
+        public static IReadOnlyList<(string Key, int Level, double Value)> BenefitTable() => Benefits;
+
+        public static double SiteOutputPercent(int level) => Reached("site_output", level);
+        public static double RoadworksPercent(int level)  => Reached("roadworks", level);
+
+        private static double Reached(string key, int level)
+        {
+            double v = 0;
+            foreach ((string k, int at, double value) in Benefits) if (k == key && level >= at) v = Math.Max(v, value);
+            return v;
+        }
     }
 }

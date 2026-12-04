@@ -1,4 +1,5 @@
 using KMHServerAddon.Persistence;
+using KMHServerAddon.Util;
 
 namespace KMHServerAddon.Features.Media
 {
@@ -40,14 +41,8 @@ namespace KMHServerAddon.Features.Media
             Watch.Clamp();
         }
 
-        internal static int Bound(int v, int lo, int hi) => v < lo ? lo : (v > hi ? hi : v);
-
         // Create only; new fields arrive through the shared boot backfill.
-        public static void EnsureGenerated()
-        {
-            if (!System.IO.File.Exists(KmhDataPaths.MediaConfigFile))
-                JsonFileStore.Save(KmhDataPaths.MediaConfigFile, new MediaConfig());
-        }
+        public static void EnsureGenerated() => JsonFileStore.SaveIfMissing(KmhDataPaths.MediaConfigFile, () => new MediaConfig());
     }
 
     internal sealed class MediaImageSettings
@@ -74,13 +69,13 @@ namespace KMHServerAddon.Features.Media
 
         internal void Clamp()
         {
-            MaxSourceBytes  = MediaConfig.Bound(MaxSourceBytes,  16 * 1024, 64 * 1024 * 1024);
-            MaxOutputBytes  = MediaConfig.Bound(MaxOutputBytes,  16 * 1024, 64 * 1024 * 1024);
-            MaxPixels       = MediaConfig.Bound(MaxPixels,       64 * 64,   64_000_000);
-            MaxDimension    = MediaConfig.Bound(MaxDimension,    64,        16_384);
-            MaxFrames       = MediaConfig.Bound(MaxFrames,       1,         2_000);
-            MaxDecodedMegabytes = MediaConfig.Bound(MaxDecodedMegabytes, 4, 4_096);
-            AnimationMaxHeight  = AnimationMaxHeight <= 0 ? 0 : MediaConfig.Bound(AnimationMaxHeight, 64, 2_048);
+            MaxSourceBytes  = KmhSafe.Clamp(MaxSourceBytes,  16 * 1024, 64 * 1024 * 1024);
+            MaxOutputBytes  = KmhSafe.Clamp(MaxOutputBytes,  16 * 1024, 64 * 1024 * 1024);
+            MaxPixels       = KmhSafe.Clamp(MaxPixels,       64 * 64,   64_000_000);
+            MaxDimension    = KmhSafe.Clamp(MaxDimension,    64,        16_384);
+            MaxFrames       = KmhSafe.Clamp(MaxFrames,       1,         2_000);
+            MaxDecodedMegabytes = KmhSafe.Clamp(MaxDecodedMegabytes, 4, 4_096);
+            AnimationMaxHeight  = AnimationMaxHeight <= 0 ? 0 : KmhSafe.Clamp(AnimationMaxHeight, 64, 2_048);
         }
     }
 
@@ -99,10 +94,10 @@ namespace KMHServerAddon.Features.Media
 
         internal void Clamp()
         {
-            TimeoutSeconds = MediaConfig.Bound(TimeoutSeconds, 2, 120);
-            MaxRedirects   = MediaConfig.Bound(MaxRedirects,   0,  10);
-            MaxResolvesPerWindow = MediaConfig.Bound(MaxResolvesPerWindow, 1, 1_000);
-            ResolveWindowSeconds = MediaConfig.Bound(ResolveWindowSeconds, 1, 3_600);
+            TimeoutSeconds = KmhSafe.Clamp(TimeoutSeconds, 2, 120);
+            MaxRedirects   = KmhSafe.Clamp(MaxRedirects,   0,  10);
+            MaxResolvesPerWindow = KmhSafe.Clamp(MaxResolvesPerWindow, 1, 1_000);
+            ResolveWindowSeconds = KmhSafe.Clamp(ResolveWindowSeconds, 1, 3_600);
         }
     }
 
@@ -116,8 +111,8 @@ namespace KMHServerAddon.Features.Media
 
         internal void Clamp()
         {
-            MaxMegabytes = MediaConfig.Bound(MaxMegabytes, 1,  8_192);
-            TtlMinutes   = MediaConfig.Bound(TtlMinutes,   1, 10_080);
+            MaxMegabytes = KmhSafe.Clamp(MaxMegabytes, 1,  8_192);
+            TtlMinutes   = KmhSafe.Clamp(TtlMinutes,   1, 10_080);
         }
     }
 
@@ -137,18 +132,20 @@ namespace KMHServerAddon.Features.Media
 
         public int MaxFileMegabytes  { get; set; } = 2048;
         public int CacheMaxMegabytes { get; set; } = 8192;
+        // A download bigger than the whole cache is evicted by the sweep right after it, then fetched again on the next ask.
+        internal int FetchLimitMegabytes => System.Math.Min(MaxFileMegabytes, CacheMaxMegabytes);
         public int CacheHours        { get; set; } = 48;   // 0 keeps files until the size cap alone evicts them
         public int MaxConcurrentFetches { get; set; } = 2;
 
         internal void Clamp()
         {
-            MaxSeconds          = MaxSeconds <= 0 ? 0 : MediaConfig.Bound(MaxSeconds, 5, 86_400);
-            MaxConnections      = MediaConfig.Bound(MaxConnections,      4, 4_096);
-            MaxConnectionsPerIp = MediaConfig.Bound(MaxConnectionsPerIp, 1,   256);
-            MaxFileMegabytes    = MediaConfig.Bound(MaxFileMegabytes,   16, 32_768);
-            CacheMaxMegabytes   = MediaConfig.Bound(CacheMaxMegabytes,  64, 262_144);
-            CacheHours          = CacheHours <= 0 ? 0 : MediaConfig.Bound(CacheHours, 1, 8_760);
-            MaxConcurrentFetches = MediaConfig.Bound(MaxConcurrentFetches, 1, 8);
+            MaxSeconds          = MaxSeconds <= 0 ? 0 : KmhSafe.Clamp(MaxSeconds, 5, 86_400);
+            MaxConnections      = KmhSafe.Clamp(MaxConnections,      4, 4_096);
+            MaxConnectionsPerIp = KmhSafe.Clamp(MaxConnectionsPerIp, 1,   256);
+            MaxFileMegabytes    = KmhSafe.Clamp(MaxFileMegabytes,   16, 32_768);
+            CacheMaxMegabytes   = KmhSafe.Clamp(CacheMaxMegabytes,  64, 262_144);
+            CacheHours          = CacheHours <= 0 ? 0 : KmhSafe.Clamp(CacheHours, 1, 8_760);
+            MaxConcurrentFetches = KmhSafe.Clamp(MaxConcurrentFetches, 1, 8);
         }
     }
 
@@ -164,8 +161,8 @@ namespace KMHServerAddon.Features.Media
 
         internal void Clamp()
         {
-            MaxHeight  = MediaConfig.Bound(MaxHeight, 144, 1080);
-            MaxSeconds = MaxSeconds <= 0 ? 0 : MediaConfig.Bound(MaxSeconds, 5, 86_400);
+            MaxHeight  = KmhSafe.Clamp(MaxHeight, 144, 1080);
+            MaxSeconds = MaxSeconds <= 0 ? 0 : KmhSafe.Clamp(MaxSeconds, 5, 86_400);
         }
     }
 }

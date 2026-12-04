@@ -35,12 +35,15 @@ namespace KMHServerAddon.Features.Transport
             return true;
         }
 
+        // Only a slot this limiter admitted is returned: after a config reload swaps limiters, an old connection's
+        // release would otherwise drive the new total negative and quietly raise the cap.
         public void Release(string ip)
         {
             ip = AuthFailThrottle.KeyFor(ip);
-            Interlocked.Decrement(ref _total);
-            if (_perIp.AddOrUpdate(ip, 0, (_, n) => n > 0 ? n - 1 : 0) <= 0)
-                _perIp.TryRemove(new System.Collections.Generic.KeyValuePair<string, int>(ip, 0));
+            bool held = false;
+            int left = _perIp.AddOrUpdate(ip, 0, (_, n) => { held = n > 0; return n > 0 ? n - 1 : 0; });
+            if (held) Interlocked.Decrement(ref _total);
+            if (left <= 0) _perIp.TryRemove(new System.Collections.Generic.KeyValuePair<string, int>(ip, 0));
         }
     }
 

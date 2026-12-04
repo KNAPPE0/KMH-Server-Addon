@@ -12,19 +12,18 @@ namespace KMHServerAddon.Features.Identity
         public const string Developer = "developer";
         public const string Owner     = "owner";
 
-        // Spaced so an extension can slot a role between two of these without renumbering the set.
-        public static int Priority(string role)
-        {
-            switch (Normalize(role))
+        // Priorities spaced so an extension can slot a role between two; colours differ in lightness too, as the label always shows.
+        private static readonly System.Collections.Generic.Dictionary<string, (int Priority, string Label, string Color)> Rows =
+            new System.Collections.Generic.Dictionary<string, (int, string, string)>(StringComparer.Ordinal)
             {
-                case Owner:     return 50;
-                case Developer: return 40;
-                case Admin:     return 30;
-                case Moderator: return 20;
-                case Op:        return 10;
-                default:        return 0;
-            }
-        }
+                [Owner]     = (50, "Owner", "E2C16B"),
+                [Developer] = (40, "Dev",   "7FD1FF"),
+                [Admin]     = (30, "Admin", "FF8A6B"),
+                [Moderator] = (20, "Mod",   "8FD98F"),
+                [Op]        = (10, "OP",    "C0C6CF"),
+            };
+
+        public static int Priority(string role) => Rows.TryGetValue(Normalize(role), out var r) ? r.Priority : 0;
 
         // Everything reads roles through here, or a hand-edited config could produce a second invisible "Admin".
         public static string Normalize(string role)
@@ -46,32 +45,9 @@ namespace KMHServerAddon.Features.Identity
         public static string Higher(string a, string b)
             => Priority(a) >= Priority(b) ? Normalize(a) : Normalize(b);
 
-        public static string DefaultLabel(string role)
-        {
-            switch (Normalize(role))
-            {
-                case Owner:     return "Owner";
-                case Developer: return "Dev";
-                case Admin:     return "Admin";
-                case Moderator: return "Mod";
-                case Op:        return "OP";
-                default:        return "";
-            }
-        }
+        public static string DefaultLabel(string role) => Rows.TryGetValue(Normalize(role), out var r) ? r.Label : "";
 
-        // Separable by lightness as well as hue, and the label always shows, so colour never carries the role alone.
-        public static string DefaultColor(string role)
-        {
-            switch (Normalize(role))
-            {
-                case Owner:     return "E2C16B";
-                case Developer: return "7FD1FF";
-                case Admin:     return "FF8A6B";
-                case Moderator: return "8FD98F";
-                case Op:        return "C0C6CF";
-                default:        return "";
-            }
-        }
+        public static string DefaultColor(string role) => Rows.TryGetValue(Normalize(role), out var r) ? r.Color : "";
 
         public static readonly string[] All = { Owner, Developer, Admin, Moderator, Op };
     }

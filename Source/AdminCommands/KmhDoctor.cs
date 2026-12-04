@@ -60,11 +60,26 @@ namespace KMHServerAddon.AdminCommands
             else if (t.EnableKmhApiTransport && !Features.Transport.KmhApiServer.Running && Maintenance.KmhReadiness.IsReady)
                 Add(DoctorLevel.Warning, $"The Colony Nexus API port {t.KmhApiPort} is not listening, so players use the slower chat transport.",
                     "Check that nothing else uses the port, or set KmhApiPort in Config/Transport.json.");
+            else if (Features.Transport.KmhApiServer.Running)
+            {
+                int kmh = 0, api = 0;
+                foreach (ServerClient c in Network.ServerClients.Keys)
+                {
+                    if (c?.IsVerified != true || !SubProtocol.KmhHandshakeHandler.IsCompatible(c)) continue;
+                    kmh++;
+                    if (Features.Transport.KmhApiServer.IsConnected(c)) api++;
+                }
+                if (ApiUnreached(kmh, api) is DoctorFinding unreached) found.Add(unreached);
+            }
+            if (NoOwner(Features.Identity.StaffConfig.Current.Owners?.Count ?? 0) is DoctorFinding owner) found.Add(owner);
 
             GlobalConfig g = GlobalConfig.Current;
             foreach (GlobalFinding f in GlobalConfigCheck.Inspect(g, GlobalSetupState.Current_.IsRegistered))
                 Add(f.Level == GlobalFindingLevel.Blocker ? DoctorLevel.Problem
                     : f.Level == GlobalFindingLevel.Warn ? DoctorLevel.Warning : DoctorLevel.Info, f.Message, f.Action);
+
+            try { found.AddRange(Features.Discord.DiscordHealth.Collect()); }
+            catch (Exception ex) { Add(DoctorLevel.Warning, "Discord check could not run: " + ex.Message); }
 
             // Federation activity waits for Global; past 7 days Global no longer counts it, and the queue is bounded.
             long oldest = Features.Global.Federation.FederationOutbox.OldestPendingUnix;
@@ -87,10 +102,32 @@ namespace KMHServerAddon.AdminCommands
             else if (Maintenance.KmhConfigMigration.RanThisBoot)
                 Add(DoctorLevel.Info, $"Settings were upgraded to config schema {KmhVersion.ConfigSchema} this boot; your values were kept.",
                     "'kmh migration-report' lists exactly what moved.");
+            if (Features.Discord.DiscordConfig.UnloadableAtUpgrade is string discordUnloadable)
+                Add(DoctorLevel.Problem, $"Config/Discord/DiscordConfig.json does not load ({discordUnloadable}), so the config upgrade left it as it is. "
+                    + "Discord runs on its defaults, and no Discord Administrator is a moderator.",
+                    "Fix the file (if it was set aside, it is the DiscordConfig.json.corrupt-* beside it), set Roles.TrustGuildAdministrators "
+                    + "to true only if Discord Administrators should be moderators, then restart.");
+            if (Features.Discord.DiscordConfig.TrustOffByDefault is string trustOff)
+                Add(DoctorLevel.Warning, "Config/Discord/" + trustOff + ".",
+                    "Leave it false to rely on Roles.Moderators, or set Roles.TrustGuildAdministrators to true in Config/Discord/DiscordConfig.json and restart.");
 
             found.Sort((a, b) => b.Level.CompareTo(a.Level));
             return found;
         }
+
+        // Every Colony Nexus player on chat while the port listens: almost always a port not forwarded or a firewall.
+        internal static DoctorFinding? ApiUnreached(int kmhPlayers, int onApi)
+            => kmhPlayers == 0 || onApi > 0 ? (DoctorFinding?)null
+             : new DoctorFinding(DoctorLevel.Warning,
+                 $"{kmhPlayers} Colony Nexus player(s) are online but none reached the API port {Features.Transport.KmhApiServer.Port}; they use the slower chat transport.",
+                 $"If this lasts past their first minute, forward TCP port {Features.Transport.KmhApiServer.Port} on the router and allow it through the firewall, "
+                 + "or set PublicApiHost in Config/Transport.json if players reach this server under another address.");
+
+        internal static DoctorFinding? NoOwner(int owners)
+            => owners > 0 ? (DoctorFinding?)null
+             : new DoctorFinding(DoctorLevel.Warning,
+                 "No server owner is set, so owner-only commands (restore, season reset, the in-game config editor) work only from this console.",
+                 "Run 'kmh setup owner <RimWorld Together name>' here, or add the name to Owners in Config/Staff.json and 'kmh reload'.");
 
         public static string Summary(List<DoctorFinding> found)
         {

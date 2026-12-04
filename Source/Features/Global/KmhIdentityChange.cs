@@ -143,6 +143,8 @@ namespace KMHServerAddon.Features.Global
             if (!Save(s)) return "KMH-Data/Identity could not be written, so nothing was started.";
 
             if (!KmhGlobalSafety.MayPublishTo(cfg.BaseUrl, out string blocked)) return blocked;
+            // A new link means a new approval; a grant left from an earlier one would be submitted in its place.
+            _grant = "";
             GlobalCallResult r = await SendAsync(OwnerLinksPath, new { server_id = KmhServerIdentity.Id }, null, ct)
                                        .ConfigureAwait(false);
             if (!r.Ok)
@@ -206,7 +208,13 @@ namespace KMHServerAddon.Features.Global
         {
             GlobalCallResult challenge = await SendAsync(ChallengePath, new { server_id = s.ServerId }, _grant, ct)
                                                .ConfigureAwait(false);
-            if (!challenge.Ok) return Refused(s, challenge, "the challenge was refused");
+            if (!challenge.Ok)
+            {
+                // An outage keeps the grant for the next try; a refusal spends it, or every poll would resubmit it.
+                if (KmhGlobalRegistration.Transient(challenge)) return null;
+                _grant = "";
+                return Refused(s, challenge, "the challenge was refused");
+            }
             string challengeId = (string)challenge.Body?["challenge_id"] ?? "";
             if (challengeId.Length == 0) return Refused(s, challenge, "Global returned no challenge");
 
@@ -314,7 +322,7 @@ namespace KMHServerAddon.Features.Global
                     || setup.Current == SetupStage.RegistrationPending)
                     setup.Current = SetupStage.NotStarted;
                 if (!setup.Save()) return "Global moved the id, but KMH-Data could not be written - this server retries.";
-                KmhGlobalRegistrar.ClearRevokedForTest();
+                KmhGlobalRegistrar.ClearRevoked();
             }
             if (!cfg.Save()) return "Global moved the identity, but KMH-Data could not be written - this server retries.";
 
@@ -451,10 +459,7 @@ namespace KMHServerAddon.Features.Global
                 if (s.Stage == IdentityChangeStage.Submitted)
                     return "Colony Nexus Global was already asked and its answer was not seen. Run "
                          + $"'kmh global {kind.ToLowerInvariant()} confirm' to find out first; cancelling now could discard the only key it accepts.";
-                Stop();
-                _grant = "";
-                if (kind != IdentityChangeKind.Rebind) KmhServerKey.DiscardStaged();
-                Clear();
+                DropLocked(s);
                 return kind == IdentityChangeKind.Rebind
                     ? "Stopped waiting for the rebind here. Ask the operator to cancel the ticket too, or it can still be applied."
                     : $"The {kind.ToLowerInvariant()} was abandoned and its new key deleted. The current key is unchanged.";
@@ -462,21 +467,61 @@ namespace KMHServerAddon.Features.Global
             finally { Gate.Release(); }
         }
 
+        // Caller holds Gate. Not for a Submitted change: Global may already hold its key.
+        private static void DropLocked(IdentityChangeState s)
+        {
+            Stop();
+            _grant = "";
+            if (s.Kind != IdentityChangeKind.Rebind) KmhServerKey.DiscardStaged();
+            Clear();
+        }
+
+        // 'kmh global disable' means send Global nothing: a change not yet submitted goes with it; a submitted one must
+        // still learn Global's answer, or the only key Global accepts could be thrown away. Null when nothing was pending.
+        public static string HoldForDisable()
+        {
+            if (!Gate.Wait(CallTimeout)) return "An identity change is busy talking to Colony Nexus Global and was left as it is.";
+            try
+            {
+                IdentityChangeState s = Pending;
+                if (s == null) return null;
+                string what = s.Kind.ToLowerInvariant();
+                if (s.Stage == IdentityChangeStage.Submitted)
+                    return $"The {what} already submitted to Colony Nexus Global keeps checking for its answer, so its key is not lost.";
+                DropLocked(s);
+                return $"The pending {what} was dropped with it.";
+            }
+            finally { Gate.Release(); }
+        }
+
+        // Boot resumes a change only while Global is on, or to finish one Global was already asked about.
+        public static bool ShouldRunAtBoot(GlobalConfig cfg)
+            => cfg.Enabled || cfg.BackendIdentity || Pending?.Stage == IdentityChangeStage.Submitted;
+
+        private static readonly object _loopLock = new object();
+
+        // Locked: boot, the heartbeat and console commands all start it, and two loops leave one Stop cannot reach.
         public static void Start()
         {
-            if (Running) return;
-            IdentityChangeState s = Pending;
-            if (s == null) return;
-            _cts = new CancellationTokenSource();
-            CancellationToken ct = _cts.Token;
-            _loop = Task.Run(() => LoopAsync(s.Kind, ct));
+            lock (_loopLock)
+            {
+                if (Running) return;
+                IdentityChangeState s = Pending;
+                if (s == null) return;
+                _cts = new CancellationTokenSource();
+                CancellationToken ct = _cts.Token;
+                _loop = Task.Run(() => LoopAsync(s.Kind, ct));
+            }
         }
 
         public static void Stop()
         {
-            try { _cts?.Cancel(); } catch (Exception) { }
-            _cts = null;
-            _loop = null;
+            lock (_loopLock)
+            {
+                try { _cts?.Cancel(); } catch (Exception) { }
+                _cts = null;
+                _loop = null;
+            }
         }
 
         internal static bool StillWaiting(IdentityChangeState s, long nowUnix)
@@ -499,10 +544,20 @@ namespace KMHServerAddon.Features.Global
                 s = Pending;
                 if (!StillWaiting(s, DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
                 {
-                    if (s?.Kind == IdentityChangeKind.Rebind)
+                    // Under the gate and only the same record: a new rebind saved meanwhile must not be deleted with it.
+                    if (s?.Kind == IdentityChangeKind.Rebind && Gate.Wait(0))
                     {
-                        Clear();
-                        ServerLog.Warn("Global: the rebind lapsed before the operator applied it. Ask for a new code if it is still needed.");
+                        try
+                        {
+                            IdentityChangeState now = Pending;
+                            if (now?.Kind == IdentityChangeKind.Rebind && now.RebindCode == s.RebindCode
+                                && !StillWaiting(now, DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+                            {
+                                Clear();
+                                ServerLog.Warn("Global: the rebind lapsed before the operator applied it. Ask for a new code if it is still needed.");
+                            }
+                        }
+                        finally { Gate.Release(); }
                     }
                     return;
                 }

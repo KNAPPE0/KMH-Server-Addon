@@ -92,10 +92,7 @@ namespace KMHServerAddon.Features.Discord
         {
             while (!ct.IsCancellationRequested)
             {
-                try
-                {
-                    if (OutboundEnabled && KmhGlobalChatRelay.Available) await PollOnceAsync(ct).ConfigureAwait(false);
-                }
+                try { await TickAsync(ct).ConfigureAwait(false); }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex) { ServerLog.Verbose($"World chat bridge: poll failed ({ex.GetType().Name})."); }
 
@@ -103,10 +100,20 @@ namespace KMHServerAddon.Features.Discord
             }
         }
 
-        private static async Task PollOnceAsync(CancellationToken ct)
+        // Switched off, the next poll primes again rather than replay what was said meanwhile; a bot still connecting
+        // is waited for, or the lines it cannot post yet are marked seen and lost.
+        internal static async Task TickAsync(CancellationToken ct)
+        {
+            if (!OutboundEnabled || !KmhGlobalChatRelay.Available) { lock (_lock) _primed = false; return; }
+            if (DiscordBridge.Ready) await PollOnceAsync(ct).ConfigureAwait(false);
+        }
+
+        internal static bool PrimedForTest { get { lock (_lock) return _primed; } }
+
+        internal static async Task PollOnceAsync(CancellationToken ct)
         {
             List<WorldChatLine> lines = await KmhGlobalChatRelay.RecentAsync(PollLimit, ct).ConfigureAwait(false);
-            if (lines == null || lines.Count == 0) return;
+            if (lines == null) return;
 
             string me = KmhServerIdentity.Id;
             List<string> post = new List<string>();

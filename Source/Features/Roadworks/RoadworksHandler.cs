@@ -22,7 +22,7 @@ namespace KMHServerAddon.Features.Roadworks
             if (string.IsNullOrEmpty(user) || env == null) return;
 
             var op = new Security.KmhOpClaim("roadworks.start", user, env);
-            if (!op.Begin()) { SendSnapshotTo(client); SendTreasuryTo(client, user); return; }
+            if (!op.Begin()) { SendSnapshotTo(client); Treasury.TreasuryHandler.SendSnapshotTo(client); return; }
 
             List<RoadTile> route = ParseRoute(env);
             bool ok = RoadworksStore.TryStartProject(
@@ -40,11 +40,19 @@ namespace KMHServerAddon.Features.Roadworks
             string user = client?.GetData<UserFile>()?.Username;
             if (string.IsNullOrEmpty(user) || env == null) return;
 
-            bool ok = RoadworksStore.CancelProject(user, env.GetLong("project_id", 0), out int refunded, out string reason);
+            long id = env.GetLong("project_id", 0);
+            bool ok = RoadworksStore.CancelProject(user, id, out int refunded, out string reason);
+            string owner = null;
+            // Only someone else's project goes to the site-admin path, or its refusal hides the owner's own reason.
+            if (!ok && !RoadworksStore.Owns(user, id))
+            {
+                owner = RoadworksStore.OwnerOf(id);
+                ok = RoadworksStore.CancelProjectAsSiteAdmin(user, id, Sites.SiteStore.CanAdministerTile, out refunded, out reason);
+            }
             KmhRouter.Notify(client, ok ? "neutral" : "negative",
-                ok ? $"Road project cancelled - {Util.SilverFmt.Format(refunded)} silver returned; finished road stays."
+                ok ? $"Road project cancelled - {Util.SilverFmt.Format(refunded)} silver {(owner == null ? "returned" : $"refunded to {owner}")}; finished road stays."
                    : reason);
-            if (ok) { BroadcastSnapshot(); SendTreasuryTo(client, user); } else SendSnapshotTo(client);
+            if (ok) { BroadcastSnapshot(); Treasury.TreasuryHandler.SendSnapshotTo(client); } else SendSnapshotTo(client);
         }
 
         // Flat parallel arrays: no shape negotiation across client versions.
@@ -69,17 +77,17 @@ namespace KMHServerAddon.Features.Roadworks
         private static long _lastGlobalRevision = -1;
 
         // A segment is world map state and reaches everyone; an unfinished project moves no segment.
+        internal static int BroadcastsForTest;
+
         internal static void BroadcastSnapshot()
         {
-            long rev = RoadworksStore.Revision;
+            System.Threading.Interlocked.Increment(ref BroadcastsForTest);
+            long rev = RoadworksStore.SegmentsRevision;
             bool segmentsChanged = System.Threading.Interlocked.Exchange(ref _lastGlobalRevision, rev) != rev;
             if (segmentsChanged)
                 KmhRouter.BroadcastToVerified(KmhProtocol.Kind.RoadworksSnapshot, u => RoadworksStore.BuildSnapshotFor(u));
             else
                 KmhRouter.BroadcastToInterested(KmhProtocol.Kind.RoadworksSnapshot, u => RoadworksStore.BuildSnapshotFor(u));
         }
-
-        private static void SendTreasuryTo(ServerClient client, string user)
-            => KmhRouter.SendTo(client, KmhProtocol.Kind.TreasurySnapshot, Treasury.TreasuryStore.GetSnapshotFor(user));
     }
 }

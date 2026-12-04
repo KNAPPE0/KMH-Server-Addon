@@ -182,6 +182,44 @@ namespace KMHServerAddon.Maintenance
                 int settled = ChatStore.RebuildMediaIds(legacy);
                 r.Add(("Chat persistence: re-running changes nothing once the ids are right",
                        settled == 0 && webp.MediaId == derived, $"rebuilt={settled}"));
+
+                // The file is owner-editable and the policy may have changed: what it refuses now is not shown from history,
+                // and an id with nothing to derive it from (the cache is wiped at boot) is cleared, not trusted.
+                png.MediaId = "left-over-from-an-older-run";
+                legacy.Channels[ChatChannels.Server].Add(new ChatMessage { Id = 3, Channel = ChatChannels.Server, FromUsername = "Alice",
+                    Body = "odd host", Origin = "discord", SentUtcTicks = now, MediaId = "", ImageUrl = "https://media.evil.example/x/pic.png" });
+                ChatStore.RebuildMediaIds(legacy);
+                ChatMessage odd = legacy.Channels[ChatChannels.Server][2];
+                r.Add(("Chat persistence: a stored link the policy now refuses is dropped, and an id that cannot be derived is cleared",
+                       odd.ImageUrl == "" && png.MediaId == "" && png.ImageUrl.Length > 0 && webp.MediaId == derived,
+                       $"refused link='{odd.ImageUrl}' leftover id='{png.MediaId}' allowed link kept={png.ImageUrl.Length > 0}"));
+
+                // Older saves keyed a DM by the client's spelling, so one pair could own many rings.
+                ChatStore.ResetForTest();
+                var spelled = new ChatStore.PersistedState { NextId = 40 };
+                spelled.Channels["dm:Bob|alice"] = new List<ChatMessage>
+                    { new ChatMessage { Id = 1, FromUsername = "Bob", Body = "one", Origin = "ingame", SentUtcTicks = now - 10 } };
+                spelled.Channels[dm] = new List<ChatMessage>
+                    { new ChatMessage { Id = 2, FromUsername = "Alice", Body = "two", Origin = "ingame", SentUtcTicks = now } };
+                spelled.Channels["dm:alice|" + new string('x', ChatChannels.MaxNamePart + 1)] = new List<ChatMessage>
+                    { new ChatMessage { Id = 3, FromUsername = "Alice", Body = "three", Origin = "ingame", SentUtcTicks = now } };
+                ChatStore.ApplyLoaded(spelled, now);
+                List<ChatMessage> pair = ChatStore.Recent(dm);
+                bool folded = pair.Count == 2 && ChatStore.ChannelCountForTest == 1 && pair.TrueForAll(m => m.Channel == dm);
+                r.Add(("Chat persistence: every spelling of one DM pair loads into one ring, and an overlong name loads none",
+                       folded, $"{pair.Count} line(s) in {ChatStore.ChannelCountForTest} ring(s)"));
+
+                bool held = ChatStore.HasChannelForTest(dm);
+                ChatStore.BuildStateForTest(now + TimeSpan.FromHours(ChatStore.RetentionHours + 1).Ticks);
+                bool dropped = held && !ChatStore.HasChannelForTest(dm);
+                r.Add(("Chat persistence: a ring that has aged out leaves memory when the store is saved", dropped,
+                       $"held={held} dropped={dropped}"));
+
+                ChatMessage lastLine = ChatStore.PostForTest("Alice", ChatChannels.Server, "last of the season", "ingame");
+                ChatStore.ClearForNewSeason();
+                ChatMessage nextLine = ChatStore.PostForTest("Alice", ChatChannels.Server, "first of the next", "ingame");
+                r.Add(("Chat persistence: a season reset never reissues a chat id", lastLine != null && nextLine != null && nextLine.Id > lastLine.Id,
+                       $"before={lastLine?.Id} after={nextLine?.Id}"));
             }
             finally
             {

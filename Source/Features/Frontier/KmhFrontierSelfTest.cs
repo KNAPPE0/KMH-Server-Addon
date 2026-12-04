@@ -557,6 +557,12 @@ namespace KMHServerAddon.Features.Frontier
                    !KmhWorldDirector.ReconcileLists(healthy, new List<int> { 10 }, new List<long> { 5 }, out _, out _),
                    "logging a correction every clean boot is noise that hides the real ones"));
 
+            List<string> tick = KMHServerAddon.Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Frontier.KmhWorldDirector", "Tick");
+            bool slotsFollow = tick.Contains("SlotHoldingOutpostTiles") && tick.Contains("ReconcileLists")
+                            && KMHServerAddon.Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Sites.SiteStore", "ClaimOutpost").Contains("NoteOutpost");
+            r.Add(("Frontier: a captured outpost gives its director slot back at once, and every tick re-derives the slots held",
+                   slotsFollow, slotsFollow ? "" : "THE OUTPOST CAP STAYS FULL OF CAPTURED LOCATIONS UNTIL A RESTART"));
+
             r.Add(("Frontier: a dormant location can be woken and holds no slot while it sleeps",
                    Sites.SiteOutposts.CanTransition(Sites.Dto.SiteEntry.OutpostDormant, Sites.Dto.SiteEntry.OutpostDerelict)
                    && !Sites.SiteOutposts.IsContested(Sites.Dto.SiteEntry.OutpostDormant)
@@ -661,6 +667,11 @@ namespace KMHServerAddon.Features.Frontier
                    && FrontierScale.Cost(scaleCfg, 2.0) == 300 && FrontierScale.Reward(scaleCfg, 2.0) == 1000
                    && FrontierScale.Cost(scaleCfg, 5.0) == 750 && FrontierScale.Reward(scaleCfg, 5.0) == 2500,
                    $"x2 -> {FrontierScale.Cost(scaleCfg, 2.0)} for {FrontierScale.Reward(scaleCfg, 2.0)}"));
+
+            // A reclaim always costs at least one unit; an unscalable multiplier must not make it free.
+            r.Add(("Frontier: a scale that is not a number costs the floor, never nothing",
+                   FrontierScale.Cost(scaleCfg, double.NaN) == 1 && FrontierScale.Reward(scaleCfg, double.NaN) == 0,
+                   $"cost={FrontierScale.Cost(scaleCfg, double.NaN)} reward={FrontierScale.Reward(scaleCfg, double.NaN)}"));
 
             // Zeroed weights are how an owner turns this off, and reclaim must then be exactly unscaled.
             var flatCfg = new FrontierConfig

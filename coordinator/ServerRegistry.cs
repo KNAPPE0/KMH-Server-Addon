@@ -53,8 +53,14 @@ namespace KmhDiscordCoordinator
         private readonly object _lock = new object();
         private readonly Dictionary<string, LiveServer> _byAlias = new Dictionary<string, LiveServer>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<ulong, string> _channelOwner = new Dictionary<ulong, string>();
-        private readonly ConcurrentDictionary<string, TaskCompletionSource<KmhDiscordCommandResult>> _pending
-            = new ConcurrentDictionary<string, TaskCompletionSource<KmhDiscordCommandResult>>();
+        private sealed class Pending
+        {
+            public readonly TaskCompletionSource<KmhDiscordCommandResult> Answer =
+                new TaskCompletionSource<KmhDiscordCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            public string ServerId = "";
+        }
+
+        private readonly ConcurrentDictionary<string, Pending> _pending = new ConcurrentDictionary<string, Pending>();
 
         private readonly CoordinatorConfig _cfg;
         private readonly Func<DateTimeOffset> _clock;
@@ -198,26 +204,44 @@ namespace KmhDiscordCoordinator
             }
         }
 
-        public Task<KmhDiscordCommandResult> Await(string requestId, TimeSpan timeout, CancellationToken ct)
+        public Task<KmhDiscordCommandResult> Await(string requestId, TimeSpan timeout, LiveServer target)
         {
-            TaskCompletionSource<KmhDiscordCommandResult> tcs =
-                new TaskCompletionSource<KmhDiscordCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _pending[requestId] = tcs;
+            var p = new Pending { ServerId = target?.ServerId ?? "" };
+            _pending[requestId] = p;
 
             // Registered before the wait so an early result is never dropped; the timer keeps the dictionary bounded.
-            _ = Task.Delay(timeout, ct).ContinueWith(_ =>
+            _ = Task.Delay(timeout).ContinueWith(_ =>
             {
-                if (_pending.TryRemove(requestId, out TaskCompletionSource<KmhDiscordCommandResult> late))
-                    late.TrySetResult(KmhDiscordCommandResult.Error(
+                if (_pending.TryRemove(requestId, out Pending late))
+                    late.Answer.TrySetResult(KmhDiscordCommandResult.Error(
                         "The server did not respond in time.", KmhDiscordError.Timeout));
             }, TaskScheduler.Default);
 
-            return tcs.Task;
+            return p.Answer.Task;
         }
 
-        public bool Complete(string requestId, KmhDiscordCommandResult result)
-            => _pending.TryRemove(requestId, out TaskCompletionSource<KmhDiscordCommandResult> tcs)
-               && tcs.TrySetResult(result);
+        public bool IsAwaited(string requestId) => !string.IsNullOrEmpty(requestId) && _pending.ContainsKey(requestId);
+
+        // A command whose caller already saw "timed out" is not delivered, or the server would run it after a retry.
+        private bool StillWanted(KmhDiscordInbound ev)
+            => ev == null ? false
+             : ev.Kind == KmhDiscordInboundKind.Command   ? IsAwaited(ev.Command?.RequestId)
+             : ev.Kind == KmhDiscordInboundKind.Component ? IsAwaited(ev.InteractionId)
+             : true;
+
+        public List<KmhDiscordInbound> TakeDeliverable(LiveServer s, int max)
+        {
+            List<KmhDiscordInbound> batch = new List<KmhDiscordInbound>();
+            while (batch.Count < max && s.Inbox.TryDequeue(out KmhDiscordInbound ev))
+                if (StillWanted(ev)) batch.Add(ev);
+            return batch;
+        }
+
+        // Only the server a request went to may answer it: request ids travel to every server's own inbox only.
+        public bool Complete(LiveServer from, string requestId, KmhDiscordCommandResult result)
+            => _pending.TryGetValue(requestId, out Pending p) && p.ServerId == (from?.ServerId ?? "")
+               && _pending.TryRemove(new KeyValuePair<string, Pending>(requestId, p))
+               && p.Answer.TrySetResult(result);
 
         public int PendingCount => _pending.Count;
     }

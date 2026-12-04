@@ -139,23 +139,39 @@ namespace KmhDiscordCoordinator
             CoordinatorConfig cfg = TwoServers();
             ServerRegistry reg = new ServerRegistry(cfg);
 
+            LiveServer t = reg.ByAlias("test-current");
+            LiveServer v = reg.ByAlias("vanilla");
+
             KmhDiscordCommandResult timedOut = reg
-                .Await("req-1", TimeSpan.FromMilliseconds(80), CancellationToken.None).GetAwaiter().GetResult();
+                .Await("req-1", TimeSpan.FromMilliseconds(80), t).GetAwaiter().GetResult();
             bool says = timedOut.IsError && timedOut.ErrorCode == KmhDiscordError.Timeout;
             r.Add(("timeouts: a silent server produces a stated timeout, not a hang", says, timedOut.Content));
 
             bool swept = reg.PendingCount == 0;
             r.Add(("timeouts: the pending map does not grow after a timeout", swept, $"pending={reg.PendingCount}"));
 
-            Task<KmhDiscordCommandResult> pending = reg.Await("req-2", TimeSpan.FromSeconds(5), CancellationToken.None);
-            bool accepted = reg.Complete("req-2", KmhDiscordCommandResult.Text("done"));
+            Task<KmhDiscordCommandResult> pending = reg.Await("req-2", TimeSpan.FromSeconds(5), t);
+            bool foreign = !reg.Complete(v, "req-2", KmhDiscordCommandResult.Text("forged")) && reg.IsAwaited("req-2");
+            bool accepted = reg.Complete(t, "req-2", KmhDiscordCommandResult.Text("done"));
             bool answered = pending.GetAwaiter().GetResult().Content == "done";
-            r.Add(("timeouts: a result completes exactly the request it names", accepted && answered, ""));
+            r.Add(("timeouts: a result completes exactly the request it names, and only from the server it went to",
+                   foreign && accepted && answered, $"foreignRefused={foreign}"));
 
-            bool secondIgnored = !reg.Complete("req-2", KmhDiscordCommandResult.Text("again"));
+            bool secondIgnored = !reg.Complete(t, "req-2", KmhDiscordCommandResult.Text("again"));
             r.Add(("timeouts: a duplicate result for the same request is dropped", secondIgnored, ""));
 
-            LiveServer v = reg.ByAlias("vanilla");
+            KmhDiscordInbound Cmd(string id) => new KmhDiscordInbound { Kind = KmhDiscordInboundKind.Command, Command = new KmhDiscordCommandRequest { RequestId = id } };
+            KmhDiscordInbound Click(string id) => new KmhDiscordInbound { Kind = KmhDiscordInboundKind.Component, InteractionId = id };
+            Task<KmhDiscordCommandResult> live = reg.Await("req-3", TimeSpan.FromMilliseconds(80), t);
+            t.Enqueue(Cmd("req-3")); t.Enqueue(Click("req-3")); t.Enqueue(new KmhDiscordInbound { Kind = KmhDiscordInboundKind.Message });
+            int whileWaiting = reg.TakeDeliverable(t, 64).Count;
+            live.GetAwaiter().GetResult();
+            t.Enqueue(Cmd("req-3")); t.Enqueue(Click("req-3")); t.Enqueue(new KmhDiscordInbound { Kind = KmhDiscordInboundKind.Message });
+            List<KmhDiscordInbound> after = reg.TakeDeliverable(t, 64);
+            bool ok = whileWaiting == 3 && after.Count == 1 && after[0].Kind == KmhDiscordInboundKind.Message;
+            r.Add(("timeouts: a command the user already saw time out is never delivered to its server", ok,
+                   $"whileWaiting={whileWaiting} afterTimeout={after.Count}"));
+
             for (int i = 0; i < LiveServer.MaxQueued + 50; i++)
                 v.Enqueue(new KmhDiscordInbound { Kind = KmhDiscordInboundKind.Message });
             bool bounded = v.Inbox.Count <= LiveServer.MaxQueued && v.Dropped >= 50;
@@ -170,6 +186,16 @@ namespace KmhDiscordCoordinator
 
             r.Add(("slash: the coordinator answers only its own paths",
                    KmhSlashTree.IsCoordinatorPath("servers") && !KmhSlashTree.IsCoordinatorPath("players"), ""));
+
+            // A path kept here but not answered locally reads "Unknown command" (how /kmh help broke).
+            ServerRegistry reg = new ServerRegistry(TwoServers());
+            List<string> unanswered = KmhSlashTree.CoordinatorPaths
+                .Where(p => (CommandRouter.Local(reg, 0, p)?.Content ?? "").StartsWith("Unknown command", StringComparison.Ordinal)).ToList();
+            r.Add(("slash: every coordinator path has a local answer; help goes to a game server",
+                   unanswered.Count == 0 && !KmhSlashTree.IsCoordinatorPath("help"), "unanswered: " + string.Join(", ", unanswered)));
+            KmhDiscordCommandResult servers = CommandRouter.Local(reg, 0, "servers");
+            r.Add(("slash: the fleet list is compact text, not an embed",
+                   servers.Embeds == null || servers.Embeds.Count == 0, servers.Content ?? ""));
 
             r.Add(("slash: a routed path names the capability it needs",
                    KmhSlashTree.CapabilityFor("market.list") == KmhDiscordCapability.Marketplace

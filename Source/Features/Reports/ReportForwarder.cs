@@ -64,32 +64,34 @@ namespace KMHServerAddon.Features.Reports
                 // The player kept it from the developers: nothing here sends it, whatever the queue says.
                 if (!r.WantsDevelopers)
                 {
-                    r.ForwardState = ReportForwardStates.Off;
-                    r.LastError = "the player did not send it to the Colony Nexus developers";
-                    ReportStore.Update(r);
+                    ReportStore.Change(id, x => StopForwarding(x, "the player did not send it to the Colony Nexus developers"));
                     continue;
                 }
                 if (!can)
                 {
                     // Turned off: what was waiting stays here rather than leaving later. Other reasons just wait.
                     if (GlobalConfig.Current?.ForwardReports != true)
-                    {
-                        r.ForwardState = ReportForwardStates.Off;
-                        r.LastError = "Global.ForwardReports was turned off";
-                        ReportStore.Update(r);
-                    }
+                        ReportStore.Change(id, x => StopForwarding(x, "Global.ForwardReports was turned off"));
                     continue;
                 }
                 if (r.NextAttemptUnix > now.ToUnixTimeSeconds()) continue;
 
                 tried++;
                 GlobalCallResult res = await SendAsync(r, now, ct).ConfigureAwait(false);
-                if (Settle(r, res, now)) sent++;
-                ReportStore.Update(r);
+                bool delivered = false;
+                // Settled on a fresh read: a triage or a widened resend made during the send is kept.
                 // Relayed, never shown here: once Global holds it this server keeps no copy.
-                if (r.ForwardState == ReportForwardStates.Sent && !r.StaffVisible) ReportStore.Delete(r.ReportId);
+                ReportStore.Change(id, x => delivered = Settle(x, res, now),
+                                   x => x.ForwardState == ReportForwardStates.Sent && !x.StaffVisible);
+                if (delivered) sent++;
             }
             return sent;
+        }
+
+        private static void StopForwarding(StoredReport r, string why)
+        {
+            r.ForwardState = ReportForwardStates.Off;
+            r.LastError = why;
         }
 
         internal static ReportBody BodyFor(StoredReport r, DateTimeOffset now)
@@ -164,10 +166,17 @@ namespace KMHServerAddon.Features.Reports
             {
                 if (r.ForwardState != ReportForwardStates.Failed && r.ForwardState != ReportForwardStates.Off) continue;
                 if (!r.WantsDevelopers) continue;
-                r.ForwardState = ReportForwardStates.Pending;
-                r.ForwardAttempts = 0;
-                r.NextAttemptUnix = 0;
-                if (ReportStore.Update(r)) n++;
+                bool requeued = false;
+                // Checked again on the file under the store's lock, as the forwarder writes it.
+                StoredReport saved = ReportStore.Change(r.ReportId, x =>
+                {
+                    if ((x.ForwardState != ReportForwardStates.Failed && x.ForwardState != ReportForwardStates.Off) || !x.WantsDevelopers) return;
+                    x.ForwardState = ReportForwardStates.Pending;
+                    x.ForwardAttempts = 0;
+                    x.NextAttemptUnix = 0;
+                    requeued = true;
+                });
+                if (saved != null && requeued) n++;
             }
             if (n > 0) Nudge();
             return n;

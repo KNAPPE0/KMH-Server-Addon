@@ -1,8 +1,10 @@
 # Builds every Server Addon release asset: SDK nupkg, media-tools zip, and a framework-dependent plus a self-contained
 # zip for each of six RIDs (win-x64/x86/arm64, linux-x64/arm/arm64), then verifies each zip's payload.
-# Usage: .\release-all.ps1 [-NoClean]   (-NoClean keeps this version's existing assets)
+# Usage: .\release-all.ps1 [-NoClean] [-Replace]   (-NoClean keeps this version's existing assets)
+# A version's assets are built once: a published version is never rebuilt (fix = new version). -Replace only before upload.
 param(
-    [switch]$NoClean
+    [switch]$NoClean,
+    [switch]$Replace
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,17 +39,20 @@ if (-not (Test-Path $releases)) {
 
 $version = Get-ProjectVersion -ProjectPath $project
 
+$existing = @(Get-ChildItem $releases -File -ErrorAction SilentlyContinue |
+    Where-Object {
+        $_.Name -like "KMH-ColonyNexus-ServerAddon-v$version-*.zip" -or
+        # The pre-rebrand name, so a stale zip under it cannot be picked up by the bundle.
+        $_.Name -like "KMHServerAddon-v$version-*.zip" -or
+        $_.Name -like "KMH-MediaTools-v$version.zip" -or
+        $_.Name -like "KMH.Sdk.Server.$version*.nupkg"
+    })
+if (-not $NoClean -and $existing.Count -gt 0 -and -not $Replace) {
+    throw "v$version assets already exist ($($existing.Count) file(s)). A version that may be published is not rebuilt in place: raise the version, or pass -Replace if nothing was uploaded."
+}
 if (-not $NoClean) {
     Write-Host "[release] Cleaning old v$version generated assets."
-    Get-ChildItem $releases -File -ErrorAction SilentlyContinue |
-        Where-Object {
-            $_.Name -like "KMH-ColonyNexus-ServerAddon-v$version-*.zip" -or
-            # The pre-rebrand name, so a stale zip under it cannot be picked up by the bundle.
-            $_.Name -like "KMHServerAddon-v$version-*.zip" -or
-            $_.Name -like "KMH-MediaTools-v$version.zip" -or
-            $_.Name -like "KMH.Sdk.Server.$version*.nupkg"
-        } |
-        Remove-Item -Force
+    $existing | Remove-Item -Force
 }
 
 # Both layouts for every RID: a host that can't install .NET 10 needs the self-contained zip for its own platform.
@@ -138,7 +143,7 @@ foreach ($rid in $expected) {
     try {
         # Multi-file zips ship the image libraries loose (deploy.ps1 checks single-file); every zip needs the notices.
         $names = @($zip.Entries | ForEach-Object { $_.FullName })
-        $mustShip = @("THIRD-PARTY-NOTICES.txt", "LICENSE", "KMH-Data/Icons/LICENSE-Apache-2.0.txt")
+        $mustShip = @("THIRD-PARTY-NOTICES.txt", "LICENSE", "PRIVACY.md", "SECURITY.md", "KMH-Data/README.txt", $(if ($rid -like "win-*") { "Setup Colony Nexus Server.cmd" } else { "setup.sh" }))
         if ($rid -like "*-selfcontained") { $mustShip += @("SixLabors.Fonts.dll", "SixLabors.ImageSharp.Drawing.dll", "SixLabors.ImageSharp.dll",
                                                             "SixLabors.PolygonClipper.dll", "System.IO.Hashing.dll",
                                                             "DOTNET-RUNTIME-LICENSE.TXT", "DOTNET-RUNTIME-THIRD-PARTY-NOTICES.TXT") }
@@ -174,11 +179,21 @@ if ($stale.Count -gt 0) {
 Write-Host "[release] All $($expected.Count) targets verified current from their packaged binaries." -ForegroundColor Green
 
 Write-Host ""
+Write-Host "==== Setup bootstrap scripts ====" -ForegroundColor Cyan
+& (Join-Path $PSScriptRoot "New-SetupBootstrap.ps1") -ReleaseDir $releases -Version $version
+
+Write-Host ""
+Write-Host "==== Windows setup program ====" -ForegroundColor Cyan
+& (Join-Path $PSScriptRoot "New-SetupInstaller.ps1") -ReleaseDir $releases -Version $version
+
+Write-Host ""
 Write-Host "[release] Done. Upload these assets to the GitHub release:" -ForegroundColor Green
 Get-ChildItem $releases -File |
     Where-Object {
         $_.Name -like "KMH-ColonyNexus-ServerAddon-v$version-*.zip" -or
-        $_.Name -like "KMH.Sdk.Server.$version*.nupkg"
+        $_.Name -like "KMH.Sdk.Server.$version*.nupkg" -or
+        $_.Name -like "colony-nexus-setup.*" -or
+        $_.Name -eq "Colony-Nexus-Server-Setup.exe"
     } |
     Sort-Object Name |
     ForEach-Object {

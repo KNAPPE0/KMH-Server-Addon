@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using Discord;
 using KMHServerAddon.Diagnostics;
@@ -31,33 +32,72 @@ namespace KMHServerAddon.Features.Chat
                 return;
             }
 
-            _ = Task.Run(async () =>
+            Task<(string Url, string Reason)> answer = Resolve(username, reference, channelId, messageId, attachmentId, DateTime.UtcNow);
+            if (answer == null) { Reply(client, reference, "", "too many media refreshes - wait a moment"); return; }
+            _ = answer.ContinueWith(t =>
             {
-                try
-                {
-                    string fresh = await ReacquireAsync(channelId, messageId, attachmentId).ConfigureAwait(false);
-                    if (string.IsNullOrEmpty(fresh))
-                    {
-                        // A final answer, so the client stops offering a retry that can never succeed.
-                        Reply(client, reference, "", "the original Discord message is no longer available");
-                        return;
-                    }
-
-                    // A refreshed link is not privileged, so it faces the same vetting as any other.
-                    string vetted = ChatImagePolicy.Vet(ChatConfig.Current, fresh, typedByPlayer: false,
-                                                       knownImage: true, out string why);
-                    if (string.IsNullOrEmpty(vetted)) { Reply(client, reference, "", $"refused: {why}"); return; }
-
-                    ServerLog.Debug($"Chat media refresh: {reference} -> fresh url for {username}");
-                    Reply(client, reference, vetted, "");
-                }
-                catch (Exception ex)
-                {
-                    ServerLog.Warn($"Chat media refresh failed for {reference}: {ex.Message}");
-                    Reply(client, reference, "", "could not reach Discord to refresh that media");
-                }
-            });
+                (string url, string reason) = t.Status == TaskStatus.RanToCompletion ? t.Result : ("", "could not reach Discord to refresh that media");
+                Reply(client, reference, url, reason);
+            }, TaskScheduler.Default);
         }
+
+        // With no message cache each refresh is a Discord REST call, so answers are kept, shared and rationed.
+        internal const int RefreshesPerMinute = 10, MaxRemembered = 512;
+        internal static readonly TimeSpan RememberFor = TimeSpan.FromHours(1);
+        private static readonly object _gate = new object();
+        private static readonly Dictionary<string, (string Url, DateTime At)> _answers = new Dictionary<string, (string, DateTime)>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, Task<(string Url, string Reason)>> _inFlight = new Dictionary<string, Task<(string, string)>>(StringComparer.Ordinal);
+        private static readonly Util.KmhRateWindow _perUser = new Util.KmhRateWindow();
+        internal static Func<ulong, ulong, ulong, Task<string>> ReacquireForTest;
+
+        // Null when the player is over the fresh-lookup rate; cached or in-flight answers are free.
+        internal static Task<(string Url, string Reason)> Resolve(string username, string reference, ulong channelId, ulong messageId,
+                                                                 ulong attachmentId, DateTime now)
+        {
+            lock (_gate)
+            {
+                if (_answers.TryGetValue(reference, out var known) && now - known.At < RememberFor
+                    && !ChatDiscordMedia.IsExpired(known.Url, now))
+                    return Task.FromResult((known.Url, ""));
+                if (_inFlight.TryGetValue(reference, out var running)) return running;
+                if (!_perUser.Allow(username, now.Ticks, RefreshesPerMinute, 60)) return null;
+                Task<(string, string)> started = Task.Run(() => FetchAsync(reference, channelId, messageId, attachmentId));
+                _inFlight[reference] = started;
+                return started;
+            }
+        }
+
+        private static async Task<(string Url, string Reason)> FetchAsync(string reference, ulong channelId, ulong messageId, ulong attachmentId)
+        {
+            try
+            {
+                string fresh = ReacquireForTest != null
+                    ? await ReacquireForTest(channelId, messageId, attachmentId).ConfigureAwait(false)
+                    : await ReacquireAsync(channelId, messageId, attachmentId).ConfigureAwait(false);
+                // A final answer, so the client stops offering a retry that can never succeed.
+                if (string.IsNullOrEmpty(fresh)) return ("", "the original Discord message is no longer available");
+
+                // A refreshed link is not privileged, so it faces the same vetting as any other.
+                string vetted = ChatImagePolicy.Vet(ChatConfig.Current, fresh, typedByPlayer: false, knownImage: true, out string why);
+                if (string.IsNullOrEmpty(vetted)) return ("", $"refused: {why}");
+
+                lock (_gate)
+                {
+                    if (_answers.Count >= MaxRemembered) _answers.Clear();
+                    _answers[reference] = (vetted, DateTime.UtcNow);
+                }
+                ServerLog.Debug($"Chat media refresh: {reference} -> fresh url");
+                return (vetted, "");
+            }
+            catch (Exception ex)
+            {
+                ServerLog.Warn($"Chat media refresh failed for {reference}: {ex.Message}");
+                return ("", "could not reach Discord to refresh that media");
+            }
+            finally { lock (_gate) _inFlight.Remove(reference); }
+        }
+
+        internal static void ResetForTest() { lock (_gate) { _answers.Clear(); _inFlight.Clear(); _perUser.Clear(); } }
 
         internal static async Task<string> ReacquireAsync(ulong channelId, ulong messageId, ulong attachmentId)
         {

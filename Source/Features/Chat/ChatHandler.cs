@@ -16,21 +16,27 @@ namespace KMHServerAddon.Features.Chat
             KmhRouter.RegisterHandler(KmhProtocol.Kind.ChatRemove,        OnRemove);
         }
 
+        // A DM's words stay between its two players: the log reaches support bundles, Discord and the operator console.
+        internal static string LogLine(string channel, string from, string body)
+            => ChatChannels.TryParseDm(channel, out _, out _)
+                ? $"chat[{channel}] {from}: ({(body ?? "").Length} characters)"
+                : $"chat[{channel}] {from}: {body}";
+
         private static void OnSend(ServerClient client, KmhEnvelope env)
         {
             string from = client?.GetData<UserFile>()?.Username;
             if (string.IsNullOrEmpty(from)) return;
-            string channel = env?.GetString("channel") ?? ChatChannels.Server;
+            string channel = Canonical(from, env?.GetString("channel") ?? ChatChannels.Server);
             string body    = env?.GetString("body") ?? "";
             string token   = env?.GetString("token");
 
-            if (!CanAccess(from, channel)) { KmhRouter.Notify(client, "negative", "You can't post to that channel."); return; }
+            if (channel == null) { KmhRouter.Notify(client, "negative", "You can't post to that channel."); return; }
 
             // Refused rather than filtered on the way out, since a DM has one recipient and the sender can simply be told.
             if (ChatChannels.TryParseDm(channel, out string dmA, out string dmB))
             {
                 string other = string.Equals(dmA, from, StringComparison.OrdinalIgnoreCase) ? dmB : dmA;
-                if (ChatModerationStore.IsBlocked(other, from))
+                if (ChatModerationStore.Enforces(other, from))
                 {
                     KmhRouter.Notify(client, "negative",
                         $"{other} has blocked you - your message was not delivered.");
@@ -46,7 +52,7 @@ namespace KMHServerAddon.Features.Chat
                     KmhRouter.Notify(client, "negative", reason ?? "Message couldn't be sent.");
                 return;
             }
-            Diagnostics.ServerLog.Info($"chat[{msg.Channel}] {from}: {msg.Body}");
+            Diagnostics.ServerLog.Info(LogLine(msg.Channel, from, msg.Body));
             Broadcast(msg);
             Features.Discord.KmhChatDiscordBridge.RelayOutbound(msg);
             // Only lines typed here: relaying a bridged line would echo it back out through the other bridge.
@@ -66,9 +72,9 @@ namespace KMHServerAddon.Features.Chat
         {
             if (client == null) return;
             string user = client.GetData<UserFile>()?.Username;
-            string channel = env?.GetString("channel") ?? ChatChannels.Server;
-            if (string.IsNullOrEmpty(user) || !CanAccess(user, channel)) return;
-            List<Dto.ChatMessage> recent = ChatModerationStore.FilterOut(ChatStore.Recent(channel), ChatModerationStore.BlockedSetFor(user));
+            string channel = Canonical(user, env?.GetString("channel") ?? ChatChannels.Server);
+            if (channel == null) return;
+            List<Dto.ChatMessage> recent = ChatModerationStore.FilterOut(ChatStore.Recent(channel), ChatModerationStore.EnforcedSetFor(user));
             KmhRouter.SendTo(client, KmhProtocol.Kind.ChatSnapshot, new { channel, messages = recent });
         }
 
@@ -76,10 +82,11 @@ namespace KMHServerAddon.Features.Chat
         {
             string user = client?.GetData<UserFile>()?.Username;
             if (string.IsNullOrEmpty(user)) return;
-            if (!ChatConfig.Current.Blocking.Enabled) { KmhRouter.Notify(client, "negative", "Blocking is disabled on this server."); return; }
             string target = env?.GetString("username") ?? "";
             bool on = env?.GetBool("on") ?? true;
             if (string.IsNullOrEmpty(target)) return;
+            // Switched off, nothing new is blocked, but a player can always clear what they set before.
+            if (on && !ChatConfig.Current.Blocking.Enabled) { KmhRouter.Notify(client, "negative", "Blocking is disabled on this server."); return; }
 
             if (ChatModerationStore.SetBlock(user, target, on, out string refusal))
             {
@@ -103,7 +110,7 @@ namespace KMHServerAddon.Features.Chat
             string user = client?.GetData<UserFile>()?.Username;
             if (!CanModerate(client)) { KmhRouter.Notify(client, "negative", "Removing messages is staff-only."); return; }
             string channel = env?.GetString("channel") ?? "";
-            long id = env?.GetInt("id", 0) ?? 0;
+            long id = env?.GetLong("id", 0) ?? 0;
             if (!ChatStore.Remove(channel, id)) return;
 
             Diagnostics.ServerLog.Warn($"chat moderation: {user} removed message #{id} from {channel}");
@@ -127,12 +134,23 @@ namespace KMHServerAddon.Features.Chat
             UserFile uf = client?.GetData<UserFile>();
             if (uf == null) return false;
             if (uf.IsAdmin) return true;
-            return Features.Identity.StaffRoles.Priority(Features.Identity.StaffRegistry.RoleFor(uf.Username))
+            return Features.Identity.StaffRoles.Priority(Features.Identity.StaffRegistry.AuthorityOf(uf.Username))
                    >= Features.Identity.StaffRoles.Priority(Features.Identity.StaffRoles.Moderator);
         }
 
         // Exposed for the media refresh, which must not answer for a channel the asker cannot read.
         internal static bool CanUserAccess(string user, string channel) => CanAccess(user, channel);
+
+        // Built from server records, not the client's spelling, so a client cannot mint channels.
+        internal static string Canonical(string user, string channel)
+        {
+            if (!CanAccess(user, channel)) return null;
+            if (channel == ChatChannels.Server) return channel;
+            if (ChatChannels.TryParseGuild(channel, out _)) return ChatChannels.Guild(Features.Guilds.GuildStore.CurrentGuildOf(user));
+            if (!ChatChannels.TryParseDm(channel, out string a, out string b)) return null;
+            string other = string.Equals(user, a, StringComparison.OrdinalIgnoreCase) ? b : a;
+            return ChatModerationStore.IsKnownPlayer(other) ? ChatChannels.Dm(user, other) : null;
+        }
 
         private static bool CanAccess(string user, string channel)
         {
@@ -146,31 +164,38 @@ namespace KMHServerAddon.Features.Chat
         private static int Broadcast(Dto.ChatMessage msg)
         {
             object payload = new { message = msg };
-            int sent = 0;
+            var to = new List<ServerClient>();
             foreach (ServerClient c in Network.ServerClients.Keys)
             {
                 if (c?.IsVerified != true) continue;
                 string u = c.GetData<UserFile>()?.Username;
                 if (string.IsNullOrEmpty(u) || !CanAccess(u, msg.Channel)) continue;
-                if (ChatModerationStore.IsBlocked(u, msg.FromUsername)) continue;
-                KmhRouter.SendTo(c, KmhProtocol.Kind.ChatMessage, payload);
-                sent++;
+                if (ChatModerationStore.Enforces(u, msg.FromUsername)) continue;
+                to.Add(c);
             }
-            return sent;
+            // Counted as addressed, as before: a failed write to one player is not a recipient the line skipped.
+            KmhRouter.SendToMany(to, KmhProtocol.Kind.ChatMessage, payload);
+            return to.Count;
         }
 
         // For a message already in everyone's log that CHANGED, such as a late link preview attaching to it.
         internal static void RebroadcastServerChannel() => RebroadcastSnapshot(ChatChannels.Server);
+        // Everyone who blocks nobody gets one shared copy, encoded once; only a blocker's history is built for them.
         private static void RebroadcastSnapshot(string channel)
         {
+            List<Dto.ChatMessage> all = ChatStore.Recent(channel);
+            var unfiltered = new List<ServerClient>();
             foreach (ServerClient c in Network.ServerClients.Keys)
             {
                 if (c?.IsVerified != true) continue;
                 string u = c.GetData<UserFile>()?.Username;
                 if (string.IsNullOrEmpty(u) || !CanAccess(u, channel)) continue;
-                List<Dto.ChatMessage> recent = ChatModerationStore.FilterOut(ChatStore.Recent(channel), ChatModerationStore.BlockedSetFor(u));
-                KmhRouter.SendTo(c, KmhProtocol.Kind.ChatSnapshot, new { channel, messages = recent });
+                HashSet<string> blocked = ChatModerationStore.EnforcedSetFor(u);
+                if (blocked.Count == 0) { unfiltered.Add(c); continue; }
+                KmhRouter.SendTo(c, KmhProtocol.Kind.ChatSnapshot, new { channel, messages = ChatModerationStore.FilterOut(all, blocked) });
             }
+            if (unfiltered.Count > 0)
+                KmhRouter.SendToMany(unfiltered, KmhProtocol.Kind.ChatSnapshot, new { channel, messages = ChatModerationStore.FilterOut(all, null) });
         }
 
         private static void SendModerationTo(ServerClient client, string user)

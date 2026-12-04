@@ -28,7 +28,9 @@ namespace KMHServerAddon.Persistence
         {
             new DataFile("Players/PlayerStats", PlayerStatsFile,    false),
             new DataFile("Players/Colonists",   ColonistsFile,      false),
-            new DataFile("Treasury",            TreasuryFile,       false),
+            // Absent only until a single-file server migrates at its first start.
+            new DataFile("Treasury",            TreasuryMetaFile,   false,
+                         absentIsNormal: File.Exists(TreasuryFile) && !Features.Treasury.TreasuryVaultFiles.IsDowngradeGuard(TreasuryFile)),
             new DataFile("Marketplace",         MarketplaceFile,    false),
             new DataFile("Quests",              QuestsFile,         false),
             new DataFile("Guilds",              GuildsFile,         false),
@@ -88,7 +90,8 @@ namespace KMHServerAddon.Persistence
             new DataFile("Config/Mods",         ModPolicyConfigFile,      true),
             new DataFile("Config/Media",        MediaConfigFile,          true),
             new DataFile("Config/Staff",        StaffConfigFile,          true),
-            new DataFile("Moderation/Bans",     BansFile,                 true, true),
+            // Nothing can rebuild staff decisions: damage must hold value moves, not silently lift every ban.
+            new DataFile("Moderation/Bans",     BansFile,                 false, true),
             new DataFile("Sites/Catalog",       SiteCatalogFile,          true, true),
             new DataFile("Config/Discord",      DiscordConfigFile,        true),
             new DataFile("Config/Features",     FeaturesConfigFile,       true),
@@ -102,7 +105,7 @@ namespace KMHServerAddon.Persistence
             // Learned from verified joins; losing it only weakens ban matching until players verify again.
             new DataFile("Moderation/KnownIdentities", KnownIdentitiesFile, true, true),
             // Freezes, deposit-limit allowances and the last day's deposit tallies; absent until staff or a deposit write it.
-            new DataFile("Moderation/EconomyGuard", EconomyGuardFile,    true, true),
+            new DataFile("Moderation/EconomyGuard", EconomyGuardFile,    false, true),
         };
 
         // Binary-rooted, unlike Folder, which is data-rooted at the RWT cwd.
@@ -118,6 +121,7 @@ namespace KMHServerAddon.Persistence
 
         // Rewritten on a cadence, so its freshness doubles as a liveness heartbeat for external monitoring.
         public static string StatusFile => Path.Combine(Folder, "status.json");
+        public static string ExtensionsDir => Path.Combine(Folder, "extensions");
 
         public static string SnapshotsRoot => Sub("Snapshots");
 
@@ -127,7 +131,8 @@ namespace KMHServerAddon.Persistence
         public static string ForceMigrationFile => Path.Combine(Folder, ".kmh-force-migration");
 
         // Not a DataFile: these are daily JSONL, and the integrity scan JToken-parses whole documents.
-        public static string LedgerDir => Sub("Ledger");
+        internal const string LedgerDirName = "Ledger";
+        public static string LedgerDir => Sub(LedgerDirName);
 
         internal static string Sub(params string[] parts)
         {
@@ -155,14 +160,20 @@ namespace KMHServerAddon.Persistence
         public static string ReportsDir              => Sub("Reports");
         public static string StaffConfigFile         => Path.Combine(Sub("Config"), "Staff.json");
         // Moderation state, not settings: backed up with the data, but a restore keeps the live copy (SanctionFiles).
-        public static string BansFile                => Path.Combine(Sub("Moderation"), "Bans.json");
+        // Relative to KMH-Data, so the setup wizard can find them without RimWorld Together loaded.
+        internal static readonly string[] SanctionRelative =
+        {
+            Path.Combine("Moderation", "Bans.json"), Path.Combine("Moderation", "NetworkBans.json"),
+            Path.Combine("Moderation", "KnownIdentities.json"), Path.Combine("Moderation", "EconomyGuard.json"),
+        };
+        public static string BansFile                => Path.Combine(Folder, SanctionRelative[0]);
         // Kept live across a restore: rolling data back to undo a cheat must not lift the ban or freeze issued since.
         public static string[] SanctionFiles => new[] { BansFile, NetworkBansFile, KnownIdentitiesFile, EconomyGuardFile };
         public static string GlobalConfigFile        => Path.Combine(Sub("Config"), "Global.json");
         public static string DirectoryKeyFile        => Path.Combine(Sub("Identity"), "DirectoryKey.json");
-        public static string NetworkBansFile         => Path.Combine(Sub("Moderation"), "NetworkBans.json");
-        public static string KnownIdentitiesFile     => Path.Combine(Sub("Moderation"), "KnownIdentities.json");
-        public static string EconomyGuardFile        => Path.Combine(Sub("Moderation"), "EconomyGuard.json");
+        public static string NetworkBansFile         => Path.Combine(Folder, SanctionRelative[1]);
+        public static string KnownIdentitiesFile     => Path.Combine(Folder, SanctionRelative[2]);
+        public static string EconomyGuardFile        => Path.Combine(Folder, SanctionRelative[3]);
         public static string ConfigReadmeFile        => Path.Combine(Sub("Config"), "README.txt");
         // Setup progress, not settings: it records how far first-run got, so a restart resumes rather than restarts.
         public static string GlobalSetupFile         => Path.Combine(Sub("Identity"), "global-setup.json");
@@ -180,12 +191,29 @@ namespace KMHServerAddon.Persistence
         public static string DiscordConfigFile      => Path.Combine(Sub("Config", "Discord"), "DiscordConfig.json");
 
         // The owner drops the exact mod-config .xml files to enforce here; the server pushes them to clients.
-        public static string EnforcementProfileDir  => Sub("Enforcement", "Profile");
 
         // Only the revision counter. The mod list itself is RWT's, and is re-read from it on every boot.
         public static string ModProfileFile         => Path.Combine(Sub("Mods"), "Profile.json");
 
+        // The old single-file treasury: read once to migrate, then set aside.
         public static string TreasuryFile        => Path.Combine(Sub("Treasury"),    "Treasury.json");
+        public static string TreasuryDir         => Sub("Treasury");
+        public static string TreasuryMetaFile    => Path.Combine(Sub("Treasury"), "TreasuryMeta.json");
+        public static string TreasuryJournalFile => Path.Combine(Sub("Treasury"), "TreasuryJournal.json");
+        public static string TreasuryVaultDir    => Sub("Treasury", "Vaults");
+        public static string TreasuryBlobDir     => Sub("Treasury", "Blobs");
+
+        // A damaged store file is irreplaceable, like the single file it replaced.
+        internal static bool IsTreasuryStorePath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            string full = Path.GetFullPath(path);
+            return string.Equals(full, Path.GetFullPath(TreasuryMetaFile), StringComparison.OrdinalIgnoreCase)
+                || string.Equals(full, Path.GetFullPath(TreasuryFile), StringComparison.OrdinalIgnoreCase)
+                || string.Equals(full, Path.GetFullPath(TreasuryJournalFile), StringComparison.OrdinalIgnoreCase)
+                || full.StartsWith(Path.GetFullPath(TreasuryVaultDir) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                || full.StartsWith(Path.GetFullPath(TreasuryBlobDir) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        }
         public static string MarketplaceFile     => Path.Combine(Sub("Marketplace"), "Marketplace.json");
         public static string QuestsFile          => Path.Combine(Sub("Quests"),      "Quests.json");
         public static string GuildsFile          => Path.Combine(Sub("Guilds"),      "Guilds.json");
@@ -221,12 +249,10 @@ namespace KMHServerAddon.Persistence
         public static string DiscordLeaderboardStateFile => Path.Combine(Sub("Discord"), "LeaderboardState.json");
         public static string DiscordLiveStateFile        => Path.Combine(Sub("Discord"), "LiveState.json");
 
-        public static string IconsDir => Sub("Icons");
-
         // Directories nothing in KnownDataFiles lives in, so they cannot be derived from it.
         private static readonly string[] ExtraDomains =
         {
-            Path.Combine("Enforcement", "Profile"), "Icons", "Ledger", "Debug", "MediaCache", "Snapshots",
+            Path.Combine("Enforcement", "Profile"), "Ledger", "Debug", "MediaCache", "Snapshots",
         };
 
         // Derived, never hand-listed: a hand-kept copy drifts, and a data file whose folder is missing cannot be written.
@@ -250,8 +276,6 @@ namespace KMHServerAddon.Persistence
             try { Directory.CreateDirectory(Folder); } catch { /* logged at write time */ }
             foreach (string d in RequiredDirectories())
                 try { Directory.CreateDirectory(d); } catch { }
-
-            // No Icons README here: DiscordIconAssets.Provision() writes it, and one here makes an empty folder look ready.
         }
     }
 }

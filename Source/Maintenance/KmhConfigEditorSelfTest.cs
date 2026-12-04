@@ -10,9 +10,13 @@ namespace KMHServerAddon.Maintenance
         {
             var r = new List<(string, bool, string)>();
 
+            // Offered means resolvable and describable, not merely listed: Areas() is built from the same targets.
+            var unoffered = new List<string>();
+            foreach (var t in KmhConfigValidation.ConfigTargets())
+                if (!KmhConfigSchema.TryFind(t.name, out _, out _) || KmhConfigSchema.Describe(t.name).Count == 0) unoffered.Add(t.name);
             List<string> areas = KmhConfigSchema.Areas();
-            r.Add(("config editor: every validated config is offered for editing",
-                   areas.Count == CountTargets(), $"{areas.Count} area(s)"));
+            r.Add(("config editor: every validated config is offered for editing, with its fields",
+                   unoffered.Count == 0, unoffered.Count == 0 ? $"{areas.Count} area(s)" : "not offered: " + string.Join(", ", unoffered)));
 
             // A credential must never travel, however it was named and wherever it was nested.
             bool secretRule = KmhConfigSchema.IsSecret("Token")
@@ -20,10 +24,18 @@ namespace KMHServerAddon.Maintenance
                            && KmhConfigSchema.IsSecret("ApiKey")
                            && KmhConfigSchema.IsSecret("DbPassword")
                            && KmhConfigSchema.IsSecret("ClientSecret")
+                           && KmhConfigSchema.IsSecret("AlertWebhookUrl")
+                           && KmhConfigSchema.IsSecret("ServiceCredential")
                            && !KmhConfigSchema.IsSecret("Enabled")
-                           && !KmhConfigSchema.IsSecret("MaxPlayers");
-            r.Add(("config editor: credential-shaped names are recognised without being listed one by one",
-                   secretRule, ""));
+                           && !KmhConfigSchema.IsSecret("MaxPlayers")
+                           && !KmhConfigSchema.IsSecret("AuthTimeoutSeconds")
+                           && !KmhConfigSchema.IsSecret("RequireKmhApiAuth");
+            // 'kmh config' printed webhooks the editor would have shown; both now read one rule.
+            var shown = AdminCommands.KmhConfigInspect.Diff(new SecretProbe { AlertWebhookUrl = "https://discord.example/api/webhooks/1/x" },
+                                                            new SecretProbe());
+            bool inspectMasks = shown.Count == 1 && shown[0].Value == "***set***";
+            r.Add(("config editor: credential-shaped names are recognised without being listed one by one, by the editor and 'kmh config' alike",
+                   secretRule && inspectMasks, inspectMasks ? "" : $"kmh config printed '{(shown.Count > 0 ? shown[0].Value : "(nothing)")}'"));
 
             List<ConfigFieldSpec> discord = KmhConfigSchema.Describe("Discord");
             ConfigFieldSpec token = discord.Find(f => f.Path == "Bot.Token");
@@ -56,6 +68,22 @@ namespace KMHServerAddon.Maintenance
                 new Dictionary<string, string> { ["X"] = "1" }, "tester", out string areaWhy);
             bool unknownField = !KmhConfigApply.Apply("Chat",
                 new Dictionary<string, string> { ["NoSuchSetting"] = "1" }, "tester", out string fieldWhy);
+            string scratch = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "kmh-cfgload-" + System.Guid.NewGuid().ToString("N").Substring(0, 8) + ".json");
+            try
+            {
+                var sample = new Features.Economy.EconomyConfig();
+                object absent = KmhConfigApply.Load(scratch, sample, out string absentWhy);
+                System.IO.File.WriteAllText(scratch, "{ \"EconomyMode\": \"Hardcore\", }x");
+                object broken = KmhConfigApply.Load(scratch, sample, out string brokenWhy);
+                System.IO.File.WriteAllText(scratch, "{ \"EconomyMode\": \"Hardcore\" }");
+                object good = KmhConfigApply.Load(scratch, sample, out _);
+                bool ok = ReferenceEquals(absent, sample) && absentWhy == null && broken == null && brokenWhy != null
+                       && good is Features.Economy.EconomyConfig g && g.EconomyMode == "Hardcore";
+                r.Add(("config editor: an existing file it cannot read is refused, never replaced by defaults", ok,
+                       $"absentGivesDefaults={ReferenceEquals(absent, sample)} unreadableRefused={broken == null} ({brokenWhy})"));
+            }
+            finally { try { System.IO.File.Delete(scratch); } catch { } }
+
             r.Add(("config editor: an unknown area or setting is refused rather than silently ignored",
                    unknownArea && unknownField, areaWhy + " / " + fieldWhy));
 
@@ -162,12 +190,14 @@ namespace KMHServerAddon.Maintenance
             r.Add(("diagnostics: sharing is off until the owner turns it on",
                    new Features.Global.GlobalConfig().ShareDiagnostics == false, ""));
 
+            // Both directions: a field added to the snapshot but not to the disclosure is the leak this guards.
             string snap = Features.Global.KmhDiagnosticsResponder.Snapshot();
-            bool everyFieldPresent = true;
-            foreach (string f in Features.Global.KmhDiagnosticsResponder.SnapshotFields)
-                if (snap.IndexOf(f + "=", StringComparison.Ordinal) < 0) everyFieldPresent = false;
-            r.Add(("diagnostics: the snapshot carries exactly the fields the disclosure names", everyFieldPresent,
-                   $"{Features.Global.KmhDiagnosticsResponder.SnapshotFields.Length} field(s)"));
+            var sent = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string line in snap.Split('\n'))
+                if (line.IndexOf('=') > 0) sent.Add(line.Substring(0, line.IndexOf('=')));
+            bool exact = sent.SetEquals(Features.Global.KmhDiagnosticsResponder.SnapshotFields);
+            r.Add(("diagnostics: the snapshot carries exactly the fields the disclosure names", exact,
+                   exact ? $"{sent.Count} field(s)" : $"sent [{string.Join(",", sent)}] vs disclosed [{string.Join(",", Features.Global.KmhDiagnosticsResponder.SnapshotFields)}]"));
 
             // The projection drops these two on purpose; a path or a player name must not reach a directory.
             bool redacted = snap.IndexOf("DataFolder", StringComparison.OrdinalIgnoreCase) < 0
@@ -178,6 +208,14 @@ namespace KMHServerAddon.Maintenance
 
             List<SetupStep> steps = KmhSetupCommands.Steps();
             r.Add(("setup: the checklist reports every step it knows about", steps.Count >= 4, $"{steps.Count} step(s)"));
+
+            // The live staff list used to take the new owner before the save, so a failed save still granted ownership.
+            const string probeOwner = "__kmh_owner_probe";
+            var ownerReplies = new List<string>();
+            using (Persistence.JsonFileStore.FailWritesForTest(p => string.Equals(p, Persistence.KmhDataPaths.StaffConfigFile, StringComparison.OrdinalIgnoreCase) ? "disk full" : null))
+                KmhSetupCommands.Run(new[] { "setup", "owner", probeOwner }, "console", ownerReplies.Add, fromConsole: true);
+            bool notGranted = !Features.Identity.StaffRegistry.IsOwner(probeOwner) && ownerReplies.Exists(l => l.StartsWith("Could not save", StringComparison.Ordinal));
+            r.Add(("setup: 'setup owner' whose save fails grants nobody, not even until the next restart", notGranted, string.Join(" | ", ownerReplies)));
 
             bool actionable = true, named = true;
             foreach (SetupStep s in steps)
@@ -233,12 +271,7 @@ namespace KMHServerAddon.Maintenance
             return r;
         }
 
-        private static int CountTargets()
-        {
-            int n = 0;
-            foreach (var _ in KmhConfigValidation.ConfigTargets()) n++;
-            return n;
-        }
+        private sealed class SecretProbe { public string AlertWebhookUrl { get; set; } = ""; }
 
         // Every /api path registration calls must be admitted while unregistered, the state setup runs in.
         private static void SetupPathsCoverRegistration(List<(string, bool, string)> r)

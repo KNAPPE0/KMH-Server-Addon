@@ -45,7 +45,7 @@ namespace KMHServerAddon.Features.Reputation
 
         private static void RecomputeLocked(Entry e)
         {
-            // Weights are signed, so penalties are added rather than subtracted.
+            // Weights are signed, so penalties are added rather than subtracted; bounded at load, so no sum can wrap.
             ReputationConfig c = ReputationConfig.Current;
             e.Score = e.QuestsCompleted        * c.CompletedWeight
                     + e.QuestsRejected         * c.ProofRejectedWeight
@@ -107,21 +107,10 @@ namespace KMHServerAddon.Features.Reputation
             return snap;
         }
 
-        // Copies, so a caller cannot mutate the stored entries.
-        public static List<Entry> SnapshotAll()
+        // Scores are derived, so new weights apply to every stored player at once rather than at each one's next change.
+        public static void Reprice()
         {
-            lock (_lock)
-            {
-                List<Entry> result = new List<Entry>(_entries.Count);
-                foreach (Entry e in _entries.Values)
-                    result.Add(new Entry
-                    {
-                        Username = e.Username, Score = e.Score,
-                        QuestsCompleted = e.QuestsCompleted, QuestsAbandoned = e.QuestsAbandoned,
-                        QuestsRejected = e.QuestsRejected, QuestsRejectedAsPoster = e.QuestsRejectedAsPoster,
-                    });
-                return result;
-            }
+            lock (_lock) foreach (Entry e in _entries.Values) RecomputeLocked(e);
         }
 
         public static void LoadFromDisk()
@@ -157,11 +146,12 @@ namespace KMHServerAddon.Features.Reputation
             return removed;
         }
 
-        public static void SaveToDisk()
+        public static bool SaveToDisk()
         {
             PersistedState state = new PersistedState();
-            lock (_lock) { state.Entries = KmhDeepCopy.OfList(_entries.Values); }
-            JsonFileStore.Save(KmhDataPaths.ReputationFile, state);
+            long seq;
+            lock (_lock) { state.Entries = KmhDeepCopy.OfList(_entries.Values); seq = JsonFileStore.NextSequence(); }
+            return JsonFileStore.Save(KmhDataPaths.ReputationFile, state, seq);
         }
 
         private sealed class PersistedState

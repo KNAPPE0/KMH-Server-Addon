@@ -7,10 +7,10 @@ namespace KMHServerAddon.Features.Sites
     internal static class SiteOutposts
     {
         public static string NormalizeTemplate(string t)
-            => KmhVocabulary.Canonical(t, SiteEntry.AllTemplates, SiteEntry.TemplateNone);
+            => Util.KmhVocabulary.Canonical(t, SiteEntry.AllTemplates, SiteEntry.TemplateNone);
 
         public static string NormalizeState(string s)
-            => KmhVocabulary.Canonical(s, SiteEntry.AllOutpostStates, SiteEntry.OutpostNone);
+            => Util.KmhVocabulary.Canonical(s, SiteEntry.AllOutpostStates, SiteEntry.OutpostNone);
 
         // The rest exist in the vocabulary so adding one later is not a schema change, and are refused until then.
         public static readonly string[] Spawnable = { SiteEntry.TemplateRuins };

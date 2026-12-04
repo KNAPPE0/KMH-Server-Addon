@@ -119,8 +119,9 @@ namespace KMHServerAddon.Features.Global
                     {
                         JObject parsed = JObject.Parse(text);
                         result.Body = parsed;
-                        JToken err = parsed["error"];
-                        if (err != null)
+                        // A bare string error is still a refusal; indexing it threw and the refusal read as "unreachable".
+                        if (parsed["error"] is JValue { Type: JTokenType.String } bare) result.ErrorCode = (string)bare;
+                        else if (parsed["error"] is JObject err)
                         {
                             result.ErrorCode = (string)err["code"] ?? "";
                             if (string.IsNullOrEmpty(result.CorrelationId))

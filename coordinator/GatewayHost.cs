@@ -23,7 +23,6 @@ namespace KmhDiscordCoordinator
             _registry = registry;
         }
 
-        public DiscordSocketClient Client => _client;
         public ulong SelfUserId => _client?.CurrentUser?.Id ?? 0;
         public bool Connected => _client?.ConnectionState == ConnectionState.Connected;
 
@@ -45,8 +44,8 @@ namespace KmhDiscordCoordinator
             _client.MessageReceived += OnMessage;
             _client.MessageDeleted += OnMessageDeleted;
             _client.MessageUpdated += OnMessageUpdated;
-            _client.ButtonExecuted += OnButton;
-            _client.SlashCommandExecuted += OnSlash;
+            _client.ButtonExecuted += c => OffGateway(() => OnButton(c));
+            _client.SlashCommandExecuted += cmd => OffGateway(() => OnSlash(cmd));
             _client.AutocompleteExecuted += OnAutocomplete;
 
             await _client.LoginAsync(TokenType.Bot, token).ConfigureAwait(false);
@@ -153,7 +152,8 @@ namespace KmhDiscordCoordinator
                 Content = m.Content ?? "",
                 AuthorId = m.Author.Id,
                 AuthorName = m.Author.Username ?? "",
-                AuthorDisplay = Display(m.Author),
+                AuthorDiscriminator = m.Author.Discriminator ?? "",
+                AuthorDisplay = KmhSlashTree.Display(m.Author),
                 AuthorIsBot = m.Author.IsBot,
                 AuthorIsWebhook = m.Author.IsWebhook,
                 Attachments = Attachments(m),
@@ -178,7 +178,8 @@ namespace KmhDiscordCoordinator
 
         private Task OnMessageUpdated(Cacheable<IMessage, ulong> before, SocketMessage after, ISocketMessageChannel ch)
         {
-            if (after == null) return Task.CompletedTask;
+            // The bot's own edits (every live board refresh) are not news to the server that asked for them.
+            if (after == null || after.Author?.Id == SelfUserId) return Task.CompletedTask;
             LiveServer target = _registry.ByChannel(ch?.Id ?? 0);
             target?.Enqueue(new KmhDiscordInbound
             {
@@ -208,6 +209,7 @@ namespace KmhDiscordCoordinator
             try { await c.DeferAsync(ephemeral: true).ConfigureAwait(false); }
             catch (Exception) { return; }
 
+            Task<KmhDiscordCommandResult> answer = _registry.Await(requestId, TimeSpan.FromSeconds(_cfg.CommandTimeoutSeconds), target);
             target.Enqueue(new KmhDiscordInbound
             {
                 Kind = KmhDiscordInboundKind.Component,
@@ -217,16 +219,24 @@ namespace KmhDiscordCoordinator
                 InteractionId = requestId,
                 AuthorId = c.User?.Id ?? 0,
                 AuthorName = c.User?.Username ?? "",
-                AuthorDisplay = Display(c.User),
+                AuthorDisplay = KmhSlashTree.Display(c.User),
             });
 
-            KmhDiscordCommandResult result = await _registry
-                .Await(requestId, TimeSpan.FromSeconds(_cfg.CommandTimeoutSeconds), CancellationToken.None)
-                .ConfigureAwait(false);
-            await KmhInteractionResponder.ApplyAsync(c, result, deferredPrivate: true, CoordLog.Warn).ConfigureAwait(false);
+            await KmhInteractionResponder.ApplyAsync(c, await answer.ConfigureAwait(false), deferredPrivate: true, CoordLog.Warn).ConfigureAwait(false);
         }
 
         private Task OnSlash(SocketSlashCommand cmd) => CommandRouter.HandleAsync(this, _cfg, _registry, cmd);
+
+        // Discord.Net awaits handlers on its gateway task; one server's slow answer must not stall every interaction.
+        internal static Task OffGateway(Func<Task> work)
+        {
+            _ = Task.Run(async () =>
+            {
+                try { await work().ConfigureAwait(false); }
+                catch (Exception ex) { CoordLog.Error("interaction handling threw", ex); }
+            });
+            return Task.CompletedTask;
+        }
 
         private async Task OnAutocomplete(SocketAutocompleteInteraction ac)
         {
@@ -276,16 +286,6 @@ namespace KmhDiscordCoordinator
             foreach (KeyValuePair<string, ulong> kv in s.Channels)
                 if (kv.Value == channelId) return kv.Key;
             return "";
-        }
-
-        private static string Display(IUser u)
-        {
-            string g = u?.GlobalName;
-            if (!string.IsNullOrEmpty(g)) return g;
-            string name = u?.Username;
-            string d = u?.Discriminator;
-            if (!string.IsNullOrEmpty(d) && d != "0" && d != "0000") return $"{name}#{d}";
-            return name ?? "(unknown)";
         }
 
         private static List<KmhWireAttachment> Attachments(IMessage m)
@@ -385,7 +385,7 @@ namespace KmhDiscordCoordinator
             IMessage msg = await ch.GetMessageAsync(op.MessageId).ConfigureAwait(false);
             // Only KMH's own posts are ever edited, whichever server asked.
             if (!(msg is IUserMessage own) || own.Author?.Id != SelfUserId)
-                return new KmhDiscordOutboundResult { Error = "not our message" };
+                return new KmhDiscordOutboundResult { Error = KmhDiscordError.MessageGone };
 
             Embed[] embeds = KmhEmbedRender.ToEmbeds(op.Embeds);
             await own.ModifyAsync(m =>
@@ -404,7 +404,7 @@ namespace KmhDiscordCoordinator
 
             IMessage msg = await ch.GetMessageAsync(op.MessageId).ConfigureAwait(false);
             if (!(msg is IUserMessage own) || own.Author?.Id != SelfUserId)
-                return new KmhDiscordOutboundResult { Error = "not our message" };
+                return new KmhDiscordOutboundResult { Error = KmhDiscordError.MessageGone };
             await own.DeleteAsync().ConfigureAwait(false);
             return new KmhDiscordOutboundResult { Ok = true };
         }

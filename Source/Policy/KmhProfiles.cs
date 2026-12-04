@@ -55,7 +55,7 @@ namespace KMHServerAddon.Policy
         public static Dictionary<string, object> Overrides(string profile, string system)
         {
             var o = new Dictionary<string, object>();
-            switch (Canonical(profile))
+            switch (Util.KmhVocabulary.Canonical(profile, All, Balanced))
             {
                 case Casual:
                     o[K.FeePercent]      = 0.0;
@@ -82,13 +82,6 @@ namespace KMHServerAddon.Policy
                 // Custom's changes live in the owner layer, not here.
             }
             return o;
-        }
-
-        private static string Canonical(string profile)
-        {
-            foreach (string p in All)
-                if (string.Equals(p, profile, System.StringComparison.OrdinalIgnoreCase)) return p;
-            return Balanced;
         }
     }
 }

@@ -26,17 +26,29 @@ namespace KMHServerAddon.Maintenance
             return names;
         }
 
+        public static List<string> CallsMadeBy(MethodBase m)
+        {
+            var names = new List<string>();
+            if (m == null) return names;
+            if (m.DeclaringType != null) Walk(m.DeclaringType, m.Name, null, names, 0);
+            names.AddRange(Body(m));
+            return names;
+        }
+
         private static void Walk(Type t, string methodName, string namePrefix, List<string> names, int depth)
         {
             if (depth > 4) return;
+            // The compiler names a method's lambdas, local functions and state machines "<Method>...": matching the
+            // bare name also took "<StartLater>" for "Start", so a sibling's call could satisfy a guard.
+            string tag = "<" + methodName + ">";
             foreach (Type nested in t.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic))
             {
-                bool mine = nested.Name.IndexOf(methodName, StringComparison.Ordinal) >= 0;
+                bool mine = nested.Name.IndexOf(tag, StringComparison.Ordinal) >= 0;
                 foreach (MethodInfo nm in nested.GetMethods(BindingFlags.Public | BindingFlags.NonPublic
                                                           | BindingFlags.Static | BindingFlags.Instance
                                                           | BindingFlags.DeclaredOnly))
                 {
-                    if (!mine && nm.Name.IndexOf(methodName, StringComparison.Ordinal) < 0) continue;
+                    if (!mine && nm.Name.IndexOf(tag, StringComparison.Ordinal) < 0) continue;
                     foreach (string n in Body(nm))
                         if (namePrefix == null || n.StartsWith(namePrefix, StringComparison.Ordinal)) names.Add(n);
                 }
@@ -44,7 +56,20 @@ namespace KMHServerAddon.Maintenance
             }
         }
 
-        private static IEnumerable<string> Body(MethodBase m)
+        public static List<string> QualifiedCallsMadeBy(string typeName, string methodName)
+        {
+            Type t = typeof(KmhIlReader).Assembly.GetType(typeName);
+            return new List<string>(Body(Resolve(t, methodName, -1), true));
+        }
+
+        private static IEnumerable<string> Body(MethodBase m, bool qualified = false)
+        {
+            foreach (MethodBase target in Targets(m))
+                yield return qualified ? target.DeclaringType?.Name + "." + target.Name : target.Name;
+        }
+
+        // The resolved callees, so a check can tell overloads apart by their parameters.
+        public static IEnumerable<MethodBase> Targets(MethodBase m)
         {
             byte[] il = null;
             try { il = m?.GetMethodBody()?.GetILAsByteArray(); } catch { }
@@ -59,9 +84,10 @@ namespace KMHServerAddon.Maintenance
                 else continue;
                 if (tokenAt + 3 >= il.Length) continue;
                 int tok = il[tokenAt] | (il[tokenAt + 1] << 8) | (il[tokenAt + 2] << 16) | (il[tokenAt + 3] << 24);
-                string name = null;
-                try { name = mod.ResolveMethod(tok)?.Name; } catch { /* an operand byte that happened to look like a token */ }
-                if (name != null) yield return name;
+                MethodBase target = null;
+                try { target = mod.ResolveMethod(tok); }
+                catch { /* an operand byte that happened to look like a token */ }
+                if (target != null) yield return target;
             }
         }
 

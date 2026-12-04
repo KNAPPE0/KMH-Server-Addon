@@ -40,14 +40,18 @@ namespace KMHServerAddon.Features.World
         public static void SendSnapshotTo(ServerClient client)
             => KmhRouter.SendTo(client, KmhProtocol.Kind.WorldSnapshot, WorldStore.BuildSnapshot());
 
+        // A hunt or build count rises every few seconds per player while a quest runs; other changes go out at once.
+        internal const int TallyGapMs = 1000;
+        private static readonly KmhPacer _tallyPacer = new KmhPacer(TallyGapMs, BroadcastSnapshot, "World");
+        internal static int BroadcastsForTest;
+
+        internal static void BroadcastTally() => _tallyPacer.Request();
+
         public static void BroadcastSnapshot()
         {
+            System.Threading.Interlocked.Increment(ref BroadcastsForTest);
             Dto.WorldSnapshot snap = WorldStore.BuildSnapshot();
-            foreach (ServerClient c in Network.ServerClients.Keys)
-            {
-                if (c?.IsVerified != true) continue;
-                KmhRouter.SendTo(c, KmhProtocol.Kind.WorldSnapshot, snap);
-            }
+            KmhRouter.BroadcastToVerified(KmhProtocol.Kind.WorldSnapshot, _ => snap);
         }
     }
 }

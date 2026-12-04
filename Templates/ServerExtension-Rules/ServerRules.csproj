@@ -13,7 +13,7 @@
       3. host.StorageFor - PERSIST owner-editable config + counters.
 
     Everything is driven by rules.json in the extension's storage folder
-    (../kmh-data/extensions/Server Rules/), written with defaults on first run,
+    (KMH-Data/extensions/Server_Rules/ - the name with unsafe characters as _), written with defaults on first run,
     so an owner customises the rules without recompiling.
 
     Build:   dotnet build -c Release

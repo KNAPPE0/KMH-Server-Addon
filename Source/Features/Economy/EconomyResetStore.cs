@@ -38,12 +38,14 @@ namespace KMHServerAddon.Features.Economy
         public static bool SaveToDisk()
         {
             State s = new State();
+            long seq;
             lock (_lock)
             {
                 foreach (KeyValuePair<string, string> kv in _lastSaveId) s.SaveIds[kv.Key] = kv.Value;
                 foreach (KeyValuePair<string, long> kv in _lastResetUtc) s.LastResetUtc[kv.Key] = kv.Value;
+                seq = JsonFileStore.NextSequence();
             }
-            return JsonFileStore.Save(KmhDataPaths.SaveIdsFile, s);
+            return JsonFileStore.Save(KmhDataPaths.SaveIdsFile, s, seq);
         }
 
         // The stored id is NOT advanced here, or a crash mid-reset strands the work unfinished.

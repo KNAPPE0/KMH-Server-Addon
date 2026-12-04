@@ -16,22 +16,10 @@ namespace KMHServerAddon.Features.Auctions
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             long SilverOf(string u) => TreasuryStore.GetPersonalSilver(u);
-            int ItemsOf(string u)
-            {
-                int n = 0;
-                var snap = TreasuryStore.GetSnapshotFor(u);
-                if (snap?.Items != null)
-                    foreach (KeyValuePair<string, int> kv in snap.Items)
-                        if (Util.ItemKey.Matches(kv.Key, Steel, "", 0)) n += kv.Value;
-                return n;
-            }
+            int ItemsOf(string u) => TreasuryStore.UnitsOfForTest(u, Steel);
             int PayloadUnits(string u)
             {
                 int n = 0;
@@ -90,6 +78,22 @@ namespace KMHServerAddon.Features.Auctions
                 Cleanup(seller, buyer);
                 bool ok = bid.Ok && spent == 500;
                 return (ok, ok ? "a 90000 bid on a 500 buyout takes 500" : $"ok={bid.Ok} ({bid.Reason}), spent={spent}");
+            });
+
+            Check("Auction: a buyout less than one increment above the lead can still be taken", () =>
+            {
+                string seller = User("as"), first = User("a1"), second = User("a2");
+                if (!TreasuryStore.DepositItem(seller, Steel, 3, "seed")) return (false, "seed goods");
+                if (!TreasuryStore.DepositSilver(first, 3000, "seed") || !TreasuryStore.DepositSilver(second, 3000, "seed")) return (false, "seed silver");
+                (long id, string why) = AuctionStore.Post(seller, Steel, "", 0, 3, 100, 50, 120, 24, "public");
+                if (id == 0) return (false, "post: " + why);
+                if (!AuctionStore.Bid(first, id, 100).Ok) return (false, "first bid");
+                AuctionStore.BidResult below = AuctionStore.Bid(second, id, 110);
+                AuctionStore.BidResult buyout = AuctionStore.Bid(second, id, 120);
+                int goods = ItemsOf(second);
+                Cleanup(seller, first, second);
+                bool ok = !below.Ok && buyout.Ok && buyout.Settled && goods == 3;
+                return (ok, $"belowRefused={!below.Ok} buyout={buyout.Ok} ({buyout.Reason}) settled={buyout.Settled} goods={goods}");
             });
 
             Check("Auction: an outbid bidder is refunded exactly once", () =>
@@ -167,7 +171,8 @@ namespace KMHServerAddon.Features.Auctions
                         });
                     }
                     gate.Set();
-                    Task.WaitAll(tasks, TimeSpan.FromSeconds(30));
+                    // A bid still running on a slow disk has kept nobody's silver yet; judging it then reads as a leak.
+                    if (!Task.WaitAll(tasks, TimeSpan.FromSeconds(120))) return (false, "bids still running after 120 s - nothing judged");
                 }
 
                 // Whatever the order, at most one bidder is out of pocket: everyone else was refunded.
@@ -303,7 +308,7 @@ namespace KMHServerAddon.Features.Auctions
                         });
                     }
                     gate.Set();
-                    Task.WaitAll(tasks, TimeSpan.FromSeconds(30));
+                    if (!Task.WaitAll(tasks, TimeSpan.FromSeconds(120))) return (false, "fills still running after 120 s - nothing judged");
                 }
 
                 int buyerGot = ItemsOf(buyer);

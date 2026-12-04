@@ -11,8 +11,6 @@ namespace KMHServerAddon.Features.Frontier
         private static readonly object _lock = new object();
         private static DirectorState _state = new DirectorState();
 
-        public static long Revision { get { lock (_lock) return _state.Revision; } }
-
         public static int OutpostCount        { get { lock (_lock) return _state.OutpostTiles.Count; } }
         public static int ActiveOperationCount { get { lock (_lock) return _state.ActiveOperationIds.Count; } }
 
@@ -239,25 +237,18 @@ namespace KMHServerAddon.Features.Frontier
             return ok;
         }
 
-        public static void NoteOutpost(int tile, bool present)
-        {
-            lock (_lock)
-            {
-                bool has = _state.OutpostTiles.Contains(tile);
-                if (present == has) return;
-                if (present) _state.OutpostTiles.Add(tile); else _state.OutpostTiles.Remove(tile);
-                _state.Revision++;
-            }
-            SaveToDisk();
-        }
+        public static void NoteOutpost(int tile, bool present) => Note(s => s.OutpostTiles, tile, present);
 
-        public static void NoteOperation(long id, bool active)
+        public static void NoteOperation(long id, bool active) => Note(s => s.ActiveOperationIds, id, active);
+
+        // The list is read under the lock, since a reset swaps the whole state; an unchanged note writes nothing.
+        private static void Note<T>(Func<DirectorState, List<T>> list, T value, bool present)
         {
             lock (_lock)
             {
-                bool has = _state.ActiveOperationIds.Contains(id);
-                if (active == has) return;
-                if (active) _state.ActiveOperationIds.Add(id); else _state.ActiveOperationIds.Remove(id);
+                List<T> l = list(_state);
+                if (l.Contains(value) == present) return;
+                if (present) l.Add(value); else l.Remove(value);
                 _state.Revision++;
             }
             SaveToDisk();
@@ -274,6 +265,11 @@ namespace KMHServerAddon.Features.Frontier
                 NoteOutpost(expired, false);
                 Diagnostics.ServerLog.Info($"Frontier: nobody claimed tile {expired} in time - it is dormant and no longer holds a slot.");
             }
+
+            // Re-derived each tick, or slots of captured outposts hold the cap until a restart.
+            List<int> holding = Sites.SiteStore.SlotHoldingOutpostTiles();
+            lock (_lock)
+                if (ReconcileLists(_state, holding, new List<long>(_state.ActiveOperationIds), out _, out _)) _state.Revision++;
 
             DirectorState snapshot;
             bool refilled;
@@ -345,7 +341,6 @@ namespace KMHServerAddon.Features.Frontier
         private static readonly object _blockerLock = new object();
         private static string _blocker = "";
         private static long   _blockerSinceUtc;
-        private static long   _blockerLoggedUtc;
         private static int    _lastAskedClients = -1;
 
         // Throttled per reason, or a director cycling between two blockers resets the window on every pass.
@@ -367,7 +362,6 @@ namespace KMHServerAddon.Features.Frontier
                     // The reasons are a small fixed vocabulary; a runaway map would mean one is being interpolated.
                     if (_blockerLogged.Count > 32) _blockerLogged.Clear();
                     _blockerLogged[reason] = nowTicks;
-                    _blockerLoggedUtc = nowTicks;
                 }
             }
             if (say) Diagnostics.ServerLog.Info($"Frontier: {reason}.");
@@ -375,7 +369,7 @@ namespace KMHServerAddon.Features.Frontier
 
         private static void ClearBlocker()
         {
-            lock (_blockerLock) { _blocker = ""; _blockerSinceUtc = 0; _blockerLoggedUtc = 0; }
+            lock (_blockerLock) { _blocker = ""; _blockerSinceUtc = 0; }
         }
 
         internal sealed class StatusView
@@ -580,8 +574,25 @@ namespace KMHServerAddon.Features.Frontier
                     KmhOperationConsequence.Resume(rec);
                 }
 
+            // A reclaim that completed but crashed before its journal record still has its quest at boot, so apply it now.
+            // An existing resolution keeps this to at most once.
+            foreach (World.Dto.ServerQuestDto q in World.WorldStore.CompletedOperations())
+                if (ShouldRecoverConsequence(HasResolution(q.Id), Sites.SiteStore.OutpostStateOf(q.TargetSiteTile)))
+                {
+                    Diagnostics.ServerLog.Warn($"Frontier: operation #{q.Id} completed before an unclean shutdown recorded it - applying its consequence now.");
+                    KmhOperationConsequence.Apply(q);
+                }
+
             // Last, because a resume above can put a location back into a live state.
             ReleaseOrphanedLocations();
+        }
+
+        internal static bool ShouldRecoverConsequence(bool hasResolution, string outpostState)
+            => !hasResolution && outpostState == Sites.Dto.SiteEntry.OutpostDerelict;
+
+        private static bool HasResolution(long operationId)
+        {
+            lock (_lock) return _state.Resolutions.Exists(r => r.OperationId == operationId);
         }
 
         // A crash before the journal record exists leaves nothing to resume, and the quest is pruned soon after.
@@ -611,14 +622,7 @@ namespace KMHServerAddon.Features.Frontier
         }
 
         // A hand-edited file can say null for any list, and one null would throw on every tick and save.
-        internal static DirectorState Normalize(DirectorState st)
-        {
-            st.TargetCooldowns    ??= new Dictionary<string, long>(StringComparer.Ordinal);
-            st.ActiveOperationIds ??= new List<long>();
-            st.OutpostTiles       ??= new List<int>();
-            st.Resolutions        ??= new List<ResolutionRecord>();
-            return st;
-        }
+        internal static DirectorState Normalize(DirectorState st) => KmhLoadRepair.Defaults(st);
 
         public static bool SaveToDisk()
         {

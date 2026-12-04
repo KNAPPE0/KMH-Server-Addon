@@ -66,7 +66,43 @@ namespace KMHServerAddon.Features.Discord
             _cts = new CancellationTokenSource();
             CancellationToken ct = _cts.Token;
             Task.Run(() => RunAsync(cfg, ct), ct);
+            Task.Run(() => SendLoopAsync(ct), ct);
         }
+
+        // Sends get their own loop; behind the 25 s long poll, posts wait and the outbox overflows.
+        private static readonly SemaphoreSlim _wake = new SemaphoreSlim(0, 1);
+        private static long _droppedOut;
+        internal static long DroppedForTest => Interlocked.Read(ref _droppedOut);
+
+        private static void Wake()
+        {
+            try { if (_wake.CurrentCount == 0) _wake.Release(); } catch (SemaphoreFullException) { }
+        }
+
+        // Our own stop only: HttpClient reports its timeout as a cancellation too, and that must back off and retry.
+        internal static bool IsShutdown(Exception ex, CancellationToken ct) => ex is OperationCanceledException && ct.IsCancellationRequested;
+
+        private static async Task SendLoopAsync(CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    await _wake.WaitAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+                    if (_session.Length == 0) continue;
+                    while (await FlushAsync(ct).ConfigureAwait(false)) { }
+                }
+                catch (Exception ex) when (IsShutdown(ex, ct)) { return; }
+                catch (Exception ex)
+                {
+                    ServerLog.Verbose($"Discord: coordinator send failed: {ex.Message}");
+                    try { await Task.Delay(2000, ct).ConfigureAwait(false); } catch (OperationCanceledException) { return; }
+                }
+            }
+        }
+
+        // Past its timeout the coordinator has already answered, so a late run could act twice.
+        internal static bool Expired(KmhDiscordCommandRequest req, long nowUnix) => req != null && req.ExpiresAtUnix > 0 && nowUnix > req.ExpiresAtUnix;
 
         // Its replies carry commands with admin flags and channel ids, so plain http is only trusted when it never leaves the host.
         internal static bool TrustedCoordinatorUrl(string url)
@@ -91,21 +127,17 @@ namespace KMHServerAddon.Features.Discord
             {
                 try
                 {
-                    if (_session.Length == 0)
+                    bool linked = _session.Length > 0 || await RegisterAsync(ct).ConfigureAwait(false);
+                    if (linked)
                     {
-                        if (!await RegisterAsync(ct).ConfigureAwait(false))
-                        {
-                            await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), ct).ConfigureAwait(false);
-                            backoffSeconds = Math.Min(backoffSeconds * 2, 120);
-                            continue;
-                        }
-                        backoffSeconds = 5;
+                        Wake();
+                        if (await PollAsync(ct).ConfigureAwait(false)) { backoffSeconds = 5; continue; }
                     }
-
-                    await FlushAsync(ct).ConfigureAwait(false);
-                    await PollAsync(ct).ConfigureAwait(false);
+                    // A refused poll re-registers, but not at once: a register that works while polls fail would spin.
+                    await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), ct).ConfigureAwait(false);
+                    backoffSeconds = Math.Min(backoffSeconds * 2, 120);
                 }
-                catch (OperationCanceledException) { return; }
+                catch (Exception ex) when (IsShutdown(ex, ct)) { return; }
                 catch (Exception ex)
                 {
                     ServerLog.Warn($"Discord: coordinator link error: {ex.Message}");
@@ -186,8 +218,20 @@ namespace KMHServerAddon.Features.Discord
         {
             if (op == null) return;
             _outbox.Enqueue(op);
-            while (_outbox.Count > MaxOutbox && _outbox.TryDequeue(out _)) { }
+            int dropped = 0;
+            while (_outbox.Count > MaxOutbox && _outbox.TryDequeue(out _)) dropped++;
+            if (dropped > 0)
+            {
+                long total = Interlocked.Add(ref _droppedOut, dropped);
+                if (KmhLogThrottle.Allow("discord.coordinator.dropped", TimeSpan.FromMinutes(1), DateTime.UtcNow.Ticks, out _))
+                    ServerLog.Warn($"Discord: the coordinator outbox is full - {total} post(s) dropped since start. Posts are made faster than the coordinator takes them.");
+            }
+            Wake();
         }
+
+        internal static void ClearOutboxForTest() { while (_outbox.TryDequeue(out _)) { } }
+        internal static int OutboxCountForTest => _outbox.Count;
+        internal static void SetChannelsForTest(Dictionary<string, ulong> channels) => Channels = channels;
 
         public static string RoleForChannel(ulong channelId)
         {
@@ -212,19 +256,73 @@ namespace KMHServerAddon.Features.Discord
             Enqueue(new KmhDiscordOutbound { Op = KmhDiscordOp.Presence, Players = count });
         }
 
-        private static async Task FlushAsync(CancellationToken ct)
+        internal sealed class Held<T> { internal readonly List<T> Items = new List<T>(); internal int Refusals; }
+        internal const int MaxRefusals = 5;
+        private static readonly Held<KmhDiscordCommandResult> _heldAnswers = new Held<KmhDiscordCommandResult>();
+        private static readonly Held<KmhDiscordOutbound> _heldOps = new Held<KmhDiscordOutbound>();
+
+        // Answers first, so a slow post never pushes a result past the coordinator's window.
+        private static async Task<bool> FlushAsync(CancellationToken ct)
         {
             QueuePresence();
-            List<KmhDiscordOutbound> batch = new List<KmhDiscordOutbound>();
-            while (batch.Count < 32 && _outbox.TryDequeue(out KmhDiscordOutbound op)) batch.Add(op);
+            int answers = await SendHeldAsync(_heldAnswers, _results, "answer(s)", async b => await PostAsync<object>("/v1/results", b, authed: true, ct).ConfigureAwait(false) != null).ConfigureAwait(false);
+            if (answers < 0) return false;
+            int ops = await SendHeldAsync(_heldOps, _outbox, "post(s)", async b =>
+            {
+                List<KmhDiscordOutboundResult> done = await PostAsync<List<KmhDiscordOutboundResult>>("/v1/outbound", b, authed: true, ct).ConfigureAwait(false);
+                if (done == null) return false;
+                Settle(b, done);
+                return true;
+            }).ConfigureAwait(false);
+            return ops >= 0 && answers + ops > 0;
+        }
 
-            List<KmhDiscordCommandResult> answers = new List<KmhDiscordCommandResult>();
-            while (answers.Count < 32 && _results.TryDequeue(out KmhDiscordCommandResult r)) answers.Add(r);
+        private static readonly ConcurrentDictionary<KmhDiscordOutbound, TaskCompletionSource<ulong>> _awaitingId
+            = new ConcurrentDictionary<KmhDiscordOutbound, TaskCompletionSource<ulong>>();
 
-            if (batch.Count > 0)
-                await PostAsync<List<KmhDiscordOutboundResult>>("/v1/outbound", batch, authed: true, ct).ConfigureAwait(false);
-            if (answers.Count > 0)
-                await PostAsync<object>("/v1/results", answers, authed: true, ct).ConfigureAwait(false);
+        // The coordinator answers a post with its message id, so a live board edits that message next time.
+        internal static Task<ulong> EnqueueForId(KmhDiscordOutbound op)
+        {
+            TaskCompletionSource<ulong> tcs = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _awaitingId[op] = tcs;
+            Enqueue(op);
+            return tcs.Task;
+        }
+
+        internal static void ForgetId(KmhDiscordOutbound op) => _awaitingId.TryRemove(op, out _);
+
+        // A message that is gone reads 0, so the board posts afresh; any other refusal keeps the id it had.
+        internal static void Settle(List<KmhDiscordOutbound> sent, List<KmhDiscordOutboundResult> results)
+        {
+            for (int i = 0; i < sent.Count; i++)
+            {
+                if (!_awaitingId.TryRemove(sent[i], out TaskCompletionSource<ulong> tcs)) continue;
+                KmhDiscordOutboundResult r = i < results.Count ? results[i] : null;
+                tcs.TrySetResult(r?.Ok == true ? (r.MessageId != 0 ? r.MessageId : sent[i].MessageId)
+                               : r?.Error == KmhDiscordError.MessageGone ? 0 : sent[i].MessageId);
+            }
+        }
+
+        // A batch leaves the link only once the coordinator took it: a failed post (-1) is resent first, in order.
+        // A network throw keeps it indefinitely; a batch refused MaxRefusals times running is dropped, not a poison pill.
+        internal static async Task<int> SendHeldAsync<T>(Held<T> held, ConcurrentQueue<T> queue, string what, Func<List<T>, Task<bool>> post)
+        {
+            while (held.Items.Count < 32 && queue.TryDequeue(out T item)) held.Items.Add(item);
+            if (held.Items.Count == 0) return 0;
+            if (await post(held.Items).ConfigureAwait(false))
+            {
+                int n = held.Items.Count;
+                held.Items.Clear();
+                held.Refusals = 0;
+                return n;
+            }
+            if (++held.Refusals >= MaxRefusals)
+            {
+                ServerLog.Warn($"Discord: the coordinator refused {held.Items.Count} {what} {MaxRefusals} times running - dropped.");
+                held.Items.Clear();
+                held.Refusals = 0;
+            }
+            return -1;
         }
 
         private sealed class EventBatch
@@ -235,10 +333,10 @@ namespace KMHServerAddon.Features.Discord
 
         private static long _reportedDropped;
 
-        private static async Task PollAsync(CancellationToken ct)
+        private static async Task<bool> PollAsync(CancellationToken ct)
         {
             EventBatch batch = await GetAsync<EventBatch>("/v1/events?wait=25", ct).ConfigureAwait(false);
-            if (batch == null) { _session = ""; _active = false; return; }
+            if (batch == null) { _session = ""; _active = false; return false; }
 
             if (batch.Dropped > _reportedDropped)
             {
@@ -248,6 +346,7 @@ namespace KMHServerAddon.Features.Discord
 
             foreach (KmhDiscordInbound ev in batch.Events ?? new List<KmhDiscordInbound>())
                 await DispatchAsync(ev).ConfigureAwait(false);
+            return true;
         }
 
         private static async Task DispatchAsync(KmhDiscordInbound ev)
@@ -273,20 +372,28 @@ namespace KMHServerAddon.Features.Discord
             if (_answered.TryGetValue(req.RequestId, out KmhDiscordCommandResult already))
             {
                 _results.Enqueue(already);
+                Wake();
                 return;
             }
 
-            KmhDiscordCommandResult result = await DiscordSlashCommands.ExecuteAsync(req).ConfigureAwait(false);
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            bool expired = Expired(req, now);
+            // Two clocks decide this; a server clock running fast refuses every command, so say how far apart they look.
+            if (expired) Diagnostics.ServerLog.Warn($"Discord: /kmh {req.Path} arrived {now - req.IssuedAtUnix}s after the coordinator issued it (it waits {req.ExpiresAtUnix - req.IssuedAtUnix}s) - refused. If every command is refused, check this server's clock.");
+            KmhDiscordCommandResult result = expired
+                ? KmhDiscordCommandResult.Error("That request reached this server after Discord stopped waiting, so nothing was run - try again.")
+                : await DiscordSlashCommands.ExecuteAsync(req).ConfigureAwait(false);
             result.RequestId = req.RequestId;
             Remember(req.RequestId, result);
             _results.Enqueue(result);
+            Wake();
         }
 
         private static async Task OnComponent(KmhDiscordInbound ev)
         {
             string id = ev.InteractionId ?? "";
             if (id.Length == 0) return;
-            if (_answered.TryGetValue(id, out KmhDiscordCommandResult already)) { _results.Enqueue(already); return; }
+            if (_answered.TryGetValue(id, out KmhDiscordCommandResult already)) { _results.Enqueue(already); Wake(); return; }
 
             List<string> lines = new List<string>();
             KmhDiscordInteraction interaction = new KmhDiscordInteraction
@@ -308,6 +415,7 @@ namespace KMHServerAddon.Features.Discord
             result.RequestId = id;
             Remember(id, result);
             _results.Enqueue(result);
+            Wake();
         }
 
         private static void Remember(string id, KmhDiscordCommandResult result)

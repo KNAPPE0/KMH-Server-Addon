@@ -75,9 +75,11 @@ namespace KMHServerAddon.Features.Global.Federation
         public static int Announce(FederatedGuildLink link, bool push = true)
         {
             if (string.IsNullOrEmpty(link?.LinkId)) return 0;
-            Mark now = MarkOf(link), was;
+            Mark now, was;
+            // Read under the lock: a mark taken before it could land after a newer one and announce the change backwards.
             lock (_lock)
             {
+                now = MarkOf(link);
                 bool known = _told.TryGetValue(link.LinkId, out was);
                 _told[link.LinkId] = now;
                 if (!known) return 0;
@@ -197,7 +199,7 @@ namespace KMHServerAddon.Features.Global.Federation
             foreach (char ch in System.Text.RegularExpressions.Regex.Replace(s ?? "", "<[^<>]*>", ""))
                 if (ch != '<' && ch != '>' && !char.IsControl(ch)) sb.Append(ch);
             string t = sb.ToString().Trim();
-            return t.Length > max ? t.Substring(0, max) + "..." : t;
+            return t.Length > max ? Util.KmhSafe.Cap(t, max) + "..." : t;
         }
 
         private static string ServerGuild(FederationMember m)
@@ -229,9 +231,11 @@ namespace KMHServerAddon.Features.Global.Federation
         {
             if (notices == null || notices.Count == 0 || string.IsNullOrEmpty(guild)) return;
             List<string> members = GuildStore.MembersOf(guild), leaders = GuildStore.LeadersOf(guild);
-            foreach (Notice n in notices)
-                foreach (string u in n.LeadersOnly ? leaders : members)
-                    Notifications.KmhNotify.ToUser(u, n.Tone, n.Title, n.Body);
+            // One queue write for the whole guild, not one per notice per member.
+            using (Notifications.KmhNotify.GatherOnThisThread())
+                foreach (Notice n in notices)
+                    foreach (string u in n.LeadersOnly ? leaders : members)
+                        Notifications.KmhNotify.ToUser(u, n.Tone, n.Title, n.Body);
         }
     }
 }

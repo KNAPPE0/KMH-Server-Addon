@@ -16,5 +16,7 @@ namespace KMHServerAddon.Features.Guilds.Dto
         [JsonProperty("member_count")]    public int    MemberCount    { get; set; } = 0;
         [JsonProperty("treasury_silver")] public long   TreasurySilver { get; set; } = 0;
         [JsonProperty("open_join")]       public bool   OpenJoin       { get; set; } = false;
+        // Every member is a playtest account; standings omit the guild unless simulated accounts are ranked.
+        [JsonProperty("all_simulated")]   public bool   AllSimulated   { get; set; } = false;
     }
 }

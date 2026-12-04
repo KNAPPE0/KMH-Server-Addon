@@ -78,6 +78,23 @@ namespace KMHServerAddon.Features.Guilds
             KmhThingPayload Medicine(int units) => new KmhThingPayload
             { DefName = "MedicineIndustrial", StackCount = units, HitPoints = 100, MaxHitPoints = 100, Quality = -1 };
 
+            Check("Guild vault: a member's item deposit stays in their own vault and is never a guild contribution", () =>
+            {
+                (string o, string g, string id) = Seed(0);
+                try
+                {
+                    int ledgerBefore = Contributions.KmhGuildContributionLedger.ForPlayer(g, o).Count;
+                    if (!TreasuryStore.DepositItem(o, Steel, 12, "selftest")) return (false, "deposit");
+                    int ledgerAfter = Contributions.KmhGuildContributionLedger.ForPlayer(g, o).Count;
+                    GuildMemberDto m = GuildStore.BuildEnvelopeFor(o).Guild?.Members?.Find(x => string.Equals(x.Username, o, StringComparison.OrdinalIgnoreCase));
+                    bool personal = TreasuryStore.UnitsOfForTest(o, Steel) == 12 && Vault(g) == 0;
+                    bool uncredited = ledgerAfter == ledgerBefore && m != null && m.ItemsContributed == 0;
+                    return (personal && uncredited, $"personalVault={TreasuryStore.UnitsOfForTest(o, Steel)} guildVault={Vault(g)} "
+                                                  + $"ledger {ledgerBefore}->{ledgerAfter} itemsContributed={m?.ItemsContributed}");
+                }
+                finally { Drop(g, o); }
+            });
+
             Check("Guild vault: the guild snapshot carries the vault's goods, full-state stacks without their saved state", () =>
             {
                 (string o, string g, string id) = Seed(50);
@@ -329,6 +346,27 @@ namespace KMHServerAddon.Features.Guilds
                     long after = GuildStore.VaultShareFor(o);
                     bool ok = unit > 0 && after - before == unit * 4;
                     return (ok, $"share {before} -> {after} for 4 units valued {unit}");
+                }
+                finally { Drop(g, o); Features.ItemLabels.ItemLabelCache.ForgetValueForTest(gem); }
+            });
+
+            Check("Guild vault: an owed payout the vault cannot hold whole stays owed, never cleared unpaid", () =>
+            {
+                (string o, string g, string id) = Seed(0);
+                var lk = new object();
+                var owed = new KmhOwedPayouts("selftest", lk, () => true);
+                string tag = Guid.NewGuid().ToString("N").Substring(0, 8);
+                try
+                {
+                    var loads = new KmhOwedPayout { Marker = "selftest-gp-loads-" + tag, Guild = g, GuildIdentity = id, Note = "selftest",
+                        Payloads = new List<KmhThingPayload> { new KmhThingPayload { DefName = "Gun_Revolver", StackCount = 1, ScribeXml = "<thing/>" } } };
+                    var huge = new KmhOwedPayout { Marker = "selftest-gp-huge-" + tag, Guild = g, GuildIdentity = id, Note = "selftest",
+                        Silver = (long)int.MaxValue + 7 };
+                    lock (lk) { owed.RecordLocked(loads); owed.RecordLocked(huge); }
+                    KmhPayResult a = owed.Settle(loads.Marker), b = owed.Settle(huge.Marker);
+                    long silver = TreasuryStore.GetGuildSilver(g);
+                    bool ok = a == KmhPayResult.Failed && b == KmhPayResult.Failed && owed.Count == 2 && silver == 0;
+                    return (ok, $"payloads={a} huge={b} still owed={owed.Count} vault silver={silver}");
                 }
                 finally { Drop(g, o); }
             });

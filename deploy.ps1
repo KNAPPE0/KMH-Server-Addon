@@ -238,24 +238,30 @@ if (Test-Path $mediaTpl) {
         if (-not (Test-Path $src)) { throw "Templates\media-tools\$f is missing - the video tools would ship unusable." }
         Copy-Item $src (Join-Path $toolsOut $f) -Force
     }
-    Write-Host "[deploy] Media tools staged into Tools/ (get-media-tools + README)."
+    # The setup wizard runs these only if they match the digests it carries; a stale digest would make it refuse its own script.
+    $pinned = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "Source\Setup\SetupChecks.cs"))
+    foreach ($f in @("get-media-tools.ps1", "get-media-tools.sh")) {
+        $m = [regex]::Match($pinned, '\["' + [regex]::Escape($f) + '"\]\s*=\s*"([0-9a-f]{64})"')
+        $have = (Get-FileHash (Join-Path $toolsOut $f) -Algorithm SHA256).Hash.ToLowerInvariant()
+        if (-not $m.Success -or $m.Groups[1].Value -ne $have) { throw "Tools/$f ($have) does not match the digest in Source/Setup/SetupChecks.cs - update one of them." }
+    }
+    Write-Host "[deploy] Media tools staged into Tools/ (get-media-tools + README; digests match the setup wizard)."
 }
-
-# KMH-Data/Icons is the only folder the addon reads Discord icons from; guarded so they cannot silently drop out.
-$iconsSrc = Join-Path $PSScriptRoot "Source\Assets\Icons"
-$iconsOut = Join-Path $Deploy "KMH-Data\Icons"
-New-Item -ItemType Directory -Path $iconsOut -Force | Out-Null
-Copy-Item (Join-Path $iconsSrc "*") $iconsOut -Recurse -Force
-$iconCount = (Get-ChildItem $iconsOut -Filter *.png -ErrorAction SilentlyContinue | Measure-Object).Count
-if ($iconCount -lt 1) {
-    throw "No icons staged into KMH-Data/Icons - Source\Assets\Icons is missing or empty."
-}
-Write-Host "[deploy] Icons OK - $iconCount icon(s) staged into KMH-Data/Icons."
 
 $setup = Join-Path $PSScriptRoot "SETUP.txt"
 if (Test-Path $setup) {
     Copy-Item $setup $Deploy -Force
 }
+
+# The wizard's launcher for this OS: a double-click .cmd on Windows, setup.sh on Linux (zips drop execute bits).
+$launcher = if ($Rid -like "win-*") { "Setup Colony Nexus Server.cmd" } else { "setup.sh" }
+$launcherSrc = Join-Path $PSScriptRoot "Templates\setup\$launcher"
+if (-not (Test-Path $launcherSrc)) { throw "Templates\setup\$launcher is missing - owners would have no way to start the setup wizard." }
+$launcherText = [System.IO.File]::ReadAllText($launcherSrc) -replace "`r`n", "`n"
+if ($launcher -like "*.cmd") { $launcherText = $launcherText -replace "`n", "`r`n" }
+[System.IO.File]::WriteAllText((Join-Path $Deploy $launcher), $launcherText, (New-Object System.Text.UTF8Encoding $false))
+Copy-Item (Join-Path $PSScriptRoot "Templates\setup\setup-answers.example.json") $Deploy -Force
+Write-Host "[deploy] Setup launcher staged: $launcher (+ setup-answers.example.json)"
 
 $readme = Join-Path $PSScriptRoot "README.md"
 if (Test-Path $readme) {
@@ -269,6 +275,11 @@ Copy-Item $notices $Deploy -Force
 $license = Join-Path $PSScriptRoot "LICENSE"
 if (-not (Test-Path $license)) { throw "LICENSE is missing - THIRD-PARTY-NOTICES.txt and README point at it." }
 Copy-Item $license $Deploy -Force
+foreach ($doc in "PRIVACY.md", "SECURITY.md") {
+    $src = Join-Path $PSScriptRoot $doc
+    if (-not (Test-Path $src)) { throw "$doc is missing - README and the setup program point at it." }
+    Copy-Item $src $Deploy -Force
+}
 
 # A self-contained zip carries the .NET runtime, so the runtime's own licence and notices travel with it.
 if ($SelfContained) {
@@ -331,14 +342,13 @@ try {
 }
 finally { $zipWriter.Dispose() }
 
-# The staged-folder icon check above passes even when the archive is wrong, so verify the shipped zip itself.
+# A flattened archive drops the subfolders, so the nested template README proves the layout survived.
 $zipCheck = [System.IO.Compression.ZipFile]::OpenRead($zip)
 try {
-    $zipIcons = @($zipCheck.Entries | Where-Object { $_.FullName -like "KMH-Data/Icons/*.png" }).Count
-    if ($zipIcons -lt 1) {
-        throw "Release zip has no KMH-Data/Icons/*.png - the archive layout is flattened and the addon will not find its icons."
+    if (-not @($zipCheck.Entries | Where-Object { $_.FullName -eq "KMH-Data/README.txt" }).Count) {
+        throw "Release zip has no KMH-Data/README.txt - the archive layout is flattened."
     }
-    Write-Host "[deploy] Zip layout OK - $zipIcons icon(s) at KMH-Data/Icons inside the archive."
+    Write-Host "[deploy] Zip layout OK - KMH-Data/README.txt sits under KMH-Data inside the archive."
 
     # Opposite requirement per layout: single-file must not ship the SDK loose, self-contained must.
     if ($singleFile) {

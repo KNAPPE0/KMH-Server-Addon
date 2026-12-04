@@ -31,6 +31,27 @@ namespace KMHServerAddon.Items
             r.Add(("Item: clone preserves all state", fields && clone.StackCount == 7,
                 fields ? "count set to 7, all 18 fields copied" : $"a field was dropped (splittable={clone.Splittable})"));
 
+            // Every property set away from its default, so a dropped one (Tainted included) or one added later is caught.
+            var full = new KmhThingPayload();
+            var props = new List<System.Reflection.PropertyInfo>();
+            int n = 0;
+            foreach (System.Reflection.PropertyInfo p in typeof(KmhThingPayload).GetProperties())
+            {
+                if (!p.CanWrite || p.Name == nameof(KmhThingPayload.Warnings) || p.Name == nameof(KmhThingPayload.StackCount)) continue;
+                object v = p.PropertyType == typeof(bool) ? (object)!(bool)p.GetValue(full) : p.PropertyType == typeof(int) ? 700 + ++n
+                         : p.PropertyType == typeof(long) ? 9000L + ++n : p.PropertyType == typeof(string) ? "v" + ++n : null;
+                if (v == null) { props.Add(null); continue; }
+                p.SetValue(full, v);
+                props.Add(p);
+            }
+            KmhThingPayload copied = KmhItemService.ClonePayload(full, 1);
+            var dropped = new List<string>();
+            foreach (System.Reflection.PropertyInfo p in props)
+                if (p == null) dropped.Add("(a property of an untested type)");
+                else if (!Equals(p.GetValue(full), p.GetValue(copied))) dropped.Add(p.Name);
+            r.Add(("Item: clone copies every payload property, each set away from its default",
+                   dropped.Count == 0 && props.Count >= 16, dropped.Count == 0 ? $"{props.Count} properties" : "dropped: " + string.Join(", ", dropped)));
+
             clone.Warnings.Add("w2");
             r.Add(("Item: clone deep-copies Warnings",
                 src.Warnings.Count == 1 && clone.Warnings.Count == 2, $"src={src.Warnings.Count} clone={clone.Warnings.Count}"));
@@ -55,7 +76,31 @@ namespace KMHServerAddon.Items
             Split(r);
             Fingerprint(r);
             Merge(r);
+            Value(r);
             return r;
+        }
+
+        private static void Value(List<(string, bool, string)> r)
+        {
+            bool defs = true;
+            foreach (string k in new[] { null, "", "Steel", "Bed|WoodLog|4", "MinifiedThing||0|Bed", "|x", "a|" })
+                defs &= Util.ItemKey.DefOf(k) == (k ?? "").Split('|')[0];
+            r.Add(("Value: a key's def is its first segment, whatever its shape", defs, "matches Split for 7 shapes"));
+
+            const string Probe = "KmhSelftestValueProbe";
+            Features.ItemLabels.ItemLabelCache.OwnerSetValue(Probe, 7);
+            try
+            {
+                var lot = new List<KmhThingPayload> { Pay(Probe), new KmhThingPayload { DefName = Probe, StackCount = 3 }, null };
+                long payloads = KmhItemSafety.ValueOfPayloads(lot);
+                long items = KmhItemSafety.ValueOfItems(new Dictionary<string, int> { [Probe] = 2, [Util.ItemKey.Compose(Probe, "Steel", 4)] = 1, [""] = 5 });
+                long fallback = KmhItemSafety.LotValue(null, Probe + "|Steel|4", 5);
+                long held = KmhItemSafety.LotValue(lot, Probe, 5);
+                bool ok = payloads == 28 && items == 21 && fallback == 35 && held == 28 && KmhItemSafety.ValueOfItems(null) == 0;
+                r.Add(("Value: escrowed goods price by def, a full key as its def, payloads before the compact count", ok,
+                       $"payloads={payloads} items={items} fallback={fallback} held={held}"));
+            }
+            finally { Features.ItemLabels.ItemLabelCache.OwnerSetValue(Probe, 0); }
         }
 
         private static KmhThingPayload Pay(string def, string stuff = "", int q = 0, int hp = -1, bool tainted = false, string blob = "", bool mergeable = false)
@@ -102,45 +147,73 @@ namespace KMHServerAddon.Items
                 && baseFp != KmhItemSafety.GetStateFingerprint(Pay("Plasteel", "", 3, 60, false))
                 && baseFp != KmhItemSafety.GetStateFingerprint(Pay("Plasteel", "", 3, 80, true));
             r.Add(("Fingerprint: distinct on any identity change", distinct, "def/quality/hp/taint each differ"));
+
+            // Withdrawals find a vault row by this, so it must equal the client's KmhThingCapture.Fingerprint, which pins
+            // the same two vectors. Computed outside both codebases from the recipe (SHA-256 of the '|'-joined fields).
+            var gun = new KmhThingPayload { DefName = "Gun_Revolver", StuffDefName = "", Quality = 5, HitPoints = 80, MaxHitPoints = 100,
+                                            ScribeXml = "<kmhthing><t><def>Gun_Revolver</def></t></kmhthing>" };
+            var steel = new KmhThingPayload { DefName = "Steel", StuffDefName = "", Quality = 0, HitPoints = -1, MaxHitPoints = -1, Tainted = true };
+            string fa = KmhItemSafety.GetStateFingerprint(gun), fb = KmhItemSafety.GetStateFingerprint(steel);
+            r.Add(("Fingerprint: equals the reference vectors the client pins too", fa == "34201fe89fcd0015" && fb == "857199b7c1d0fea2",
+                $"gun {fa}, steel {fb}"));
         }
 
         private static void Merge(List<(string, bool, string)> r)
         {
+            // The two rules the treasury stacks by (AddPayloadLocked): fungible first, then exact.
+            static bool Merges(KmhThingPayload a, KmhThingPayload b) => KmhItemSafety.CanMergeFungible(a, b) || KmhItemSafety.CanSafelyMerge(a, b);
+
             bool notSame =
-                !KmhItemMerge.Evaluate(Pay("Longsword", "Steel"),   Pay("Longsword", "Plasteel")).CanMerge &&
-                !KmhItemMerge.Evaluate(Pay("Longsword", "Steel", 3),Pay("Longsword", "Steel", 5)).CanMerge &&
-                !KmhItemMerge.Evaluate(Pay("Shirt", "", 0, 100, false), Pay("Shirt", "", 0, 100, true)).CanMerge;
+                !Merges(Pay("Longsword", "Steel"),    Pay("Longsword", "Plasteel")) &&
+                !Merges(Pay("Longsword", "Steel", 3), Pay("Longsword", "Steel", 5)) &&
+                !Merges(Pay("Shirt", "", 0, 100, false), Pay("Shirt", "", 0, 100, true));
             r.Add(("Merge: same def but different identity does not merge", notSame, "material/quality/taint block"));
 
-            var v = KmhItemMerge.Evaluate(Pay("Longsword", "Steel", 4, 90, false, blob: "<x/>"), Pay("Longsword", "Steel", 4, 90, false, blob: "<x/>"));
-            r.Add(("Merge: saved-state instance stays unique", !v.CanMerge && v.Reason.Contains("unique"), v.Reason));
+            bool unique = !Merges(Pay("Longsword", "Steel", 4, 90, false, blob: "<x/>"), Pay("Longsword", "Steel", 4, 90, false, blob: "<x/>"));
+            r.Add(("Merge: saved-state instance stays unique", unique, "a scribe blob never stacks"));
 
-            var exact = KmhItemMerge.Evaluate(Pay("Steel", "", 0, -1), Pay("Steel", "", 0, -1));
-            r.Add(("Merge: identical plain items exact-stack", exact.Kind == KmhMergeKind.ExactStack, "exact stack"));
+            bool exact = KmhItemSafety.CanSafelyMerge(Pay("Steel", "", 0, -1), Pay("Steel", "", 0, -1))
+                      && !KmhItemSafety.CanSafelyMerge(Pay("Steel", "", 0, 90), Pay("Steel", "", 0, 80));
+            r.Add(("Merge: identical plain items exact-stack, and plain items in different condition do not", exact, "exact stack"));
 
-            var fung = KmhItemMerge.Evaluate(Pay("Meal", "", 0, 90, false, mergeable: true), Pay("Meal", "", 0, 40, false, mergeable: true));
-            r.Add(("Merge: fungible merges across wear", fung.Kind == KmhMergeKind.Fungible, "fungible"));
-
-            var pairs = new[]
-            {
-                (Pay("Steel"), Pay("Steel")),
-                (Pay("Steel"), Pay("Plasteel")),
-                (Pay("Meal", "", 0, 90, false, mergeable: true), Pay("Meal", "", 0, 40, false, mergeable: true)),
-                (Pay("Sword", "Steel", 4, 90, false, blob: "<x/>"), Pay("Sword", "Steel", 4, 90, false, blob: "<x/>")),
-            };
-            bool agree = true;
-            foreach (var (x, y) in pairs)
-            {
-                bool boolMerge = KmhItemSafety.CanSafelyMerge(x, y) || KmhItemSafety.CanMergeFungible(x, y);
-                if (KmhItemMerge.Evaluate(x, y).CanMerge != boolMerge) agree = false;
-            }
-            r.Add(("Merge: verdict agrees with boolean checks", agree, "no divergence from KmhItemSafety"));
+            KmhThingPayload fresh = Pay("Meal", "", 0, 90, false, mergeable: true), worn = Pay("Meal", "", 0, 40, false, mergeable: true);
+            bool fung = KmhItemSafety.CanMergeFungible(fresh, worn) && !KmhItemSafety.CanSafelyMerge(fresh, worn)
+                     && !KmhItemSafety.CanMergeFungible(Pay("Meal", "", 0, 90), Pay("Meal", "", 0, 40));
+            r.Add(("Merge: fungible merges across wear, and only payloads marked mergeable do", fung, "fungible"));
 
             var t = Pay("Meal", "", 0, 100, false, mergeable: true); t.StackCount = 3; t.RotProgressTicks = 0;
             var inc = Pay("Meal", "", 0, 40, false, mergeable: true); inc.StackCount = 1; inc.RotProgressTicks = 400;
             KmhItemSafety.MergeFungible(t, inc);
             bool avg = t.StackCount == 4 && t.HitPoints == 85 && t.RotProgressTicks == 100;   // (100*3+40*1)/4=85, (0*3+400*1)/4=100
             r.Add(("Merge: fungible weight-averages wear", avg, $"count {t.StackCount}, hp {t.HitPoints}, rot {t.RotProgressTicks}"));
+
+            // Saved as the game scribes a stack: what places, counts or ages it differs per stack; ingredients are what it is.
+            static string Meal(string id, string pos, int count, int rot, string ingredients)
+                => $"<savegame><t Class=\"ThingWithComps\"><def>MealSimple</def><id>{id}</id><map>0</map><pos>{pos}</pos>"
+                 + $"<stackCount>{count}</stackCount><health>50</health><rotProg>{rot}</rotProg><forbidden>False</forbidden>"
+                 + $"<ingredients>{ingredients}</ingredients></t></savegame>";
+            KmhThingPayload Food(string blob) { var p = Pay("MealSimple", "", 0, 50, false, mergeable: true); p.ScribeXml = blob; return p; }
+            string clean = "<li>RawPotatoes</li>", human = "<li>Meat_Human</li><li>RawPotatoes</li>";
+            bool sameKindMerges = KmhItemSafety.CanMergeFungible(Food(Meal("MealSimple1", "(1, 0, 2)", 4, 900, clean)),
+                                                                 Food(Meal("MealSimple2", "(7, 0, 3)", 9, 30000, clean)));
+            bool ingredientsKept = !KmhItemSafety.CanMergeFungible(Food(Meal("MealSimple1", "(1, 0, 2)", 4, 900, clean)),
+                                                                   Food(Meal("MealSimple2", "(1, 0, 2)", 4, 900, human)));
+            bool blobVsNone = !KmhItemSafety.CanMergeFungible(Food(Meal("MealSimple1", "(1, 0, 2)", 4, 900, clean)), Food(""));
+            string owner = "selftest_food_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            int rows;
+            bool stored;
+            try
+            {
+                stored = Features.Treasury.TreasuryStore.DepositPayload(owner, Food(Meal("MealSimple1", "(1, 0, 2)", 4, 900, clean)))
+                      && Features.Treasury.TreasuryStore.DepositPayload(owner, Food(Meal("MealSimple2", "(1, 0, 2)", 4, 900, human)))
+                      && Features.Treasury.TreasuryStore.DepositPayload(owner, Food(Meal("MealSimple3", "(5, 0, 5)", 2, 100, clean)));
+                Features.Treasury.TreasuryStore.CompactFungiblePayloads();
+                rows = Features.Treasury.TreasuryStore.StoredPayloadsForTest(owner).Count;
+            }
+            finally { Features.Treasury.TreasuryStore.PurgeOwnerForTest(owner); }
+            r.Add(("Merge: food stacks merge across count, wear and place, but never across ingredients, in the vault too",
+                   sameKindMerges && ingredientsKept && blobVsNone && stored && rows == 2,
+                   $"sameMeal={sameKindMerges} ingredientsKept={ingredientsKept} savedVsUnsaved={blobVsNone} stored={stored} vaultRows={rows} (expected 2)"));
         }
     }
 }

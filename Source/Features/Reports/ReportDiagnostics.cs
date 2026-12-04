@@ -32,7 +32,7 @@ namespace KMHServerAddon.Features.Reports
             full["console"] = new JArray(console.ToArray());
             ICollection<string> accounts = Identity.StaffRegistry.Accounts(TimeSpan.FromMinutes(1))?.Keys;
             forward["console"] = new JArray(console.FindAll(l => Forwardable(l, user))
-                .ConvertAll(l => OthersHidden(Maintenance.KmhRedact.Addresses(l), user, accounts)).ToArray());
+                .ConvertAll(l => OthersHidden(Maintenance.KmhRedact.Outward(l), user, accounts)).ToArray());
             return (Fit(full), Fit(forward));
         }
 
@@ -189,12 +189,12 @@ namespace KMHServerAddon.Features.Reports
         // Global's ceiling: a console full of long lines is trimmed from the oldest end rather than refused there.
         private static string Fit(JObject o)
         {
-            string text = o.ToString(Formatting.None);
+            string text = Util.KmhJsonText.Of(o);
             if (text.Length <= ReportLimits.MaxDiagnosticsChars || !(o["console"] is JArray lines)) return text;
             while (lines.Count > 0 && text.Length > ReportLimits.MaxDiagnosticsChars)
             {
                 lines.RemoveAt(0);
-                text = o.ToString(Formatting.None);
+                text = Util.KmhJsonText.Of(o);
             }
             return text.Length <= ReportLimits.MaxDiagnosticsChars ? text : text.Substring(0, ReportLimits.MaxDiagnosticsChars);
         }

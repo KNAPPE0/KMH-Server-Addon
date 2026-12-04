@@ -28,12 +28,40 @@ namespace KMHServerAddon.Features.Global.Guilds
             string user = UserOf(client);
             if (string.IsNullOrEmpty(user)) return;
 
-            FederatedGuildLink link = ConnectedGuildService.LinkFor(user);
-            if (link != null && link.MayRead && ConnectedGuildService.Available)
-                Run(() => ConnectedGuildService.RefreshAsync(link.LinkId, CancellationToken.None));
-
             Push(client, user);
+            FederatedGuildLink link = ConnectedGuildService.LinkFor(user);
+            if (link == null || !link.MayRead || !ConnectedGuildService.Available) return;
+            if (!RefreshDue(link.LinkId, DateTime.UtcNow.Ticks)) return;
+
+            System.Threading.Tasks.Task.Run(async () =>
+            {
+                try
+                {
+                    await ConnectedGuildService.RefreshAsync(link.LinkId, CancellationToken.None).ConfigureAwait(false);
+                    Push(client, user);
+                }
+                catch (Exception ex) { Diagnostics.ServerLog.Verbose($"Connected guild treasury: refresh threw ({ex.GetType().Name})."); }
+            });
         }
+
+        // Each refresh is a signed call to Global and any member can ask, so refreshes are spaced out.
+        internal static readonly TimeSpan RefreshSpacing = TimeSpan.FromSeconds(30);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _lastRefresh
+            = new System.Collections.Concurrent.ConcurrentDictionary<string, long>(StringComparer.Ordinal);
+
+        internal static bool RefreshDue(string linkId, long nowTicks)
+        {
+            while (true)
+            {
+                if (_lastRefresh.TryAdd(linkId, nowTicks)) return true;
+                if (!_lastRefresh.TryGetValue(linkId, out long last)) continue;
+                if (nowTicks - last < RefreshSpacing.Ticks) return false;
+                if (_lastRefresh.TryUpdate(linkId, nowTicks, last)) return true;
+            }
+        }
+
+        internal static void RequestForTest(ServerClient client, KmhEnvelope env) => OnRequest(client, env);
+        internal static void ForgetRefreshesForTest() => _lastRefresh.Clear();
 
         private static void OnDeposit(ServerClient client, KmhEnvelope env) => Move(client, env, deposit: true);
         private static void OnWithdraw(ServerClient client, KmhEnvelope env) => Move(client, env, deposit: false);
@@ -111,6 +139,7 @@ namespace KMHServerAddon.Features.Global.Guilds
                 case "signing.unavailable": return "This server cannot sign for Colony Nexus Global right now.";
                 case "link.missing":        return "Colony Nexus Global accepted the link without naming it.";
                 case "KMH-TRS-964":        return "This server is not yet approved to move federated silver. Your local treasury is unaffected.";
+                case "KMH-TRS-974":        return "Colony Nexus Global no longer lets this server move federated silver. Anything waiting went back to the guild's local treasury.";
                 case "KMH-TRS-965":        return "Colony Nexus Global has suspended this server's federated silver pending a review. Nothing was lost, and your local treasury still works.";
                 case "KMH-TRS-966":        return "That is more than this server may move in one operation.";
                 case "KMH-TRS-967":        return "This server has reached what it may move today. It resets gradually over the next day.";

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Security.Cryptography;
 using System.Text;
 using KMHServerAddon.Features.Global;
+using KMHServerAddon.SubProtocol;
 
 namespace KMHServerAddon.Maintenance
 {
@@ -17,6 +18,17 @@ namespace KMHServerAddon.Maintenance
         // The rebind proof normalizes its code and sorts its links before signing; the key rotation is signed by two keys.
         private const string ExpectedServerRebindVector = "55459c5479fc95b7ccfe29ed7144ff968101d9e3bbd701c5d25a6803f80348ac";
         private const string ExpectedKeyRotationVector = "cb952274f32a0fe780546c4c8a062f37bd9922a47c990280f9ae5908dc989c41";
+        // Global signs the v2 ticket and verifies the lookup, so each side pins the other's bytes.
+        private const string ExpectedJoinTicketV2Vector = "86c6429ad923eeb7bb56bed1100cb8efcce41b16a87754a05a540430537b23bb";
+        private const string ExpectedJoinTicketV2UnlinkedVector = "eb822bf156db882a1609a13b03ee6b6c6b4c1c9b0ea7951d48756a07c556de93";
+        private const string ExpectedDiscordLookupVector = "4392533b7b3d7d1cbc89a1ef322024346ec4a587ffaae78b694aa0028f8596a2";
+
+        private static KmhJoinTicket TicketV2Vector() => new KmhJoinTicket
+        {
+            PlayerGlobalId = "0123456789abcdef0123456789abcdef", Username = "knappe", ServerId = "fedcba9876543210fedcba9876543210",
+            IssuedAtUnix = 1_792_000_000, ExpiresAtUnix = 1_792_000_120, Nonce = "ffffffffffffffffffffffffffffffff",
+            Version = KmhJoinTicket.Version2, DiscordLinked = true, DiscordLinkedAtUnix = 1_791_000_000, SessionNonce = "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+        };
 
         private static RebindProveBody RebindVector() => new RebindProveBody
         {
@@ -90,11 +102,7 @@ namespace KMHServerAddon.Maintenance
         public static List<(string, bool, string)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             Check("Global: signed heartbeat bytes match Colony Nexus Global's pinned vector", () =>
             {
@@ -136,6 +144,22 @@ namespace KMHServerAddon.Maintenance
                               : $"DRIFT - rebind {rebind} (reordered {same}), rotation {rotation}");
             });
 
+            Check("Global: v2 join ticket and Discord lookup bytes match Colony Nexus Global's pinned vectors", () =>
+            {
+                string linked = Hex(SHA256.HashData(TicketV2Vector().Canonical()));
+                KmhJoinTicket bare = TicketV2Vector();
+                bare.DiscordLinked = false; bare.DiscordLinkedAtUnix = 0;
+                string unlinked = Hex(SHA256.HashData(bare.Canonical()));
+                string lookup = Hex(SHA256.HashData(new DiscordLookupBody
+                {
+                    ServerId = "0123456789abcdef0123456789abcdef", IssuedAtUnix = 1_792_000_000,
+                    Nonce = "ffffffffffffffffffffffffffffffff", Generation = 3, PlayerGlobalId = "fedcba9876543210fedcba9876543210",
+                }.Canonical()));
+                bool ok = linked == ExpectedJoinTicketV2Vector && unlinked == ExpectedJoinTicketV2UnlinkedVector && lookup == ExpectedDiscordLookupVector;
+                return (ok, ok ? "byte-identical to the Global implementation"
+                              : $"DRIFT - ticket {linked}, unlinked ticket {unlinked}, lookup {lookup}");
+            });
+
             Check("Global: the signature format is fixed-width P1363, not DER", () =>
             {
                 using ECDsa key = KmhGlobalSigning.CreateKey();
@@ -165,9 +189,14 @@ namespace KMHServerAddon.Maintenance
             {
                 using ECDsa key = KmhGlobalSigning.CreateKey();
                 string pub = KmhGlobalSigning.ExportPublicKey(key);
-                string priv = Convert.ToBase64String(key.ExportPkcs8PrivateKey());
-                bool ok = !pub.Contains(priv) && KmhGlobalSigning.FromBase64Url(pub) != null;
-                return (ok, ok ? "registration carries the public half only" : "THE EXPORTED KEY CONTAINS PRIVATE MATERIAL");
+                // Imported back, the exported key must be a public key only: asking it for its private scalar has to fail.
+                using ECDsa sent = ECDsa.Create();
+                sent.ImportSubjectPublicKeyInfo(KmhGlobalSigning.FromBase64Url(pub), out _);
+                bool privateCarried;
+                try { privateCarried = sent.ExportParameters(true).D != null; }
+                catch (CryptographicException) { privateCarried = false; }
+                bool samePoint = sent.ExportParameters(false).Q.X.AsSpan().SequenceEqual(key.ExportParameters(false).Q.X);
+                return (!privateCarried && samePoint, !privateCarried ? $"registration carries the public half only (same point={samePoint})" : "THE EXPORTED KEY CONTAINS PRIVATE MATERIAL");
             });
 
             Check("Global: owner display reads the real display_name response field", () =>
@@ -242,6 +271,17 @@ namespace KMHServerAddon.Maintenance
                     return (first == TicketResult.Ok && again == TicketResult.Replayed, $"{first} then {again}");
                 });
 
+                Check("Global: a ticket with wrongly typed fields parses as malformed instead of throwing", () =>
+                {
+                    KmhJoinTicket odd = KmhJoinTicket.Parse(Newtonsoft.Json.Linq.JObject.Parse(
+                        "{\"player_global_id\":{\"x\":1},\"username\":[1,2],\"nonce\":\"n\",\"signature\":\"s\","
+                        + "\"issued_at\":\"soon\",\"expires_at\":99999999999999999999999,\"server_id\":true}"));
+                    bool ok = odd != null && odd.PlayerGlobalId == "" && odd.Username == "" && odd.ServerId == ""
+                           && odd.IssuedAtUnix == 0 && odd.ExpiresAtUnix == 0
+                           && KmhJoinTicketVerifier.Verify(odd, myId, now) == TicketResult.Malformed;
+                    return (ok, ok ? "" : $"id='{odd?.PlayerGlobalId}' issued={odd?.IssuedAtUnix} expires={odd?.ExpiresAtUnix}");
+                });
+
                 Check("Global: edited content does not survive the signature", () =>
                 {
                     KmhJoinTicketVerifier.ResetForTest();
@@ -259,6 +299,133 @@ namespace KMHServerAddon.Maintenance
                     return (KmhJoinTicketVerifier.Verify(t, myId, now) == TicketResult.BadSignature, "wrong signer");
                 });
 
+                const string MySession = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+                Func<string, long, bool, string, KmhJoinTicket> makeV2 = (audience, expires, linked, session) =>
+                {
+                    KmhJoinTicket t = make(audience, expires);
+                    t.Version = KmhJoinTicket.Version2;
+                    t.DiscordLinked = linked;
+                    t.DiscordLinkedAtUnix = linked ? now.ToUnixTimeSeconds() - 600 : 0;
+                    t.SessionNonce = session;
+                    t.Signature = KmhGlobalSigning.Sign(directory, t.Canonical());
+                    return t;
+                };
+                Newtonsoft.Json.Linq.JObject Json(KmhJoinTicket t) => new Newtonsoft.Json.Linq.JObject
+                {
+                    ["player_global_id"] = t.PlayerGlobalId, ["username"] = t.Username, ["server_id"] = t.ServerId,
+                    ["issued_at"] = t.IssuedAtUnix, ["expires_at"] = t.ExpiresAtUnix, ["nonce"] = t.Nonce,
+                    ["key_fingerprint"] = t.KeyFingerprint, ["signature"] = t.Signature, ["version"] = t.Version,
+                    ["discord_linked"] = t.DiscordLinked, ["discord_linked_at"] = t.DiscordLinkedAtUnix, ["session_nonce"] = t.SessionNonce,
+                };
+
+                Check("Global: a v2 ticket verifies with its own session's nonce and says whether a Discord is linked, never which", () =>
+                {
+                    KmhJoinTicketVerifier.ResetForTest();
+                    Newtonsoft.Json.Linq.JObject wire = Json(makeV2(myId, good, true, MySession));
+                    KmhJoinTicket parsed = KmhJoinTicket.Parse(wire);
+                    bool noId = wire["discord_id"] == null && wire["discord_username"] == null;
+                    bool ok = KmhJoinTicketVerifier.Verify(parsed, myId, now, MySession) == TicketResult.Ok
+                           && parsed.Version == KmhJoinTicket.Version2 && parsed.DiscordLinked && parsed.SessionNonce == MySession && noId;
+                    return (ok, $"version={parsed.Version} linked={parsed.DiscordLinked} session={parsed.SessionNonce} carriesNoId={noId}");
+                });
+
+                Check("Global: a v2 ticket's fields cannot be edited, neither ticket version verifies as the other, and a bad nonce is malformed", () =>
+                {
+                    KmhJoinTicketVerifier.ResetForTest();
+                    KmhJoinTicket flipped = makeV2(myId, good, false, MySession);
+                    flipped.DiscordLinked = true;
+                    KmhJoinTicket moved = makeV2(myId, good, true, MySession);
+                    moved.SessionNonce = "ffffffffffffffffffffffffffffffff";
+                    KmhJoinTicket downgraded = makeV2(myId, good, false, MySession);
+                    downgraded.Version = 1; downgraded.SessionNonce = "";
+                    KmhJoinTicket upgraded = make(myId, good);
+                    upgraded.Version = KmhJoinTicket.Version2; upgraded.SessionNonce = MySession;
+                    KmhJoinTicket garbage = makeV2(myId, good, true, "short");
+                    TicketResult f = KmhJoinTicketVerifier.Verify(flipped, myId, now, MySession),
+                                 m = KmhJoinTicketVerifier.Verify(moved, myId, now, moved.SessionNonce),
+                                 d = KmhJoinTicketVerifier.Verify(downgraded, myId, now, MySession),
+                                 u = KmhJoinTicketVerifier.Verify(upgraded, myId, now, MySession),
+                                 g = KmhJoinTicketVerifier.Verify(garbage, myId, now, "short");
+                    bool ok = f == TicketResult.BadSignature && m == TicketResult.BadSignature && d == TicketResult.BadSignature
+                           && u == TicketResult.BadSignature && g == TicketResult.Malformed;
+                    return (ok, $"linkedFlipped={f} nonceEdited={m} v2ReadAsV1={d} v1ReadAsV2={u} shortNonce={g}");
+                });
+
+                Check("Global: a v2 ticket asked for in another session is refused, and the refusal does not spend its nonce", () =>
+                {
+                    KmhJoinTicketVerifier.ResetForTest();
+                    KmhJoinTicket t = makeV2(myId, good, true, MySession);
+                    TicketResult other = KmhJoinTicketVerifier.Verify(t, myId, now, "0000000000000000aaaaaaaaaaaaaaaa");
+                    TicketResult none = KmhJoinTicketVerifier.Verify(t, myId, now, "");
+                    TicketResult own = KmhJoinTicketVerifier.Verify(t, myId, now, MySession);
+                    TicketResult v1 = KmhJoinTicketVerifier.Verify(make(myId, good), myId, now, "");
+                    bool ok = other == TicketResult.WrongSession && none == TicketResult.WrongSession && own == TicketResult.Ok && v1 == TicketResult.Ok
+                           && KmhIlReader.CallsMadeBy("KMHServerAddon.SubProtocol.KmhHandshakeHandler", "SendHelloTo").Contains("SessionNonceFor")
+                           && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhJoinTicketHandler", "Handle").Contains("SessionNonceIfSent");
+                    return (ok, $"otherSession={other} noSessionNonce={none} ownSession={own} v1={v1}");
+                });
+
+                Check("Global: a forged, edited, expired, foreign, other-session or replayed v2 ticket changes nothing; only a good one is offered", () =>
+                {
+                    var hadOut = KmhRouter.OutboundForTest;
+                    var hadDiscord = Features.Discord.DiscordBridge.Config;
+                    // Offers are made only where Discord is on; nothing here connects the bot.
+                    var discordOn = new Features.Discord.DiscordConfig();
+                    discordOn.Bot.Token = "selftest-token-not-real";
+                    Features.Discord.DiscordBridge.SetConfigForTest(discordOn);
+                    var offers = new List<string>();
+                    KmhRouter.OutboundForTest = (cl, kind, data) => { if (kind == KmhProtocol.Kind.DiscordGlobalOffer) offers.Add(kind); };
+                    var sessions = new List<ServerClient>();
+                    ServerClient Session(string user)
+                    {
+                        var c = new ServerClient(null, null, createListener: false);
+                        c.GetData<UserFile>(new UserFile { Username = user });
+                        sessions.Add(c);
+                        return c;
+                    }
+                    const string UserA = "selftest_v2a", UserB = "selftest_v2b";
+                    try
+                    {
+                        KmhJoinTicketVerifier.ResetForTest();
+                        using ECDsa impostor = KmhGlobalSigning.CreateKey();
+                        var leaked = new List<string>();
+                        foreach (string what in new[] { "forged", "edited", "expired", "foreign", "other session" })
+                        {
+                            ServerClient s = Session(UserA);
+                            string mine = KmhVerifiedPlayers.SessionNonceFor(s);
+                            KmhJoinTicket t = what == "expired" ? makeV2(myId, now.AddSeconds(-1).ToUnixTimeSeconds(), true, mine)
+                                            : what == "foreign" ? makeV2(new string('c', 32), good, true, mine)
+                                            : what == "other session" ? makeV2(myId, good, true, "0000000000000000aaaaaaaaaaaaaaaa")
+                                            : makeV2(myId, good, false, mine);
+                            if (what == "forged") { t.DiscordLinked = true; t.Signature = KmhGlobalSigning.Sign(impostor, t.Canonical()); }
+                            if (what == "edited") t.DiscordLinked = true;
+                            KmhJoinTicketHandler.Handle(s, Json(t), "", myId, now);
+                            if (Features.LinkedAccounts.LinkedAccountsStore.GlobalLinkFor(UserA) != null || offers.Count > 0
+                                || KmhVerifiedPlayers.IdFor(s).Length > 0) leaked.Add(what);
+                        }
+                        ServerClient a = Session(UserA);
+                        KmhJoinTicket real = makeV2(myId, good, true, KmhVerifiedPlayers.SessionNonceFor(a));
+                        KmhJoinTicketHandler.Handle(a, Json(real), "", myId, now);
+                        bool goodLands = KmhVerifiedPlayers.IdFor(a) == real.PlayerGlobalId && offers.Count == 1
+                                      && Features.LinkedAccounts.LinkedAccountsStore.GlobalLinkFor(UserA) == null;
+                        ServerClient replay = Session(UserB);
+                        KmhVerifiedPlayers.SessionNonceFor(replay);
+                        KmhJoinTicketHandler.Handle(replay, Json(real), "", myId, now);
+                        if (Features.LinkedAccounts.LinkedAccountsStore.GlobalLinkFor(UserB) != null || offers.Count != 1
+                            || KmhVerifiedPlayers.IdFor(replay).Length > 0) leaked.Add("replayed");
+                        bool ok = leaked.Count == 0 && goodLands;
+                        return (ok, $"changed something: [{string.Join(",", leaked)}]; the good ticket verified and drew one offer, storing nothing: {goodLands}");
+                    }
+                    finally
+                    {
+                        KmhRouter.OutboundForTest = hadOut;
+                        Features.Discord.DiscordBridge.SetConfigForTest(hadDiscord);
+                        foreach (ServerClient s in sessions) { KmhVerifiedPlayers.Forget(s); Features.LinkedAccounts.DiscordIdentity.Forget(s); }
+                        Features.LinkedAccounts.LinkedAccountsStore.SetGlobalLink(UserA, null);
+                        Features.LinkedAccounts.LinkedAccountsStore.SetGlobalLink(UserB, null);
+                    }
+                });
+
                 Check("Global: a swapped directory key is refused, never silently adopted", () =>
                 {
                     using ECDsa other = KmhGlobalSigning.CreateKey();
@@ -266,6 +433,20 @@ namespace KMHServerAddon.Maintenance
                     bool adopted = AdoptKey(otherPub);
                     return (!adopted && KmhDirectoryKey.Fingerprint == KmhGlobalSigning.Fingerprint(pub),
                             "pinned key held");
+                });
+
+                Check("Global: a ticket naming a rotated key is refused and the owner is told once, not on every join", () =>
+                {
+                    KmhJoinTicketVerifier.ResetForTest();
+                    using ECDsa rotated = KmhGlobalSigning.CreateKey();
+                    string rotatedFp = KmhGlobalSigning.Fingerprint(KmhGlobalSigning.ExportPublicKey(rotated));
+                    KmhJoinTicket t = make(myId, good);
+                    t.KeyFingerprint = rotatedFp;
+                    t.Signature = KmhGlobalSigning.Sign(rotated, t.Canonical());
+                    bool refused = KmhJoinTicketVerifier.Verify(t, myId, now) == TicketResult.BadSignature;
+                    bool toldAlready = !KmhDirectoryKey.NoteForeignKey(rotatedFp);
+                    bool pinned = KmhDirectoryKey.Fingerprint == KmhGlobalSigning.Fingerprint(pub);
+                    return (refused && toldAlready && pinned, $"refused={refused} toldOnce={toldAlready} pinHeld={pinned}");
                 });
 
                 // A pin must not survive a directory move: real tickets would fail and the old key would still sign.
@@ -329,6 +510,38 @@ namespace KMHServerAddon.Maintenance
                 bool found = KmhNetworkBans.Find(new string('b', 32), DateTimeOffset.UtcNow.ToUnixTimeSeconds()) != null;
                 KmhNetworkBans.ResetForTest();
                 return (held == 1 && kept && found, $"held={held} kept={kept} found={found}");
+            });
+
+            Check("Global: an explicit null ban list clears the one held, while an absent one keeps it", () =>
+            {
+                KmhNetworkBans.ResetForTest();
+                KmhNetworkBans.OnHeartbeatResponse(Newtonsoft.Json.Linq.JArray.FromObject(new[]
+                {
+                    new { user_id = new string('c', 32), steam_id64 = 76561198000000124L, reason = "raiding", until = 0 },
+                }));
+                Newtonsoft.Json.Linq.JObject body = Newtonsoft.Json.Linq.JObject.Parse("{\"banned_accounts\":null}");
+                KmhNetworkBans.OnHeartbeatResponse(Newtonsoft.Json.Linq.JObject.Parse("{}")["banned_accounts"]);
+                int afterAbsent = KmhNetworkBans.Count;
+                KmhNetworkBans.OnHeartbeatResponse(body["banned_accounts"]);
+                int afterNull = KmhNetworkBans.Count;
+                bool lifted = KmhNetworkBans.Find(new string('c', 32), DateTimeOffset.UtcNow.ToUnixTimeSeconds()) == null;
+                KmhNetworkBans.ResetForTest();
+                return (afterAbsent == 1 && afterNull == 0 && lifted, $"afterAbsent={afterAbsent} afterNull={afterNull} lifted={lifted}");
+            });
+
+            Check("Global: a lapsed network ban listed first does not hide a later active one for the same player", () =>
+            {
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                string who = new string('d', 32);
+                KmhNetworkBans.ResetForTest();
+                KmhNetworkBans.OnHeartbeatResponse(Newtonsoft.Json.Linq.JArray.FromObject(new[]
+                {
+                    new { user_id = who, steam_id64 = 76561198000000125L, reason = "old", until = now - 3600 },
+                    new { user_id = who, steam_id64 = 76561198000000125L, reason = "again", until = now + 3600 },
+                }));
+                string reason = KmhNetworkBans.Find(who, now)?.Reason;
+                KmhNetworkBans.ResetForTest();
+                return (reason == "again", $"found '{reason ?? "nothing - A BANNED PLAYER WOULD BE ADMITTED"}'");
             });
 
             Check("Global: a network ban with an expiry stops applying once it passes", () =>

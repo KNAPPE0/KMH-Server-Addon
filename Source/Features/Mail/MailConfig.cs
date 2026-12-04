@@ -1,4 +1,5 @@
 ﻿using KMHServerAddon.Persistence;
+using KMHServerAddon.Util;
 
 namespace KMHServerAddon.Features.Mail
 {
@@ -42,42 +43,33 @@ namespace KMHServerAddon.Features.Mail
         // Clamped so a hand-edited config cannot disable the guards or strand value.
         public void Clamp()
         {
-            MaxSubjectLength  = Clamp(MaxSubjectLength,   8, 256);
-            MaxBodyLength     = Clamp(MaxBodyLength,     16, 8000);
-            MaxInboxPerUser   = Clamp(MaxInboxPerUser,    5, 1000);
-            MaxSendsPerWindow = Clamp(MaxSendsPerWindow,  1, 240);
-            SendWindowSeconds = Clamp(SendWindowSeconds,  1, 3600);
-            RetentionDays     = Clamp(RetentionDays,      1, 3650);
+            MaxSubjectLength  = KmhSafe.Clamp(MaxSubjectLength,   8, 256);
+            MaxBodyLength     = KmhSafe.Clamp(MaxBodyLength,     16, 8000);
+            MaxInboxPerUser   = KmhSafe.Clamp(MaxInboxPerUser,    5, 1000);
+            MaxSendsPerWindow = KmhSafe.Clamp(MaxSendsPerWindow,  1, 240);
+            SendWindowSeconds = KmhSafe.Clamp(SendWindowSeconds,  1, 3600);
+            RetentionDays     = KmhSafe.Clamp(RetentionDays,      1, 3650);
 
-            UnclaimedAttachmentDays = Clamp(UnclaimedAttachmentDays, 0, 3650);
+            UnclaimedAttachmentDays = KmhSafe.Clamp(UnclaimedAttachmentDays, 0, 3650);
 
-            MaxAttachItemTypes = Clamp(MaxAttachItemTypes, 1, 100);
-            MaxAttachGearTypes = Clamp(MaxAttachGearTypes, 1, 100);
-            MaxAttachItemQty   = Clamp(MaxAttachItemQty,   1, 10_000_000);
-            if (MaxAttachSilver < 1)             MaxAttachSilver = 1;
-            if (MaxAttachSilver > 1_000_000_000) MaxAttachSilver = 1_000_000_000;
+            MaxAttachItemTypes = KmhSafe.Clamp(MaxAttachItemTypes, 1, 100);
+            MaxAttachGearTypes = KmhSafe.Clamp(MaxAttachGearTypes, 1, 100);
+            MaxAttachItemQty   = KmhSafe.Clamp(MaxAttachItemQty,   1, 10_000_000);
+            MaxAttachSilver    = KmhSafe.Clamp(MaxAttachSilver, 1L, 1_000_000_000L);
 
-            if (AttachmentFeePercent < 0)  AttachmentFeePercent = 0;
-            if (AttachmentFeePercent > 50) AttachmentFeePercent = 50;   // never let a fee swallow the gift
-            if (AttachmentFeeFlat < 0)     AttachmentFeeFlat = 0;
-            if (AttachmentFeeFlat > 1_000_000) AttachmentFeeFlat = 1_000_000;
+            AttachmentFeePercent = KmhSafe.Clamp(AttachmentFeePercent, 0.0, 50.0);   // never let a fee swallow the gift
+            AttachmentFeeFlat    = KmhSafe.Clamp(AttachmentFeeFlat, 0, 1_000_000);
         }
 
-        public long FeeFor(long attachedSilver, bool hasAnyAttachment)
+        // Asked only for mail that carries something; a plain letter never reaches this.
+        public long FeeFor(long attachedSilver)
         {
-            if (!hasAnyAttachment) return 0;
             long pct = AttachmentFeePercent <= 0 || attachedSilver <= 0
                 ? 0
                 : (long)System.Math.Floor(attachedSilver * (AttachmentFeePercent / 100.0));
             return pct + AttachmentFeeFlat;
         }
 
-        private static int Clamp(int v, int lo, int hi) => v < lo ? lo : (v > hi ? hi : v);
-
-        public static void EnsureGenerated()
-        {
-            if (!System.IO.File.Exists(KmhDataPaths.MailConfigFile))
-                JsonFileStore.Save(KmhDataPaths.MailConfigFile, new MailConfig());
-        }
+        public static void EnsureGenerated() => JsonFileStore.SaveIfMissing(KmhDataPaths.MailConfigFile, () => new MailConfig());
     }
 }

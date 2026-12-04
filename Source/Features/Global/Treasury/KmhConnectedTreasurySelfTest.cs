@@ -146,6 +146,17 @@ namespace KMHServerAddon.Features.Global.Treasury
                        ok, $"code={res.Code} pending={res.Pending} silver={afterRefusal}->{b.Silver} phase={phase}"));
             }
 
+            using (Bench b = new Bench(P("rev1"), 500))
+            {
+                // Global answers a revoked server only after finding no ledger entry for the operation.
+                b.Global.RefuseWith = "KMH-TRS-974"; b.Global.RefuseStatus = 403;
+                ConnectedResult res = ConnectedTreasuryService.DepositAsync(b.Player, "user-1", 200, Ct).GetAwaiter().GetResult();
+                bool ok = !res.Ok && !res.Pending && res.Code == "KMH-TRS-974"
+                       && b.Silver == 500 && b.Only?.Phase == ConnectedOpPhase.Cancelled;
+                r.Add(("deposit: a revoked server gets the escrowed silver back",
+                       ok, $"code={res.Code} pending={res.Pending} silver={b.Silver} phase={b.Only?.Phase}"));
+            }
+
             using (Bench b = new Bench(P("ref2"), 500))
             {
                 // Auth refusals precede Global's op lookup, so a lost earlier success could sit behind one.
@@ -362,6 +373,12 @@ namespace KMHServerAddon.Features.Global.Treasury
             {
                 ConnectedOp op = ConnectedTreasuryStore.Open(b.Player, "user-1", ConnectedOpKind.Deposit, 100);
                 ConnectedTreasuryService.ReconcileAsync(Ct).GetAwaiter().GetResult();
+                string whileOpening = ConnectedTreasuryStore.Find(op.Id).Phase;
+                r.Add(("reconcile: an operation still held by the request that opened it is never cancelled under it",
+                       whileOpening == ConnectedOpPhase.Opening, $"phase={whileOpening} - CANCELLED UNDER AN OPEN REQUEST"));
+                // A crash drops the in-memory claim along with the request.
+                ConnectedTreasuryStore.ReleaseWork(op.Id);
+                ConnectedTreasuryService.ReconcileAsync(Ct).GetAwaiter().GetResult();
                 r.Add(("reconcile: a deposit that never escrowed anything is cancelled, not credited",
                        ConnectedTreasuryStore.Find(op.Id).Phase == ConnectedOpPhase.Cancelled
                        && b.Global.Deposits == 0 && b.Silver == 500,
@@ -373,6 +390,7 @@ namespace KMHServerAddon.Features.Global.Treasury
             {
                 ConnectedOp op = ConnectedTreasuryStore.Open(b.Player, "user-1", ConnectedOpKind.Deposit, 120);
                 TreasuryStore.WithdrawSilverForTxn(b.Player, 120, op.Id, "selftest escrow");
+                ConnectedTreasuryStore.ReleaseWork(op.Id);
                 r.Add(("reconcile: the interrupted deposit really is mid-flight",
                        op.Phase == ConnectedOpPhase.Opening && b.Silver == 380, $"phase={op.Phase} silver={b.Silver}"));
 
@@ -388,6 +406,7 @@ namespace KMHServerAddon.Features.Global.Treasury
             {
                 ConnectedOp op = ConnectedTreasuryStore.Open(b.Player, "user-1", ConnectedOpKind.Withdraw, 90);
                 ConnectedTreasuryStore.Advance(op.Id, ConnectedOpPhase.Reserved, reservationId: "res-crash");
+                ConnectedTreasuryStore.ReleaseWork(op.Id);
 
                 ConnectedTreasuryService.ReconcileAsync(Ct).GetAwaiter().GetResult();
                 ConnectedOp after = ConnectedTreasuryStore.Find(op.Id);
@@ -437,6 +456,10 @@ namespace KMHServerAddon.Features.Global.Treasury
                            !res.Ok && res.Code == "amount.invalid" && ConnectedTreasuryStore.For(b.Player).Count == 0,
                            $"code={res.Code}"));
                 }
+                ConnectedResult big = ConnectedTreasuryService.WithdrawAsync(b.Player, "user-1",
+                    Features.Treasury.TreasuryHandler.MaxSilverPerWithdrawal + 1L, Ct, "grant").GetAwaiter().GetResult();
+                r.Add(("guard: a withdrawal larger than one delivery can carry is refused before Global holds anything",
+                       !big.Ok && big.Code == "amount.invalid" && ConnectedTreasuryStore.For(b.Player).Count == 0, $"code={big.Code}"));
             }
 
             using (Bench b = new Bench(P("g2"), 500))

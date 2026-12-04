@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using KMHServerAddon.Persistence;
 
 namespace KMHServerAddon.Maintenance
@@ -28,6 +29,8 @@ namespace KMHServerAddon.Maintenance
             VaultCeiling(Check, Fresh);
             GuildWithdrawAccess(Check, Fresh);
             AccessFeeWaiver(Check, Fresh);
+            PendingHold(Check);
+            ChurnBounds(Check, Fresh);
             BootIdentityAndLoads(Check);
             ArchetypePerks(Check);
             FrontierPlacementBounds(Check);
@@ -37,10 +40,191 @@ namespace KMHServerAddon.Maintenance
             BackupBuckets(Check);
             NetworkBanWithoutTicket(Check, Fresh);
             PlayerTextAndGrowth(Check, Fresh);
+            RefusedSessionChat(Check, Fresh);
+            VaultSavedState(Check, Fresh);
+            ConfigParseSecrets(Check);
             return r;
         }
 
-        private static ServerClient Client(string user)
+        // A clearly fake credential in fields of the wrong type: refused as before, and never echoed by any report of it.
+        private static void ConfigParseSecrets(Action<string, Func<(bool, string)>> Check)
+        {
+            const string Fake = "FAKE-TEST-TOKEN.9f3c1a7b2e4d.NOT-A-REAL-SECRET-0123456789abcdef";
+            var sample = new Features.Discord.DiscordConfig();
+
+            Check("Config errors: a secret in a number or true/false field is refused and never quoted (kmh validate, boot recovery)", () =>
+            {
+                bool intRefused = !KmhConfigValidation.LoadTest("{\n  \"SchemaVersion\": \"" + Fake + "\"\n}", sample, out string intErr);
+                bool boolRefused = !KmhConfigValidation.LoadTest("{ \"Enabled\": \"" + Fake + "\" }", sample, out string boolErr);
+                bool quiet = !(intErr ?? "").Contains("FAKE-TEST") && !(boolErr ?? "").Contains("FAKE-TEST")
+                          && !(intErr ?? "").Contains("0123456789") && !(boolErr ?? "").Contains("0123456789");
+                bool useful = (intErr ?? "").Contains("SchemaVersion") && (intErr ?? "").Contains("line 2") && (boolErr ?? "").Contains("Enabled");
+                return (intRefused && boolRefused && quiet && useful, $"int: {intErr} | bool: {boolErr}");
+            });
+
+            Check("Config errors: a secret pasted as a key is hidden from the reported path", () =>
+            {
+                string err = null, plain = null;
+                try { Newtonsoft.Json.JsonConvert.DeserializeObject<Dictionary<string, int>>("{ \"" + Fake + "\": \"x\" }"); }
+                catch (Exception ex) { err = Util.KmhJsonText.SafeError(ex); }
+                // An undotted key is written bare in the path, not quoted.
+                try { Newtonsoft.Json.JsonConvert.DeserializeObject<Dictionary<string, int>>("{ \"FAKEKEY0123456789abcdefFAKEKEY\": \"x\" }"); }
+                catch (Exception ex) { plain = Util.KmhJsonText.SafeError(ex); }
+                bool word = Util.KmhJsonText.Shown("Balancd") == "'Balancd'" && Util.KmhJsonText.Shown(Fake) == "That value"
+                         && Util.KmhJsonText.Shown(new string('k', 30)) == "That value";
+                bool hidden = err != null && !err.Contains("FAKE-TEST") && !err.Contains("9f3c1a7b2e4d") && !err.Contains("0123456789")
+                           && plain != null && !plain.Contains("FAKEKEY") && plain.Contains("line 1");
+                return (hidden && word, $"{err ?? "(parsed)"} | {plain ?? "(parsed)"}");
+            });
+
+            Check("Config errors: a store that fails to parse logs and marks the damage without the secret", () =>
+            {
+                string id = Guid.NewGuid().ToString("N").Substring(0, 8);
+                string path = System.IO.Path.Combine(KmhDataPaths.Folder, "selftest-secret-" + id + ".json");
+                string marker = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "kmh-secret-damaged-" + id + ".txt");
+                string markerWas = JsonFileStore.DamageMarkerOverrideForTest;
+                Func<string, bool> irreplaceableWas = JsonFileStore.IrreplaceableOverrideForTest;
+                try
+                {
+                    System.IO.File.WriteAllText(path, "{ \"Enabled\": true, \"SchemaVersion\": \"" + Fake + "\" }");
+                    JsonFileStore.DamageMarkerOverrideForTest = marker;
+                    JsonFileStore.IrreplaceableOverrideForTest = p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase);
+                    long seq = Diagnostics.KmhConsoleTail.NewestSequence;
+                    bool loaded = JsonFileStore.TryLoad(path, out Features.Discord.DiscordConfig cfg);
+                    string logged = string.Join("\n", Diagnostics.KmhConsoleTail.Since(seq, 50).Select(l => l.Text));
+                    string marked = System.IO.File.Exists(marker) ? System.IO.File.ReadAllText(marker) : "";
+                    bool reported = logged.Contains("CORRUPT") && marked.Contains("SchemaVersion");
+                    bool clean = !logged.Contains("FAKE-TEST") && !marked.Contains("FAKE-TEST") && !logged.Contains("0123456789") && !marked.Contains("0123456789");
+                    return (!loaded && cfg == null && reported && clean, $"loaded={loaded} reported={reported} clean={clean} marker: {marked.Trim()}");
+                }
+                finally
+                {
+                    JsonFileStore.DamageMarkerOverrideForTest = markerWas;
+                    JsonFileStore.IrreplaceableOverrideForTest = irreplaceableWas;
+                    try { System.IO.File.Delete(marker); } catch { }
+                    try { System.IO.File.Delete(path); } catch { }
+                    foreach (string aside in System.IO.Directory.GetFiles(KmhDataPaths.Folder, "selftest-secret-" + id + ".json.corrupt-*"))
+                        try { System.IO.File.Delete(aside); } catch { }
+                }
+            });
+        }
+
+        private static void RefusedSessionChat(Action<string, Func<(bool, string)>> Check, Func<string, string> Fresh)
+        {
+            Check("Login refusal: chat sent with a refused login runs no command and reaches neither RWT nor Discord", () =>
+            {
+                ServerClient refused = Client(Fresh("rchat")), free = Client(Fresh("rchat"));
+                Features.Enforcement.EnforcementAdmission.HoldDeniedForTest(refused);
+                // A null packet stops just past each gate, so the result shows which side a session fell on.
+                bool server = !AdminCommands.Patch_PM_Chat_ServerCommands.Prefix(refused, null) && AdminCommands.Patch_PM_Chat_ServerCommands.Prefix(free, null);
+                bool link = !Features.Discord.Patches.Patch_PM_Chat_LinkCommands.Prefix(refused, null) && Features.Discord.Patches.Patch_PM_Chat_LinkCommands.Prefix(free, null);
+                bool relay = !SubProtocol.Patches.Patch_PM_Chat_KmhIntercept.Prefix(refused, null) && SubProtocol.Patches.Patch_PM_Chat_KmhIntercept.Prefix(free, null);
+                // Read from IL: the bridge only acts with Discord live, which no offline run has.
+                bool bridge = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Discord.Patches.Patch_PM_Chat_ChatBridge", "Postfix").Contains("WasRefused");
+                return (server && link && relay && bridge, $"serverCommands={server} linkCommands={link} rwtRelay={relay} discordBridge={bridge}");
+            });
+        }
+
+        private static void VaultSavedState(Action<string, Func<(bool, string)>> Check, Func<string, string> Fresh)
+        {
+            object Stack(string blob) => new { def_name = "Steel", stack_count = 1, scribe_xml = blob };
+            // Named as every supported client names its deposits, so each check reaches the guard it is about.
+            void Send(ServerClient c, object data)
+            {
+                Newtonsoft.Json.Linq.JObject named = Newtonsoft.Json.Linq.JObject.FromObject(data);
+                if (named["txn_id"] == null) named["txn_id"] = Guid.NewGuid().ToString("N");
+                Features.Treasury.TreasuryHandler.DepositItemForTest(c, SubProtocol.KmhEnvelope.ParseForTest(named));
+            }
+            int Stored(string who) => Features.Treasury.TreasuryStore.GetSnapshotFor(who).ItemPayloads.Count;
+
+            Check("Vault room: saved item state is bounded at preflight and on arrival, pending deposits included", () =>
+            {
+                string full = Fresh("vfull"), small = Fresh("vsmall");
+                string chunk = new string('x', 7 * 1024 * 1024);
+                var hadOut = SubProtocol.KmhRouter.OutboundForTest;
+                SubProtocol.KmhRouter.OutboundForTest = (cl, k, d) => { };
+                try
+                {
+                    Features.Treasury.TreasuryStore.SeedSavedForTest(full, chunk, 1, pending: false);
+                    bool roomy = Features.Treasury.TreasuryHandler.ItemPreflightForTest(full, "Gun_Revolver", 1, true, out string w1, out _);
+                    Features.Treasury.TreasuryStore.SeedSavedForTest(full, chunk, 1, pending: false);
+                    bool waits = !Features.Treasury.TreasuryHandler.ItemPreflightForTest(full, "Gun_Revolver", 1, true, out string w2, out _);
+                    bool compactWaits = Features.Treasury.TreasuryHandler.ItemPreflightForTest(full, "Steel", 1, false, out string w3, out _);
+                    bool approvedLands = Features.Treasury.TreasuryStore.SavedRoomRefusal(full, 1000, 1) == null;
+
+                    Features.Treasury.TreasuryStore.SeedSavedForTest(full, chunk, 1, pending: true);
+                    ServerClient c = Client(full);
+                    Features.Treasury.TreasuryAccess.Grant(full, DateTime.UtcNow.Ticks);
+                    int before = Stored(full), pendingBefore = Features.Treasury.TreasuryStore.UnconfirmedDepositCount(full);
+                    Send(c, new { item_def_name = "Steel", qty = 1, payloads = new[] { Stack("") }, txn_id = Guid.NewGuid().ToString("N") });
+                    bool refused = Stored(full) == before && Features.Treasury.TreasuryStore.UnconfirmedDepositCount(full) == pendingBefore;
+                    Features.Treasury.TreasuryStore.DiscardPendingForTest(full);
+                    Features.Treasury.TreasuryStore.PurgeOwnerForTest(full);
+
+                    ServerClient s = Client(small);
+                    Features.Treasury.TreasuryAccess.Grant(small, DateTime.UtcNow.Ticks);
+                    Send(s, new { item_def_name = "Steel", qty = 1, payloads = new[] { Stack("") }, txn_id = Guid.NewGuid().ToString("N") });
+                    // Held for the game's save, or stored at once where the owner turned that hold off.
+                    bool honest = Stored(small) == 1 || Features.Treasury.TreasuryStore.UnconfirmedDepositCount(small) == 1;
+                    return (roomy && waits && compactWaits && approvedLands && refused && honest,
+                            $"roomy={roomy} ('{w1}') headroomRefused={waits} ('{w2}') compactStillOk={compactWaits} ('{w3}') approvalLands={approvedLands} overRefused={refused} smallStored={honest}");
+                }
+                finally
+                {
+                    SubProtocol.KmhRouter.OutboundForTest = hadOut;
+                    Features.Treasury.TreasuryStore.DiscardPendingForTest(full);
+                    Features.Treasury.TreasuryStore.DiscardPendingForTest(small);
+                    Features.Treasury.TreasuryStore.PurgeOwnerForTest(full);
+                    Features.Treasury.TreasuryStore.PurgeOwnerForTest(small);
+                }
+            });
+
+            Check("Vault room: every vault together is bounded too, and so is one vault's count of stacks", () =>
+            {
+                string who = Fresh("vserver");
+                try
+                {
+                    long now = Features.Treasury.TreasuryStore.ServerSavedCharsForTest;
+                    Features.Treasury.TreasuryStore.ServerSavedLimitForTest = now + 5_000;
+                    string under = Features.Treasury.TreasuryStore.SavedRoomRefusal(who, 1_000, 1);
+                    string over = Features.Treasury.TreasuryStore.SavedRoomRefusal(who, 10_000, 1);
+                    Features.Treasury.TreasuryStore.ServerSavedLimitForTest = null;
+                    Features.Treasury.TreasuryStore.SeedSavedForTest(who, "", Features.Treasury.TreasuryStore.MaxPayloadStacksPerVault - 1, pending: false);
+                    string lastStack = Features.Treasury.TreasuryStore.SavedRoomRefusal(who, 0, 1);
+                    string pastStacks = Features.Treasury.TreasuryStore.SavedRoomRefusal(who, 0, 2);
+                    bool ok = under == null && over != null && lastStack == null && pastStacks != null;
+                    return (ok, $"underServer={under ?? "room"} overServer={over != null} lastStack={lastStack ?? "room"} pastStacks={pastStacks != null}");
+                }
+                finally
+                {
+                    Features.Treasury.TreasuryStore.ServerSavedLimitForTest = null;
+                    Features.Treasury.TreasuryStore.PurgeOwnerForTest(who);
+                }
+            });
+
+            Check("Vault room: the fields a stack keeps beside its blob are bounded, and a real capture passes", () =>
+            {
+                Items.KmhThingPayload Real() => new Items.KmhThingPayload
+                {
+                    DefName = "Steel", StackCount = 1, DisplayLabel = "steel (normal)", Fingerprint = new string('a', 16),
+                    Fidelity = Items.KmhThingPayload.FidelityMetadata,
+                };
+                string Why(Items.KmhThingPayload p) => Features.Treasury.TreasuryHandler.ItemClaimRefusal(
+                    new Features.Treasury.Dto.TreasuryItemRequest { Payloads = new List<Items.KmhThingPayload> { p } }, 0, out _);
+
+                Items.KmhThingPayload real = Real();
+                real.Warnings.Add("deep item state could not be captured; material/quality/HP/taint preserved, other data may be lost");
+                string huge = new string('w', 100_000);
+                Items.KmhThingPayload label = Real(), print = Real(), fidelity = Real(), line = Real(), many = Real();
+                label.DisplayLabel = huge; print.Fingerprint = huge; fidelity.Fidelity = huge; line.Warnings.Add(huge);
+                for (int i = 0; i < 1000; i++) many.Warnings.Add("w");
+                bool ok = Why(real) == null && Why(label) != null && Why(print) != null && Why(fidelity) != null && Why(line) != null && Why(many) != null;
+                return (ok, $"real={Why(real) ?? "accepted"} label={Why(label) != null} fingerprint={Why(print) != null} "
+                          + $"fidelity={Why(fidelity) != null} warningLine={Why(line) != null} warningCount={Why(many) != null}");
+            });
+        }
+
+        internal static ServerClient Client(string user)
         {
             var c = new ServerClient(null, null, createListener: false);
             c.GetData<UserFile>(new UserFile { Username = user });
@@ -72,9 +256,13 @@ namespace KMHServerAddon.Maintenance
                 string note = Features.Mail.MailHandler.NewMailNote("Mal<b>", marked + new string('y', 500));
                 string worker = Features.Sites.SiteStore.WorkerName(marked);
                 string title = Features.Media.KmhVideoHelper.TitleOf(marked + new string('z', 500));
-                bool inert = note.IndexOf('<') < 0 && worker.IndexOf('<') < 0 && title.IndexOf('<') < 0;
-                bool capped = note.Length < 140 && worker.Length <= 48 && title.Length <= 120;
-                return (inert && capped, $"note={note.Length} worker={worker} title={title.Length}");
+                string state = Items.KmhItemSafety.DescribeStateForLedger(new Items.KmhThingPayload
+                    { DefName = "Steel", StackCount = 1, DisplayLabel = marked + "\u0007" + new string('w', 5000) + "😀" });
+                bool inert = note.IndexOf('<') < 0 && worker.IndexOf('<') < 0 && title.IndexOf('<') < 0 && state.IndexOf('<') < 0
+                          && state.IndexOf('\u0007') < 0;
+                bool capped = note.Length < 140 && worker.Length <= 48 && title.Length <= 120
+                           && state.Length <= Items.KmhItemSafety.MaxNoteLabel + 8 && !char.IsHighSurrogate(state[state.Length - 1]);
+                return (inert && capped, $"note={note.Length} worker={worker} title={title.Length} stateNote={state.Length}");
             });
 
             Check("Mail and guild invites go only to names that have played here", () =>
@@ -82,12 +270,146 @@ namespace KMHServerAddon.Maintenance
                 string ghost = Fresh("ghost"), player = Fresh("real");
                 try
                 {
-                    bool ghostRefused = !Features.Mail.MailHandler.RecipientKnown(ghost);
+                    bool Known(string n) => Features.PlayerStats.PlayerStatsStore.KnownName(n) != null;
+                    bool ghostRefused = !Known(ghost);
                     Features.PlayerStats.PlayerStatsStore.EnsurePlayer(player);
-                    bool realKnown = Features.Mail.MailHandler.RecipientKnown(player) && Features.Mail.MailHandler.RecipientKnown(player.ToUpperInvariant());
-                    return (ghostRefused && realKnown, $"ghostRefused={ghostRefused} realKnown={realKnown}");
+                    bool realKnown = Known(player) && Known(player.ToUpperInvariant());
+                    bool stored = Features.PlayerStats.PlayerStatsStore.KnownName(" 　" + player.ToUpperInvariant() + "\t ") == player;
+                    bool used = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Mail.MailHandler", "OnSend").Contains("KnownName")
+                             && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Guilds.GuildHandler", "OnInvite").Contains("KnownName");
+                    return (ghostRefused && realKnown && stored && used,
+                            $"ghostRefused={ghostRefused} realKnown={realKnown} storedSpelling={stored} handlersUseIt={used}");
                 }
                 finally { Features.PlayerStats.PlayerStatsStore.RemoveUser(player); }
+            });
+
+            Check("Reputation: a hand-edited weight is bounded, and a reload reprices every stored score", () =>
+            {
+                string who = Fresh("rep");
+                var was = Features.Reputation.ReputationConfig.ApplyForTest(new Features.Reputation.ReputationConfig { CompletedWeight = int.MaxValue });
+                try
+                {
+                    int max = Features.Reputation.ReputationConfig.MaxWeight;
+                    bool bounded = Features.Reputation.ReputationConfig.Current.CompletedWeight == max;
+                    for (int i = 0; i < 3; i++) Features.Reputation.ReputationStore.RecordCompleted(who);
+                    int high = Features.Reputation.ReputationStore.Get(who).score;
+                    // The owner's live reload: the file's weights come back, and the stored score follows them at once.
+                    foreach (AdminCommands.KmhConfigReload.Entry e in AdminCommands.KmhConfigReload.All())
+                        if (e.Area == "reputation") e.Reload();
+                    int want = 3 * Features.Reputation.ReputationConfig.Current.CompletedWeight;
+                    int repriced = Features.Reputation.ReputationStore.Get(who).score;
+                    bool ok = bounded && high == 3 * max && repriced == want && want != high;
+                    return (ok, $"bounded={bounded} score at the bound={high} (want {3 * max}) after the reload={repriced} (want {want})");
+                }
+                finally
+                {
+                    Features.Reputation.ReputationConfig.ApplyForTest(was);
+                    Features.Reputation.ReputationStore.RemoveUser(who);
+                }
+            });
+
+            Check("Guild invite list: names only in one guild pass, rated as background, and capped", () =>
+            {
+                string free = Fresh("ifree"), member = Fresh("imem");
+                string guild = "Invitables " + Guid.NewGuid().ToString("N").Substring(0, 6);
+                try
+                {
+                    Features.PlayerStats.PlayerStatsStore.EnsurePlayer(free);
+                    Features.PlayerStats.PlayerStatsStore.EnsurePlayer(member);
+                    if (!Features.Guilds.GuildStore.CreateGuildAndJoinAsAdmin(member, guild, out string why)) return (false, "seed: " + why);
+                    List<string> names = Features.PlayerStats.PlayerStatsStore.Usernames();
+                    List<string> guildless = Features.Guilds.GuildStore.GuildlessAmong(names);
+                    bool filtered = names.Contains(free) && names.Contains(member) && guildless.Contains(free) && !guildless.Contains(member);
+                    List<string> calls = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Guilds.GuildHandler", "OnInvitablesRequest");
+                    bool cheap = !calls.Contains("BuildSnapshot") && calls.Contains("Usernames") && calls.Contains("GuildlessAmong");
+                    bool rated = KMHServerAddon.SubProtocol.KmhTrafficClass.Of(KMHServerAddon.SubProtocol.KmhProtocol.Kind.GuildInvitablesRequest)
+                              == KMHServerAddon.SubProtocol.TrafficClass.Background;
+                    bool capped = calls.Contains("RemoveRange");
+                    bool ok = filtered && cheap && rated && capped;
+                    return (ok, $"guildlessFiltered={filtered} namesOnly={cheap} background={rated} capped={capped}");
+                }
+                finally
+                {
+                    Features.Guilds.GuildStore.Leave(member, out _);
+                    Features.PlayerStats.PlayerStatsStore.RemoveUser(free);
+                    Features.PlayerStats.PlayerStatsStore.RemoveUser(member);
+                }
+            });
+
+            Check("Mail: a send past the rate window is refused before anything is taken from the sender", () =>
+            {
+                string from = Fresh("mrate"), to = Fresh("mrcv");
+                try
+                {
+                    int max = Features.Mail.MailStore.MaxSendsPerWindow;
+                    if (max <= 0) return (true, "no send rate configured");
+                    if (!Features.Treasury.TreasuryStore.DepositSilver(from, 10_000, "selftest seed")) return (false, "seed");
+                    int sent = 0;
+                    for (int i = 0; i < max; i++)
+                        if (Features.Mail.MailStore.Send(from, to, "s", "b", 1, null, null, out _, out _, out _) > 0) sent++;
+                    long before = Features.Treasury.TreasuryStore.GetPersonalSilver(from);
+                    long id = Features.Mail.MailStore.Send(from, to, "s", "b", 1, null, null, out _, out _, out string why);
+                    long after = Features.Treasury.TreasuryStore.GetPersonalSilver(from);
+                    bool ok = sent == max && id == 0 && after == before && (why ?? "").Contains("too fast");
+                    return (ok, $"sent={sent}/{max} extra={id} ('{why}') silverTakenByRefused={before - after}");
+                }
+                finally
+                {
+                    Features.Mail.MailStore.PurgeUser(from);
+                    Features.Mail.MailStore.PurgeUser(to);
+                    Features.Treasury.TreasuryStore.PurgeOwnerForTest(from);
+                }
+            });
+
+            Check("Guild donations: the contribution ledger is written with the guild lock free for everyone else", () =>
+            {
+                string donor = Fresh("gdon");
+                string guild = "Ledger " + Guid.NewGuid().ToString("N").Substring(0, 6);
+                bool? lockFree = null;
+                Features.Guilds.Contributions.KmhGuildContributionLedger.AppendedForTest = () =>
+                    lockFree = System.Threading.Tasks.Task.Run(() => Features.Guilds.GuildStore.CurrentGuildOf("selftest_probe")).Wait(2000);
+                try
+                {
+                    if (!Features.Guilds.GuildStore.CreateGuildAndJoinAsAdmin(donor, guild, out string why)) return (false, "seed: " + why);
+                    Features.Guilds.GuildStore.FinalizeDonation(donor, guild, 10, Features.Guilds.GuildStore.IncarnationOf(guild));
+                    bool recorded = Features.Guilds.Contributions.KmhGuildContributionLedger.ForPlayer(guild, donor).Count == 1;
+                    bool ok = recorded && lockFree == true;
+                    return (ok, $"recorded={recorded} guildLockFreeDuringWrite={lockFree?.ToString() ?? "never asked"}");
+                }
+                finally
+                {
+                    Features.Guilds.Contributions.KmhGuildContributionLedger.AppendedForTest = null;
+                    Features.Guilds.GuildStore.Leave(donor, out _);
+                }
+            });
+
+            Check("Guild donations: the audit row is written to the ledger once, already confirmed", () =>
+            {
+                string donor = Fresh("gdtx");
+                string guild = "Audit " + Guid.NewGuid().ToString("N").Substring(0, 6);
+                string ledger = System.IO.Path.GetFileName(KmhDataPaths.TransactionLedgerFile);
+                long Writes()
+                {
+                    foreach (JsonFileStore.StoreStats s in JsonFileStore.StatsSnapshot())
+                        if (string.Equals(s.File, ledger, StringComparison.OrdinalIgnoreCase)) return System.Threading.Interlocked.Read(ref s.Saves);
+                    return 0;
+                }
+                try
+                {
+                    if (!Features.Guilds.GuildStore.CreateGuildAndJoinAsAdmin(donor, guild, out string why)) return (false, "seed: " + why);
+                    long before = Writes();
+                    Features.Guilds.GuildStore.FinalizeDonation(donor, guild, 10, Features.Guilds.GuildStore.IncarnationOf(guild));
+                    long writes = Writes() - before;
+                    var rows = Features.Guilds.Contributions.KmhGuildContributionLedger.ForPlayer(guild, donor);
+                    string txId = rows.Count == 1 ? rows[0].TransactionId : "";
+                    string onDisk = "absent";
+                    var file = Newtonsoft.Json.Linq.JObject.Parse(System.IO.File.ReadAllText(KmhDataPaths.TransactionLedgerFile));
+                    foreach (Newtonsoft.Json.Linq.JToken row in (file["Transactions"] as Newtonsoft.Json.Linq.JArray) ?? new Newtonsoft.Json.Linq.JArray())
+                        if ((string)row["id"] == txId && !string.IsNullOrEmpty(txId)) onDisk = row["state"].ToObject<Transactions.KmhTxState>().ToString();
+                    bool ok = writes == 1 && onDisk == nameof(Transactions.KmhTxState.Confirmed);
+                    return (ok, $"ledger writes={writes} row on disk={onDisk}");
+                }
+                finally { Features.Guilds.GuildStore.Leave(donor, out _); }
             });
 
             Check("Withdrawals stop while a player has 32 deliveries that never landed", () =>
@@ -139,6 +461,51 @@ namespace KMHServerAddon.Maintenance
                 return (ok, $"first={first} repeat={again} newProfile={changed} afterWait={later} otherClient={otherClient}");
             });
 
+            Check("Enforcement: reconnecting does not stream the whole profile again past a per-account budget", () =>
+            {
+                string who = Fresh("push");
+                string hash = "hash-" + Guid.NewGuid().ToString("N");
+                DateTime t0 = DateTime.UtcNow;
+                int granted = 0;
+                for (int i = 0; i < Features.Enforcement.EnforcementHandler.PushesPerUser + 3; i++)
+                    if (Features.Enforcement.EnforcementHandler.MayPushTo(Client(who), hash, t0.AddSeconds(i))) granted++;
+                bool otherAccount = Features.Enforcement.EnforcementHandler.MayPushTo(Client(Fresh("push")), hash, t0);
+                Features.Enforcement.EnforcementHandler.RefundUserPush(Client(who), hash);
+                int afterRefund = 0;
+                for (int i = 0; i < Features.Enforcement.EnforcementHandler.PushesPerUser + 1; i++)
+                    if (Features.Enforcement.EnforcementHandler.MayPushTo(Client(who), hash, t0.AddSeconds(20 + i))) afterRefund++;
+                bool later = Features.Enforcement.EnforcementHandler.MayPushTo(Client(who), hash,
+                                 t0.AddSeconds(Features.Enforcement.EnforcementHandler.PushWindowSeconds + 25));
+                bool ok = granted == Features.Enforcement.EnforcementHandler.PushesPerUser && otherAccount && afterRefund == 1 && later;
+                return (ok, $"granted={granted} of {Features.Enforcement.EnforcementHandler.PushesPerUser + 3} reconnects, otherAccount={otherAccount} "
+                          + $"afterOneAbandoned={afterRefund} afterWindow={later}");
+            });
+
+            Check("Enforcement: a profile push waits for room in the outbox and gives up on a peer that never reads", () =>
+            {
+                ServerClient c = Client(Fresh("pace"));
+                var profile = new Features.Enforcement.EnforcementProfile.Profile(new byte[5 * 32 * 1024 + 7], "hash-" + Guid.NewGuid().ToString("N"), DateTime.UtcNow.Ticks, 1, 1);
+                var hadOut = SubProtocol.KmhRouter.OutboundForTest;
+                int chunks = 0, ends = 0;
+                try
+                {
+                    SubProtocol.KmhRouter.OutboundForTest = (cl, kind, data) =>
+                    {
+                        if (kind == SubProtocol.KmhProtocol.Kind.EnforcementProfileChunk) chunks++;
+                        else if (kind == SubProtocol.KmhProtocol.Kind.EnforcementProfileEnd) ends++;
+                    };
+                    long mb = 1024 * 1024, queued = 4 * mb;
+                    var paced = Features.Enforcement.EnforcementHandler.PushProfileAsync(c, profile, () => queued = Math.Max(0, queued - mb / 2), 5000);
+                    bool drained = paced.Wait(10000) && paced.Result && chunks == 6 && ends == 1 && queued <= mb;
+                    int pacedChunks = chunks;
+                    chunks = 0; ends = 0;
+                    var stuck = Features.Enforcement.EnforcementHandler.PushProfileAsync(c, profile, () => 4 * mb, 100);
+                    bool gaveUp = stuck.Wait(10000) && !stuck.Result && chunks == 0 && ends == 0;
+                    return (drained && gaveUp, $"draining outbox: {pacedChunks}/6 chunk(s), ended={drained}; never-reading peer: gave up={gaveUp} after {chunks} chunk(s)");
+                }
+                finally { SubProtocol.KmhRouter.OutboundForTest = hadOut; }
+            });
+
             Check("Staff: a name RWT keeps as a separate account is not the owner, on a Turkish host too", () =>
             {
                 var owners = new List<string> { "Iris" };
@@ -174,13 +541,23 @@ namespace KMHServerAddon.Maintenance
                 try
                 {
                     Features.LinkedAccounts.LinkedAccountsStore.SetLink(name, "d_" + name, id, out _);
-                    string before = Features.Discord.DiscordTradeCommands.RequireLinkedAsync(msg, out _);
+                    string before = Features.Discord.DiscordCommandUtil.ActiveLinkedUser(msg, Features.LinkedAccounts.DiscordIdentity.Economy, "to trade", out _);
+                    bool chatBefore = Features.Discord.DiscordBridge.RelaysFrom(id);
                     Features.Moderation.BanStore.Add(new Features.Moderation.BanEntry { Username = name, AtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds() }, out _);
-                    string after = Features.Discord.DiscordTradeCommands.RequireLinkedAsync(msg, out string why);
+                    string after = Features.Discord.DiscordCommandUtil.ActiveLinkedUser(msg, Features.LinkedAccounts.DiscordIdentity.Economy, "to trade", out string why);
                     bool flagged = Features.Moderation.BanGate.IsBannedAccount(name);
                     bool others = !Features.Moderation.BanGate.IsBannedAccount(Fresh("dfree"));
-                    bool ok = before == name && after == null && (why ?? "").Contains("banned") && flagged && others;
-                    return (ok, $"before={before == name} after={after ?? "(refused)"} flagged={flagged} othersFree={others}");
+                    // Every chat bridge, not only Colony Nexus's: the gate sits in front of all three relays.
+                    bool chatOut = chatBefore && !Features.Discord.DiscordBridge.RelaysFrom(id)
+                                && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Discord.DiscordBridge", "HandleMessageAsync").Contains("RelaysFrom");
+                    // Every way of acting as a player from Discord goes through that one gate.
+                    string ns = "KMHServerAddon.Features.Discord.";
+                    var gated = new[] { ("DiscordTradeCommands", "HandleBuy"), ("DiscordTradeCommands", "HandleCancel"), ("DiscordTradeCommands", "HandleSell"),
+                                        ("DiscordBuyButton", "HandleBuyClick"), ("DiscordShowcaseCommands", "HandleShowcase"), ("DiscordWtbCommands", "HandleWtb") };
+                    var ungated = gated.Where(g => !Maintenance.KmhIlReader.CallsMadeBy(ns + g.Item1, g.Item2).Contains("ActiveLinkedUser"))
+                                       .Select(g => g.Item1 + "." + g.Item2).ToList();
+                    bool ok = before == name && after == null && (why ?? "").Contains("banned") && flagged && others && chatOut && ungated.Count == 0;
+                    return (ok, $"before={before == name} after={after ?? "(refused)"} flagged={flagged} othersFree={others} chatOut={chatOut} ungated={string.Join(",", ungated)}");
                 }
                 finally
                 {
@@ -374,23 +751,11 @@ namespace KMHServerAddon.Maintenance
 
             Check("Accounts: RWT's own login packet is read, and a look-alike registration is sent down the sign-in path", () =>
             {
-                object Login(string user)
-                {
-                    object pkt = Activator.CreateInstance(typeof(PKT_Login));
-                    foreach (string member in new[] { "Username", "_username" })
-                    {
-                        var p = typeof(PKT_Login).GetProperty(member);
-                        if (p != null && p.CanWrite) { p.SetValue(pkt, user); return pkt; }
-                        var f = typeof(PKT_Login).GetField(member);
-                        if (f != null) { f.SetValue(pkt, user); return pkt; }
-                    }
-                    return null;
-                }
                 Features.Identity.StaffRegistry.AccountsForTest(new Dictionary<string, Features.Identity.StaffRegistry.RwtAccount>(StringComparer.Ordinal)
                     { ["µark"] = default });
                 try
                 {
-                    object lookAlike = Login("μark"), fresh = Login("mark2");
+                    object lookAlike = LoginPacket("μark"), fresh = LoginPacket("mark2");
                     if (lookAlike == null) return (false, "RWT's PKT_Login has neither Username nor _username");
                     bool refused = Features.Identity.AccountNameGuard.AfterExistsCheckForTest(lookAlike, false);
                     bool admitted = !Features.Identity.AccountNameGuard.AfterExistsCheckForTest(fresh, false);
@@ -402,25 +767,12 @@ namespace KMHServerAddon.Maintenance
 
             Check("Accounts: RWT 26.11.2.1's login-only check still refuses a name that differs only by case", () =>
             {
-                // Older RWT generations name it _username.
-                object Login(string user)
-                {
-                    object pkt = Activator.CreateInstance(typeof(PKT_Login));
-                    foreach (string member in new[] { "Username", "_username" })
-                    {
-                        var p = typeof(PKT_Login).GetProperty(member);
-                        if (p != null && p.CanWrite) { p.SetValue(pkt, user); return pkt; }
-                        var f = typeof(PKT_Login).GetField(member);
-                        if (f != null) { f.SetValue(pkt, user); return pkt; }
-                    }
-                    return null;
-                }
                 Features.Identity.StaffRegistry.AccountsForTest(new Dictionary<string, Features.Identity.StaffRegistry.RwtAccount>(StringComparer.Ordinal)
                     { ["KNAPPE0"] = default });
                 try
                 {
-                    bool refused = Features.Identity.AccountNameGuard.AfterExistsCheckForTest(Login("knappe0"), false, loginOnly: true);
-                    bool admitted = !Features.Identity.AccountNameGuard.AfterExistsCheckForTest(Login("someoneelse"), false, loginOnly: true);
+                    bool refused = Features.Identity.AccountNameGuard.AfterExistsCheckForTest(LoginPacket("knappe0"), false, loginOnly: true);
+                    bool admitted = !Features.Identity.AccountNameGuard.AfterExistsCheckForTest(LoginPacket("someoneelse"), false, loginOnly: true);
                     return (refused && admitted, $"case variant refused={refused} new name registers={admitted}");
                 }
                 finally { Features.Identity.StaffRegistry.AccountsForTest(null); }
@@ -489,7 +841,8 @@ namespace KMHServerAddon.Maintenance
             Check("Names: no account, guild or badge passes for Colony Nexus, Global or this server's staff", () =>
             {
                 string[] platform = { "Colony Nexus", "C0l0ny_N3xus", "ColonyNexus Support", "ＣＯＬＯＮＹ ＮＥＸＵＳ", "Global", "G1obal", "GIoba|",
-                                      "System", "KMH Staff", "Worldweave", "CN Team" };
+                                      "System", "KMH Staff", "Worldweave", "CN Team", "COLONY " + (char)0x39D + "EXUS", "GLO" + (char)0x412 + "AL",
+                                      "GLOBAL " + (char)0x39C + "OD", "GLO" + (char)0x392 + "AL", "Colony" + (char)0xD800 + " Nexus" };
                 string[] people = { "Global Traders", "Nexus Bob", "Kilo", "Ada", "KMH fan", "Systematic", "Knappe" };
                 var missed = new List<string>();
                 foreach (string n in platform) if (!Features.Moderation.BanGate.IsReservedName(n)) missed.Add(n);
@@ -498,7 +851,8 @@ namespace KMHServerAddon.Maintenance
                 var cfg = new Features.Identity.StaffConfig { Owners = new List<string> { "Bill" }, Moderators = new List<string> { "Ann", "Kai" } };
                 bool lookAlikes = Features.Moderation.BanGate.StaffLookAlike("Bi1l", cfg) == "Bill" && Features.Moderation.BanGate.StaffLookAlike("BiII", cfg) == "Bill"
                                && Features.Moderation.BanGate.StaffLookAlike("Аnn", cfg) == "Ann" && Features.Moderation.BanGate.StaffLookAlike("bill", cfg) == null
-                               && Features.Moderation.BanGate.StaffLookAlike("Bob", cfg) == null && Features.Moderation.BanGate.StaffLookAlike("Kal", cfg) == null;
+                               && Features.Moderation.BanGate.StaffLookAlike("Bob", cfg) == null && Features.Moderation.BanGate.StaffLookAlike("Kal", cfg) == null
+                               && Features.Moderation.BanGate.StaffLookAlike((char)0x39A + "ai", cfg) == "Kai";
 
                 bool guilds = !Features.Guilds.GuildNames.TryNormalize("Colony Nexus", out _, out _) && !Features.Guilds.GuildNames.TryNormalize("Gl0bal", out _, out _)
                            && !Features.Guilds.GuildNames.TryNormalize("Gu⁠ild", out _, out _) && Features.Guilds.GuildNames.TryNormalize("Global Traders", out _, out _);
@@ -598,11 +952,56 @@ namespace KMHServerAddon.Maintenance
                 AdminCommands.KmhServerCommands.Dispatch(new[] { "wq", "comp", "deliver", "Steel", "1", "2000000000" }, true, actor, wqNew.Add);
                 AdminCommands.KmhServerCommands.Dispatch(new[] { "wq", "deliver", "999999999", actor, "1" }, true, actor, wqCredit.Add);
                 AdminCommands.KmhServerCommands.Dispatch(new[] { "wq", "list" }, true, actor, wqList.Add);
+                var stipend = new List<string>(); var bounty = new List<string>(); var evList = new List<string>();
+                AdminCommands.KmhServerCommands.Dispatch(new[] { "event", "house_stipend", "0", "2000000000" }, true, actor, stipend.Add);
+                AdminCommands.KmhServerCommands.Dispatch(new[] { "event", "bounty_target", "60", "2000000000", "Thrumbo" }, true, actor, bounty.Add);
+                AdminCommands.KmhServerCommands.Dispatch(new[] { "event", "list" }, true, actor, evList.Add);
+                var padded = new List<string>();
+                AdminCommands.KmhServerCommands.Dispatch(new[] { "event", "house_stipend ", "0", "2000000000" }, true, actor, padded.Add);
+                AdminCommands.KmhServerCommands.Dispatch(new[] { "event", "Bounty_Target\t", "60", "2000000000", "Thrumbo" }, true, actor, padded.Add);
+                bool paddedRefused = padded.FindAll(l => l.Contains("owner-only")).Count == 2;
                 bool ok = OwnerOnly(drain) && OwnerOnly(release) && OwnerOnly(drop) && !OwnerOnly(list) && !OwnerOnly(retry) && !OwnerOnly(consoleDrop)
-                       && OwnerOnly(approve) && !OwnerOnly(reject) && OwnerOnly(wqNew) && OwnerOnly(wqCredit) && !OwnerOnly(wqList);
+                       && OwnerOnly(approve) && !OwnerOnly(reject) && OwnerOnly(wqNew) && OwnerOnly(wqCredit) && !OwnerOnly(wqList)
+                       && OwnerOnly(stipend) && OwnerOnly(bounty) && !OwnerOnly(evList) && paddedRefused;
                 return (ok, $"admin refused: drain={OwnerOnly(drain)} release-vault={OwnerOnly(release)} drop={OwnerOnly(drop)} quest approve={OwnerOnly(approve)} "
-                          + $"wq new={OwnerOnly(wqNew)} wq deliver={OwnerOnly(wqCredit)}; still open: orphans list={!OwnerOnly(list)} retry={!OwnerOnly(retry)} "
-                          + $"console drop={!OwnerOnly(consoleDrop)} quest reject={!OwnerOnly(reject)} wq list={!OwnerOnly(wqList)}");
+                          + $"wq new={OwnerOnly(wqNew)} wq deliver={OwnerOnly(wqCredit)} stipend={OwnerOnly(stipend)} bounty={OwnerOnly(bounty)} padded event names={paddedRefused}; still open: orphans list={!OwnerOnly(list)} retry={!OwnerOnly(retry)} "
+                          + $"console drop={!OwnerOnly(consoleDrop)} quest reject={!OwnerOnly(reject)} wq list={!OwnerOnly(wqList)} event list={!OwnerOnly(evList)}");
+            });
+
+            Check("Admin: pinning a trusted value, refunding held goods and swapping the treasury's file form need the owner", () =>
+            {
+                bool OwnerOnly(List<string> said) => said.Exists(l => l.Contains("owner-only"));
+                string actor = Fresh("pin");
+                var pin = new List<string>(); var unpin = new List<string>(); var read = new List<string>(); var refund = new List<string>();
+                var export = new List<string>(); var status = new List<string>(); var dryImport = new List<string>(); var tooBig = new List<string>();
+                AdminCommands.KmhServerCommands.Dispatch(new[] { "catalog", "SelftestNoSuchDef", "2000000000" }, true, actor, pin.Add);
+                AdminCommands.KmhServerCommands.Dispatch(new[] { "catalog", "SelftestNoSuchDef", "unpin" }, true, actor, unpin.Add);
+                AdminCommands.KmhServerCommands.Dispatch(new[] { "catalog", "SelftestNoSuchDef" }, true, actor, read.Add);
+                AdminCommands.KmhServerCommands.Dispatch(new[] { "recover", "refund", "999999999" }, true, actor, refund.Add);
+                AdminCommands.KmhServerCommands.Dispatch(new[] { "treasury-store", "export-legacy" }, true, actor, export.Add);
+                AdminCommands.KmhServerCommands.Dispatch(new[] { "treasury-store" }, true, actor, status.Add);
+                AdminCommands.KmhServerCommands.Dispatch(new[] { "treasury-store", "import-legacy" }, true, "console", dryImport.Add, fromConsole: true);
+                AdminCommands.KmhServerCommands.Dispatch(new[] { "catalog", "SelftestNoSuchDef", "2000000000" }, true, "console", tooBig.Add, fromConsole: true);
+                bool pinned = Features.ItemLabels.ItemLabelCache.ValueInfo("SelftestNoSuchDef").pinned;
+                bool ok = OwnerOnly(pin) && OwnerOnly(unpin) && !OwnerOnly(read) && OwnerOnly(refund) && OwnerOnly(export) && !OwnerOnly(status)
+                       && dryImport.Exists(l => l.Contains("dry-run")) && !pinned;
+                return (ok, $"admin refused: pin={OwnerOnly(pin)} unpin={OwnerOnly(unpin)} refund={OwnerOnly(refund)} export={OwnerOnly(export)}; "
+                          + $"open: read={!OwnerOnly(read)} status={!OwnerOnly(status)}; consoleImportDryRun={dryImport.Exists(l => l.Contains("dry-run"))} "
+                          + $"pinPastCeilingRefused={!pinned}");
+            });
+
+            Check("Admin: a typed event magnitude is held to the config's bounds, and events and world quests count as value operations", () =>
+            {
+                var ev = Features.World.WorldConfig.Current.Events;
+                double stipend = Features.World.WorldEngine.EventMagnitude("house_stipend", 2e9, ev);
+                double swing   = Features.World.WorldEngine.EventMagnitude("market_boom", 500, ev);
+                double xp      = Features.World.WorldEngine.EventMagnitude("double_worker_xp", 1e9, ev);
+                double nan     = Features.World.WorldEngine.EventMagnitude("house_stipend", double.NaN, ev);
+                bool bounded = stipend == Features.World.WorldEventSettings.MaxStipendSilver && swing == Features.World.WorldEventSettings.MaxSwingPercent
+                            && xp == Features.World.WorldEventSettings.MaxXpPercent && nan == ev.StipendSilver;
+                bool counted = AdminCommands.KmhServerCommands.CountsAsValueOpForTest("event")
+                            && AdminCommands.KmhServerCommands.CountsAsValueOpForTest("wq") && AdminCommands.KmhServerCommands.CountsAsValueOpForTest("worldquest");
+                return (bounded && counted, $"stipend={stipend} swing={swing} xp={xp} nan={nan} counted={counted}");
             });
 
             // A vault cleared alone leaves escrow and owed payouts behind, and an unconfirmed command must change nothing.
@@ -675,6 +1074,45 @@ namespace KMHServerAddon.Maintenance
                     Features.Global.KmhKnownIdentities.ResetForTest();
                 }
             });
+
+            Check("Bans: a name ban follows the Global account to a new name, and an odd name never skips a ban", () =>
+            {
+                string knownFile = KmhDataPaths.KnownIdentitiesFile;
+                byte[] known = System.IO.File.Exists(knownFile) ? System.IO.File.ReadAllBytes(knownFile) : null;
+                string old = Fresh("bro"), renamed = Fresh("brn"), gid = "g-" + Guid.NewGuid().ToString("N"), ip = "203.0.113.77";
+                string odd = Fresh("bod") + (char)0xD800;
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                try
+                {
+                    Features.Global.KmhKnownIdentities.ResetForTest();
+                    Features.Global.KmhKnownIdentities.Learn(old, gid, now);
+                    Features.Moderation.BanStore.Add(new Features.Moderation.BanEntry { Username = old, GlobalId = gid, AtUnix = now }, out _);
+                    Features.Global.KmhKnownIdentities.Learn(renamed, gid, now);
+                    bool followed = Features.Moderation.BanGate.RefusalFor(renamed, "", now) != null;
+                    bool strangerAdmitted = Features.Moderation.BanGate.RefusalFor(Fresh("brs"), "", now) == null;
+
+                    Features.Moderation.BanStore.Add(new Features.Moderation.BanEntry { Username = Fresh("bri"), Ip = ip, AtUnix = now }, out _);
+                    string why;
+                    try { why = Features.Moderation.BanGate.RefusalFor(odd, ip + ":5000", now); }
+                    catch (Exception ex) { why = null; odd = "threw " + ex.GetType().Name; }
+                    bool oddRefused = why != null;
+
+                    string ticket = KmhSecurityAuditSelfTest.ReadSource("Features/Global/KmhJoinTicketHandler.cs");
+                    string ban = KmhSecurityAuditSelfTest.ReadSource("Features/Discord/Commands/DiscordSlashCommands.cs");
+                    bool ticketChecks = ticket != null && After(ticket, "KmhKnownIdentities.Learn(", "BanStore.Find(\"\", ticket.PlayerGlobalId", "KmhNetworkBans.Find(");
+                    bool banRecords = ban != null && ban.Contains("GlobalId = Features.Global.KmhKnownIdentities.IdFor(player)");
+                    bool ok = followed && strangerAdmitted && oddRefused && ticketChecks && banRecords;
+                    return (ok, $"renamed refused={followed} stranger admitted={strangerAdmitted} odd name on banned address refused={oddRefused} ({odd.Length}) "
+                              + $"ticket checks local bans={ticketChecks} Discord ban records the account={banRecords}");
+                }
+                finally
+                {
+                    Features.Moderation.BanStore.Remove(gid, out _);
+                    Features.Moderation.BanStore.Remove(ip, out _);
+                    if (known != null) System.IO.File.WriteAllBytes(knownFile, known); else if (System.IO.File.Exists(knownFile)) System.IO.File.Delete(knownFile);
+                    Features.Global.KmhKnownIdentities.ResetForTest();
+                }
+            });
         }
 
         // Backups a player's new save triggers must not share one retention pool with the owner's restore points.
@@ -701,6 +1139,19 @@ namespace KMHServerAddon.Maintenance
                 bool oldestGo = doomed.Count == 9 && doomed.Contains($"20260310-000000-{KmhDataBackup.ScheduledReason}")
                              && !doomed.Contains($"20260331-000000-{KmhDataBackup.ScheduledReason}-a1b2c3");
                 return (ownerKept && oldestGo, $"doomed={doomed.Count} ownerKept={ownerKept} oldestGo={oldestGo}");
+            });
+
+            Check("Backups: boot copies and manual backups prune only their own kind, never a restore point", () =>
+            {
+                var names = new List<string> { "20260101-000000-pre-season-reset", "20260102-000000-wipe-player-victim", "20260103-000000-premigration-config-v7" };
+                for (int i = 10; i < 30; i++) names.Add($"202604{i:00}-000000-{KmhDataBackup.BootReason}");
+                for (int i = 10; i < 30; i++) names.Add($"202605{i:00}-000000-{KmhDataBackup.ManualReason}-scheduled");
+                List<string> doomed = KmhDataBackup.PruneCandidates(names, 12);
+                bool restoreKept = !doomed.Exists(n => KmhDataBackup.BucketOf(n) == 0);
+                bool split = doomed.Count == 16 && doomed.FindAll(n => KmhDataBackup.BucketOf(n) == 3).Count == 8
+                          && doomed.FindAll(n => KmhDataBackup.BucketOf(n) == 4).Count == 8
+                          && !KmhDataBackup.IsScheduled($"20260510-000000-{KmhDataBackup.ManualReason}-scheduled");
+                return (restoreKept && split, $"doomed={doomed.Count} restorePointsKept={restoreKept} bootAndManualOwnBuckets={split}");
             });
 
             Check("Backups: auto-reset backups are taken at most once per window, server-wide", () =>
@@ -776,6 +1227,20 @@ namespace KMHServerAddon.Maintenance
             return b > a && c > b;
         }
 
+        // RWT generations differ: a Username property on newer builds, a _username field on older ones.
+        private static object LoginPacket(string user)
+        {
+            object pkt = Activator.CreateInstance(typeof(PKT_Login));
+            foreach (string member in new[] { "Username", "_username" })
+            {
+                var p = typeof(PKT_Login).GetProperty(member);
+                if (p != null && p.CanWrite) { p.SetValue(pkt, user); return pkt; }
+                var f = typeof(PKT_Login).GetField(member);
+                if (f != null) { f.SetValue(pkt, user); return pkt; }
+            }
+            return null;
+        }
+
         // A crash mid season reset leaves half an economy wiped and the season rolled; only the journal can finish it.
         private static void SeasonResetJournal(Action<string, Func<(bool, string)>> Check)
         {
@@ -810,6 +1275,7 @@ namespace KMHServerAddon.Maintenance
                     KmhSeasonReset.RollForTest = null; KmhSeasonReset.ClearersForTest = null;
                     KmhSeasonReset.ClearVaultsForTest = null; KmhSeasonReset.AfterRollForTest = null;
                     if (System.IO.File.Exists(KmhDataPaths.SeasonResetJournalFile)) System.IO.File.Delete(KmhDataPaths.SeasonResetJournalFile);
+                    KmhSeasonReset.ReleaseHeldForTest();
                 }
             });
 
@@ -905,8 +1371,8 @@ namespace KMHServerAddon.Maintenance
                 {
                     if (!Features.Treasury.TreasuryStore.DepositSilver(u, 500, "selftest seed")) return (false, "seed");
                     if (!Features.Economy.KmhEconomyReset.Begin(u, "selftest-save", out string why)) return (false, "begin: " + why);
-                    using (JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.TreasuryFile ? "selftest" : null))
-                        Features.Economy.KmhEconomyReset.Run(u, "selftest-save");
+                    using (JsonFileStore.FailWritesForTest(p => KmhDataPaths.IsTreasuryStorePath(p) ? "selftest" : null))
+                        Features.Economy.KmhEconomyReset.Run(u);
                     List<string> done = Features.Economy.KmhEconomyReset.DoneStepsForTest();
                     bool open = Features.Economy.KmhEconomyReset.InProgress && Features.Economy.KmhEconomyReset.StalledForTest;
                     bool held = KmhMaintenanceGate.IsActive;
@@ -919,7 +1385,7 @@ namespace KMHServerAddon.Maintenance
                     bool ok = open && held && notCounted && resumed && finished && purged && scheduled;
                     return (ok, $"open={open} held={held} done=[{string.Join(",", done)}] resumed={resumed} finished={finished} purged={purged} scheduled={scheduled}");
                 }
-                finally { Features.Treasury.TreasuryStore.PurgeOwnerForTest(u); }
+                finally { ReleaseReset(u); }
             });
 
             Check("Economy reset: the retry never picks up a reset its caller has not started applying", () =>
@@ -931,12 +1397,20 @@ namespace KMHServerAddon.Maintenance
                     Features.Economy.KmhEconomyReset.MarkStalledForTest();
                     bool resumed = Features.Economy.KmhEconomyReset.ResumeStalled();
                     bool stillPreparing = Features.Economy.KmhEconomyReset.ActivePhase == Features.Economy.KmhResetPhase.Preparing;
-                    Features.Economy.KmhEconomyReset.Run(u, "selftest-save");
+                    Features.Economy.KmhEconomyReset.Run(u);
                     bool finished = !Features.Economy.KmhEconomyReset.InProgress;
                     return (!resumed && stillPreparing && finished, $"resumed={resumed} preparing={stillPreparing} finished={finished}");
                 }
-                finally { Features.Treasury.TreasuryStore.PurgeOwnerForTest(u); }
+                finally { ReleaseReset(u); }
             });
+
+            // A check that fails mid-reset must not leave the server-wide barrier held for every suite after it.
+            void ReleaseReset(string u)
+            {
+                if (Features.Economy.KmhEconomyReset.Resetting(u)) Features.Economy.KmhEconomyReset.ResetForTest();
+                Features.Economy.EconomyResetStore.Forget(u);
+                Features.Treasury.TreasuryStore.PurgeOwnerForTest(u);
+            }
         }
 
         // One modified client must not place a world-visible outpost on any tile id, whoever else is asked.
@@ -999,6 +1473,15 @@ namespace KMHServerAddon.Maintenance
         // exception is not corruption, and the ledger's boot prune must wait for the delivery store to load.
         private static void BootIdentityAndLoads(Action<string, Func<(bool, string)>> Check)
         {
+            Check("Boot: damaged configs are restored from a backup before any config is first read", () =>
+            {
+                List<string> calls = KmhIlReader.CallsMadeBy("KMHServerAddon.Main_", "RunKmhBoot");
+                List<string> step = KmhIlReader.CallsMadeBy("KMHServerAddon.Main_", "ValidateConfigsThenLoadMaintenance");
+                int recover = step.Contains("ValidateAll") ? calls.IndexOf("ValidateConfigsThenLoadMaintenance") : -1, firstRead = calls.IndexOf("EnsureGenerated");
+                bool ok = recover >= 0 && firstRead >= 0 && recover < firstRead;
+                return (ok, $"recoveryPassAt={recover} firstConfigReadAt={firstRead}");
+            });
+
             Check("Boot: an unreadable identity file keeps the identity, regenerates nothing, and stays not-ready across boots", () =>
             {
                 string meta = KmhDataPaths.MetaFile;
@@ -1007,7 +1490,7 @@ namespace KMHServerAddon.Maintenance
                 KmhReadyState prevState = KmhReadiness.State;
                 string prevId = KmhDataMeta.InstanceId;
                 int prevSchema = KmhDataMeta.AppliedConfigSchema;
-                string treasury = KmhDataPaths.TreasuryFile;
+                string treasury = KmhDataPaths.TreasuryMetaFile;
                 bool seededTreasury = !System.IO.File.Exists(treasury);
                 try
                 {
@@ -1067,15 +1550,19 @@ namespace KMHServerAddon.Maintenance
                     bool noCopy = System.IO.Directory.GetFiles(KmhDataPaths.Folder, System.IO.Path.GetFileName(held) + ".corrupt-*").Length == 0;
                     JsonFileStore.ReadFailureForTest = null;
                     bool savedLater = JsonFileStore.Save(held, new Features.Moderation.BanFile());
-                    bool reported = System.IO.File.Exists(marker);
+                    // Fails this boot, but writes no DAMAGED.txt: the file is intact, and a marker would outlive the lock.
+                    bool reported = JsonFileStore.DamageReported(out string readWhy) && readWhy.Contains("do NOT restore") && !System.IO.File.Exists(marker);
+                    JsonFileStore.ClearReadBlockedForTest();
                     bool badLoaded = JsonFileStore.TryLoad(bad, out Features.Moderation.BanFile _);
                     bool badMoved = !System.IO.File.Exists(bad)
                                  && System.IO.Directory.GetFiles(KmhDataPaths.Folder, System.IO.Path.GetFileName(bad) + ".corrupt-*").Length == 1;
-                    bool ok = !loaded && !saved && inPlace && noCopy && !savedLater && reported && !badLoaded && badMoved;
-                    return (ok, $"loaded={loaded} saved={saved} inPlace={inPlace} noCopy={noCopy} savedLater={savedLater} reported={reported} badMoved={badMoved}");
+                    bool badReported = System.IO.File.Exists(marker);
+                    bool ok = !loaded && !saved && inPlace && noCopy && !savedLater && reported && !badLoaded && badMoved && !badReported;
+                    return (ok, $"loaded={loaded} saved={saved} inPlace={inPlace} noCopy={noCopy} savedLater={savedLater} reportedThisBootOnly={reported} badMoved={badMoved}");
                 }
                 finally
                 {
+                    JsonFileStore.ClearReadBlockedForTest();
                     JsonFileStore.DamageMarkerOverrideForTest = null;
                     JsonFileStore.IrreplaceableOverrideForTest = null;
                     JsonFileStore.ReadFailureForTest = null;
@@ -1115,7 +1602,7 @@ namespace KMHServerAddon.Maintenance
                 var prev = Features.Economy.EconomyConfig.ApplyForTest(cfg);
                 var prevOut = SubProtocol.KmhRouter.OutboundForTest;
                 SubProtocol.KmhRouter.OutboundForTest = (c, k, d) => { };
-                string who = Fresh("fee"), poor = Fresh("feep");
+                string who = Fresh("fee"), poor = Fresh("feep"), shy = Fresh("fees");
                 try
                 {
                     long now = DateTime.UtcNow.Ticks;
@@ -1133,20 +1620,143 @@ namespace KMHServerAddon.Maintenance
                     Features.Treasury.TreasuryHandler.HasAccess(null, poor);
                     long poorAfter = Features.Treasury.TreasuryStore.GetPersonalSilver(poor);
 
+                    if (!Features.Treasury.TreasuryStore.DepositSilver(shy, 40, "selftest partial")) return (false, "seed partial");
+                    var shyOpened = Features.Treasury.TreasuryAccess.Open(shy, now, out int shyCharged, out _);
+                    bool shyIn = Features.Treasury.TreasuryHandler.HasAccess(null, shy);
+
                     bool ok = opened == Features.Treasury.TreasuryAccess.Result.Waived && charged == 0
                            && first && afterFirst == 950 && second && afterSecond == 950
-                           && poorFirst && poorAfter == 50;
-                    return (ok, $"opened={opened} charged={charged} after={afterFirst}/{afterSecond} poor={poorFirst} poorAfter={poorAfter}");
+                           && poorFirst && poorAfter == 50
+                           && shyOpened == Features.Treasury.TreasuryAccess.Result.Waived && shyCharged == 0 && shyIn;
+                    return (ok, $"opened={opened} charged={charged} after={afterFirst}/{afterSecond} poor={poorFirst} poorAfter={poorAfter} "
+                              + $"belowFee={shyOpened} charged={shyCharged} inside={shyIn}");
                 }
                 finally
                 {
                     Features.Treasury.TreasuryAccess.Forget(who);
                     Features.Treasury.TreasuryAccess.Forget(poor);
+                    Features.Treasury.TreasuryAccess.Forget(shy);
+                    Features.Treasury.TreasuryStore.PurgeOwnerForTest(shy);
                     Features.Treasury.TreasuryStore.PurgeOwnerForTest(who);
                     Features.Treasury.TreasuryStore.PurgeOwnerForTest(poor);
                     SubProtocol.KmhRouter.OutboundForTest = prevOut;
                     Features.Economy.EconomyConfig.ApplyForTest(prev);
                 }
+            });
+
+            Check("Treasury access: two opens racing for one player charge the fee once", () =>
+            {
+                var cfg = new Features.Economy.EconomyConfig();
+                cfg.Treasury.AccessFeeSilver = 50;
+                var prev = Features.Economy.EconomyConfig.ApplyForTest(cfg);
+                var prevOut = SubProtocol.KmhRouter.OutboundForTest;
+                SubProtocol.KmhRouter.OutboundForTest = (c, k, d) => { };
+                string who = Fresh("feer");
+                var second = Features.Treasury.TreasuryAccess.Result.Free;
+                System.Threading.Tasks.Task rival = null;
+                try
+                {
+                    if (!Features.Treasury.TreasuryStore.DepositSilver(who, 1000, "selftest race")) return (false, "seed");
+                    long now = DateTime.UtcNow.Ticks;
+                    // The rival arrives while the first open is between its lease check and its debit.
+                    Features.Treasury.TreasuryAccess.BeforeChargeForTest = () =>
+                    {
+                        Features.Treasury.TreasuryAccess.BeforeChargeForTest = null;
+                        rival = System.Threading.Tasks.Task.Run(() => second = Features.Treasury.TreasuryAccess.Open(who, now, out _, out _));
+                        rival.Wait(500);
+                    };
+                    var first = Features.Treasury.TreasuryAccess.Open(who, now, out int charged, out _);
+                    bool finished = rival != null && rival.Wait(5000);
+                    long left = Features.Treasury.TreasuryStore.GetPersonalSilver(who);
+                    bool ok = finished && first == Features.Treasury.TreasuryAccess.Result.Opened && charged == 50
+                           && second == Features.Treasury.TreasuryAccess.Result.AlreadyOpen && left == 950;
+                    return (ok, $"first={first} second={second} left={left} rivalFinished={finished}");
+                }
+                finally
+                {
+                    Features.Treasury.TreasuryAccess.BeforeChargeForTest = null;
+                    rival?.Wait(5000);
+                    Features.Treasury.TreasuryAccess.Forget(who);
+                    Features.Treasury.TreasuryStore.PurgeOwnerForTest(who);
+                    SubProtocol.KmhRouter.OutboundForTest = prevOut;
+                    Features.Economy.EconomyConfig.ApplyForTest(prev);
+                }
+            });
+        }
+
+        private static void ChurnBounds(Action<string, Func<(bool, string)>> Check, Func<string, string> Fresh)
+        {
+            Check("Abuse: guild chat commands, repeat invites, diplomacy letters, board changes and mail sends are bounded before they write", () =>
+            {
+                string owner = Fresh("chn"), target = Fresh("chnt"), guild = "selftest churn " + Guid.NewGuid().ToString("N").Substring(0, 6);
+                try
+                {
+                    Features.PlayerStats.PlayerStatsStore.EnsurePlayer(target);
+                    if (!Features.Guilds.GuildStore.CreateGuildAndJoinAsAdmin(owner, guild, out string why)) return (false, "guild: " + why);
+                    bool first = Features.Guilds.GuildStore.Invite(owner, target, out _, out _, out bool firstRepeat);
+                    bool second = Features.Guilds.GuildStore.Invite(owner, target, out _, out _, out bool secondRepeat);
+                    bool inviteOnce = first && !firstRepeat && second && secondRepeat;
+
+                    long now = DateTime.UtcNow.Ticks;
+                    string a = "selftest-dip-" + Guid.NewGuid().ToString("N").Substring(0, 6);
+                    bool letters = Features.Guilds.GuildHandler.MayTellDiplomacy(a, "other", "Alliance proposed", now)
+                                && !Features.Guilds.GuildHandler.MayTellDiplomacy(a, "other", "Alliance proposed", now + 1)
+                                && Features.Guilds.GuildHandler.MayTellDiplomacy(a, "other", "Alliance proposal withdrawn", now + 2);
+
+                    string trader = Fresh("chnb");
+                    int allowed = 0;
+                    for (int i = 0; i < Util.KmhTradeThrottle.MaxChangesPerWindow + 5; i++) if (Util.KmhTradeThrottle.Allow(trader, "market", now)) allowed++;
+                    bool board = allowed == Util.KmhTradeThrottle.MaxChangesPerWindow
+                              && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Marketplace.MarketplaceHandler", "Register").Contains("Wrap");
+
+                    List<string> mailCalls = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Mail.MailStore", "Send");
+                    bool mailFirst = mailCalls.IndexOf("AllowSendLocked") >= 0 && mailCalls.IndexOf("AllowSendLocked") < mailCalls.IndexOf("EscrowGoods");
+                    List<string> chatCalls = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Guilds.Patches.Patch_PM_Chat_GuildCommands", "HandleCommand");
+                    bool chat = chatCalls.Contains("AllowChatCommand")
+                             && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Guilds.Patches.Patch_PM_Chat_GuildCommands", "HandleInvite").Contains("KnownName");
+
+                    bool ok = inviteOnce && letters && board && mailFirst && chat;
+                    return (ok, $"repeatInviteNoOp={inviteOnce} lettersOncePerWindow={letters} boardChanges={allowed}/{Util.KmhTradeThrottle.MaxChangesPerWindow} "
+                              + $"mailRateBeforeEscrow={mailFirst} chatCommandsMetered={chat}");
+                }
+                finally
+                {
+                    Util.KmhTradeThrottle.ResetForTest();
+                    Features.Guilds.GuildStore.Leave(owner, out _);
+                    Features.PlayerStats.PlayerStatsStore.RemoveUser(target);
+                }
+            });
+        }
+
+        private static void PendingHold(Action<string, Func<(bool, string)>> Check)
+        {
+            Check("Treasury: an unconfirmed deposit waits for its owner's next reconcile, not a two-hour timer", () =>
+            {
+                int effective = Features.Treasury.TreasuryStore.StalePendingMinutes();
+                bool held = effective >= Features.Treasury.TreasuryStore.AbandonedPendingDays * 24 * 60;
+                bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.Maintenance.ExpirySweeper", "RevertStalePendingDeposits").Contains("StalePendingMinutes");
+                return (held && wired, $"revertedOnlyAfter={effective / 1440} day(s) offline sweeperUsesHold={wired}");
+            });
+
+            // A key that can only shorten the wait above did nothing, so it is retired out loud rather than left to look live.
+            Check("Treasury: the retired PendingTimeoutMinutes is not generated, cannot be set, and an old file that has it is told it does nothing", () =>
+            {
+                var fresh = Newtonsoft.Json.Linq.JObject.FromObject(new Features.Economy.EconomyConfig());
+                bool generated = fresh.SelectToken("Treasury.PendingTimeoutMinutes") != null;
+                var old = Newtonsoft.Json.Linq.JObject.Parse("{\"Treasury\": {\"PendingTimeoutMinutes\": 120, \"MaxUnconfirmedPerPlayer\": 32}}");
+                var unknown = new List<(string File, string Key)>();
+                KmhConfigKeyScan.ScanFile(old, "Economy", typeof(Features.Economy.EconomyConfig), unknown);
+                bool doctorSays = unknown.Count == 1 && unknown[0].Key == "Treasury.PendingTimeoutMinutes";
+                List<KmhValidationIssue> told = KmhConfigValidator.CheckRetiredEconomy(old);
+                bool bootSays = told.Count == 1 && told[0].Message.Contains("no longer used")
+                             && KmhConfigValidator.CheckRetiredEconomy(fresh).Count == 0
+                             && KmhIlReader.CallsMadeBy("KMHServerAddon.Maintenance.KmhConfigValidator", "ValidateFiles").Contains("CheckRetiredEconomy");
+                // Refused before anything is written to Economy.json.
+                bool setRefused = !AdminCommands.KmhConfigApply.Apply("Economy", new Dictionary<string, string> { ["Treasury.PendingTimeoutMinutes"] = "60" },
+                                                                      "selftest", out string setError)
+                                  && setError.StartsWith("Unknown setting", StringComparison.Ordinal);
+                bool ok = !generated && doctorSays && bootSays && setRefused;
+                return (ok, $"generated={generated} doctorNamesIt={doctorSays} bootNotice={bootSays} setRefused={setRefused} ({setError})");
             });
         }
 
@@ -1179,9 +1789,10 @@ namespace KMHServerAddon.Maintenance
             Check("Guild vault: a withdrawal during a raid is refused, as a donation is", () =>
             {
                 var prev = Features.Economy.EconomyConfig.ApplyForTest(Custom(blockRaid: true, needHall: false));
-                (string owner, string guild) = Seed();
+                string owner = null, guild = null;
                 try
                 {
+                    (owner, guild) = Seed();
                     var raid = new Features.Economy.EconomyContext(true, true, false, true, false, false, false);
                     var calm = new Features.Economy.EconomyContext(true, true, false, false, false, false, false);
                     bool duringRaid = Features.Guilds.GuildStore.WithdrawFromGuild(owner, 50, out string why, raid);
@@ -1190,30 +1801,32 @@ namespace KMHServerAddon.Maintenance
                     bool ok = !duringRaid && vaultAfterRaid == 1000 && afterRaid;
                     return (ok, $"raid={duringRaid} ({why}) vault={vaultAfterRaid} calm={afterRaid} ({why2})");
                 }
-                finally { Clean(owner, guild); Features.Economy.EconomyConfig.ApplyForTest(prev); }
+                finally { if (owner != null) Clean(owner, guild); Features.Economy.EconomyConfig.ApplyForTest(prev); }
             });
 
             Check("Guild vault: with a hall required, a guild without one can neither withdraw nor escrow for Global", () =>
             {
                 var prev = Features.Economy.EconomyConfig.ApplyForTest(Custom(blockRaid: false, needHall: true));
-                (string owner, string guild) = Seed();
+                string owner = null, guild = null;
                 try
                 {
+                    (owner, guild) = Seed();
                     bool withdrew = Features.Guilds.GuildStore.WithdrawFromGuild(owner, 50, out string why);
                     bool escrowed = Features.Guilds.GuildStore.EscrowForFederation(owner, 50, "selftest-hall-" + Guid.NewGuid().ToString("N"), out _, out string why2);
                     long vault = Features.Treasury.TreasuryStore.GetGuildSilver(guild);
                     return (!withdrew && !escrowed && vault == 1000, $"withdrew={withdrew} ({why}) escrowed={escrowed} ({why2}) vault={vault}");
                 }
-                finally { Clean(owner, guild); Features.Economy.EconomyConfig.ApplyForTest(prev); }
+                finally { if (owner != null) Clean(owner, guild); Features.Economy.EconomyConfig.ApplyForTest(prev); }
             });
 
             Check("Guild vault: an escrow already taken is still reported taken on retry after the vault is switched off", () =>
             {
                 var prev = Features.Economy.EconomyConfig.ApplyForTest(Custom(blockRaid: false, needHall: false));
-                (string owner, string guild) = Seed();
+                string owner = null, guild = null;
                 string marker = "selftest-replay-" + Guid.NewGuid().ToString("N");
                 try
                 {
+                    (owner, guild) = Seed();
                     bool first = Features.Guilds.GuildStore.EscrowForFederation(owner, 50, marker, out _, out string why);
                     Features.Economy.EconomyConfig.ApplyForTest(Custom(blockRaid: false, needHall: false, guildAccess: "Disabled"));
                     bool replay = Features.Guilds.GuildStore.EscrowForFederation(owner, 50, marker, out _, out string why2);
@@ -1221,7 +1834,7 @@ namespace KMHServerAddon.Maintenance
                     long vault = Features.Treasury.TreasuryStore.GetGuildSilver(guild);
                     return (first && replay && !fresh && vault == 950, $"first={first} ({why}) replay={replay} ({why2}) fresh={fresh} vault={vault}");
                 }
-                finally { Clean(owner, guild); Features.Economy.EconomyConfig.ApplyForTest(prev); }
+                finally { if (owner != null) Clean(owner, guild); Features.Economy.EconomyConfig.ApplyForTest(prev); }
             });
         }
 
@@ -1235,11 +1848,13 @@ namespace KMHServerAddon.Maintenance
                 {
                     if (!Features.Treasury.TreasuryStore.DepositSilver(who, int.MaxValue - 5, "selftest seed")) return (false, "seed");
                     bool delivered = Items.KmhPayloadEscrow.DeliverSilver(who, 100, "selftest payout", "selftest");
+                    // An escrow return too: clamped and stamped, it would close the record of what is still owed.
+                    bool escrowed = Features.Treasury.TreasuryStore.DepositEscrowOnce(who, "selftest-ceiling", 100, null, null, "selftest");
                     long balance = Features.Treasury.TreasuryStore.GetPersonalSilver(who);
                     long held = 0;
                     foreach (var rec in Features.Recovery.RecoveryStore.ForUser(who)) if (rec.Kind == "silver") held += rec.Silver;
-                    bool ok = !delivered && balance == int.MaxValue - 5 && held == 100;
-                    return (ok, $"delivered={delivered} balance={balance} held={held}");
+                    bool ok = !delivered && !escrowed && balance == int.MaxValue - 5 && held == 100;
+                    return (ok, $"delivered={delivered} escrowed={escrowed} balance={balance} held={held}");
                 }
                 finally { Features.Treasury.TreasuryStore.PurgeOwnerForTest(who); Features.Recovery.RecoveryStore.ClearUser(who); }
             });
@@ -1282,7 +1897,7 @@ namespace KMHServerAddon.Maintenance
                     int GuildSteel() => Features.Treasury.TreasuryStore.GuildItemForTest(guild, "Steel");
 
                     int delivered;
-                    using (JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.TreasuryFile ? "selftest" : null))
+                    using (JsonFileStore.FailWritesForTest(p => KmhDataPaths.IsTreasuryStorePath(p) ? "selftest" : null))
                         delivered = Features.Sites.SiteStore.DeliverGuildOwnedForTest(tile, guild, "Steel", 40, Features.Sites.Dto.SiteEntry.DestTreasury);
                     int held = s.StoredItems != null && s.StoredItems.TryGetValue("Steel", out int h) ? h : 0;
                     int inVault = GuildSteel();
@@ -1425,6 +2040,66 @@ namespace KMHServerAddon.Maintenance
                     Features.Guilds.GuildStore.Leave(owner, out _);
                 }
             });
+
+            // S-D5: the cap is counted under the lock that commits the claim, like an ordinary Site.
+            Check("Frontier: a personal claim by a player already at the site cap is refused", () =>
+            {
+                string player = Fresh("gc");
+                int owned = 700000 + new Random().Next(0, 90000), outpost = owned + 100000;
+                Features.Sites.SitesConfig cfg = Features.Sites.SitesConfig.Current;
+                int wasCap = cfg.Limits.PerPlayer;
+                try
+                {
+                    Features.Sites.SiteStore.InsertSiteForTest(owned, player, 1);
+                    Features.Sites.SiteStore.InsertSiteForTest(outpost, "", 1);
+                    var s = Features.Sites.SiteStore.SiteForTest(outpost);
+                    s.OutpostTemplate = Features.Sites.Dto.SiteEntry.TemplateRuins;
+                    s.OutpostState = Features.Sites.Dto.SiteEntry.OutpostClaimable;
+                    s.ClaimEligibleUsername = player;
+                    s.ClaimWindowEndsUtcTicks = DateTime.UtcNow.AddHours(1).Ticks;
+                    cfg.Limits.PerPlayer = 1;
+                    var claim = Features.Sites.SiteStore.ClaimOutpost(player, outpost, forGuild: false);
+                    bool ok = !claim.ok && Features.Sites.SiteStore.SiteForTest(outpost).OutpostState == Features.Sites.Dto.SiteEntry.OutpostClaimable;
+                    return (ok, $"claimed={claim.ok} ({claim.reason})");
+                }
+                finally
+                {
+                    cfg.Limits.PerPlayer = wasCap;
+                    Features.Sites.SiteStore.RemoveSiteForTest(owned);
+                    Features.Sites.SiteStore.RemoveSiteForTest(outpost);
+                }
+            });
+
+            // S-D13: the reset rides the locked move, so a refused revival leaves the row as it was.
+            Check("Frontier: a revived outpost forgets its last cycle in the same move; a refused revival changes nothing", () =>
+            {
+                int dormant = 700000 + new Random().Next(0, 90000), derelict = dormant + 100000;
+                try
+                {
+                    foreach ((int tile, string state) in new[] { (dormant, Features.Sites.Dto.SiteEntry.OutpostDormant), (derelict, Features.Sites.Dto.SiteEntry.OutpostDerelict) })
+                    {
+                        Features.Sites.SiteStore.InsertSiteForTest(tile, "", 1);
+                        var s = Features.Sites.SiteStore.SiteForTest(tile);
+                        s.OutpostTemplate = Features.Sites.Dto.SiteEntry.TemplateRuins;
+                        s.OutpostState = state;
+                        s.CapturedBy = "someone";
+                        s.Stability = 70;
+                    }
+                    var revived = Features.Sites.SiteStore.ReviveDormantOutpost(dormant);
+                    var refused = Features.Sites.SiteStore.ReviveDormantOutpost(derelict);
+                    var a = Features.Sites.SiteStore.SiteForTest(dormant);
+                    var b = Features.Sites.SiteStore.SiteForTest(derelict);
+                    bool ok = revived.ok && a.OutpostState == Features.Sites.Dto.SiteEntry.OutpostDerelict && a.CapturedBy == "" && a.Stability == 25
+                           && !refused.ok && b.CapturedBy == "someone" && b.Stability == 70;
+                    return (ok, $"revived={revived.ok} ({revived.reason}) state={a.OutpostState} stability={a.Stability}; refused={!refused.ok} kept={b.Stability}");
+                }
+                finally
+                {
+                    Features.Sites.SiteStore.RemoveSiteForTest(dormant);
+                    Features.Sites.SiteStore.RemoveSiteForTest(derelict);
+                    Features.Sites.SiteStore.SaveToDisk();
+                }
+            });
         }
 
         // A visibility typed in another case must not be stored as is. Claim's own check is in the audit suite.
@@ -1464,9 +2139,11 @@ namespace KMHServerAddon.Maintenance
                 var accepted = new List<string>();
                 try
                 {
+                    // Refused as protected, not merely as unknown: a renamed key would otherwise pass while staying editable.
                     foreach (var c in cases)
-                        if (AdminCommands.KmhConfigApply.Apply(c.Area, new Dictionary<string, string> { [c.Key] = c.Value }, "selftest", out _))
-                            accepted.Add(c.Area + "." + c.Key);
+                        if (AdminCommands.KmhConfigApply.Apply(c.Area, new Dictionary<string, string> { [c.Key] = c.Value }, "selftest", out string why)
+                            || why.StartsWith("Unknown", StringComparison.Ordinal))
+                            accepted.Add($"{c.Area}.{c.Key} ({(why.Length == 0 ? "accepted" : why)})");
                 }
                 finally
                 {
@@ -1569,6 +2246,59 @@ namespace KMHServerAddon.Maintenance
                 Features.Moderation.BanStore.ResetForTest();
                 return (first && lifted == 0 && !saved && stillBanned,
                         $"first={first} lifted={lifted} saved={saved} stillBanned={stillBanned}");
+            });
+
+            Check("Colonist cards: a banned player's card is answered like an unknown name to players, shown to staff, and kept", () =>
+            {
+                string target = Fresh("cardb"), viewer = Fresh("cardv"), mod = Fresh("cardm");
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                var store = typeof(Features.PlayerStats.PlayerStatsStore);
+                var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+                var cards = (Dictionary<string, Features.PlayerStats.Dto.ColonistProfile>)store.GetField("_colonists", flags).GetValue(null);
+                object storeLock = store.GetField("_lock", flags).GetValue(null);
+                lock (storeLock) cards[target] = new Features.PlayerStats.Dto.ColonistProfile();
+                var staffBefore = Features.Identity.StaffConfig.ApplyForTest(new Features.Identity.StaffConfig { Moderators = new List<string> { mod } });
+                var answers = new List<object>();
+                SubProtocol.KmhRouter.OutboundForTest = (cl, kind, data) => { if (kind == SubProtocol.KmhProtocol.Kind.ColonistProfile) answers.Add(data); };
+                try
+                {
+                    Features.Moderation.BanStore.Add(new Features.Moderation.BanEntry { Username = target, AtUnix = now }, out _);
+                    var ask = typeof(Features.PlayerStats.PlayerStatsHandler).GetMethod("OnColonistRequest", flags);
+                    var env = new SubProtocol.KmhEnvelope(SubProtocol.KmhProtocol.Kind.ColonistRequest, new { username = target });
+                    ask.Invoke(null, new object[] { Client(viewer), env });
+                    ask.Invoke(null, new object[] { Client(mod), env });
+                    var seen = answers.ConvertAll(a => ((Features.PlayerStats.Dto.ColonistProfileEnvelope)a).Detail);
+                    bool hiddenFromPlayer = seen.Count == 2 && seen[0] == null;
+                    bool shownToStaff = seen.Count == 2 && seen[1] != null;
+                    bool kept = Features.PlayerStats.PlayerStatsStore.GetColonist(target) != null;
+                    return (hiddenFromPlayer && shownToStaff && kept,
+                            $"hidden from a player={hiddenFromPlayer} shown to staff={shownToStaff} record kept={kept}");
+                }
+                finally
+                {
+                    SubProtocol.KmhRouter.OutboundForTest = null;
+                    Features.Identity.StaffConfig.ApplyForTest(staffBefore);
+                    Features.Moderation.BanStore.Remove(target, out _);
+                    lock (storeLock) cards.Remove(target);
+                }
+            });
+
+            Check("Enforcement: a setting that could not be written is refused and stays as it was in memory", () =>
+            {
+                var cfg = Features.Enforcement.EnforcementConfig.Current;
+                bool wasOn = cfg.Enabled, wasBypass = cfg.AdminBypass;
+                string mod = Fresh("safe");
+                bool on, added, flagged;
+                using (JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.EnforcementConfigFile ? "selftest" : null))
+                {
+                    on = cfg.SetEnabled(!wasOn);
+                    added = cfg.AddSafe(mod);
+                    flagged = cfg.SetFlag("admin_bypass", !wasBypass);
+                }
+                bool kept = cfg.Enabled == wasOn && cfg.AdminBypass == wasBypass && !cfg.IsSafe(mod);
+                bool later = cfg.AddSafe(mod) && cfg.IsSafe(mod) && cfg.RemoveSafe(mod);
+                return (!on && !added && !flagged && kept && later,
+                        $"refused: enable={!on} safe={!added} flag={!flagged}; memory unchanged={kept}; a later write works={later}");
             });
 
             Check("Discord link: an unlink that could not be written takes effect and reports it was not saved", () =>

@@ -5,6 +5,8 @@ using KMHServerAddon.Persistence;
 
 namespace KMHServerAddon.Features.Discord
 {
+    internal enum DiscordBoard { Showcase, Wtb }
+
     // Decoration only: LinkedAccountsStore remains the canonical identity map.
     internal static class DiscordUserState
     {
@@ -34,10 +36,7 @@ namespace KMHServerAddon.Features.Discord
             public long   AddedUtcTicks      { get; set; } = 0;
         }
 
-        public static void GetShowcase(string username,
-                                       out ulong channelId,
-                                       out ulong messageId,
-                                       out string tagline)
+        public static void GetBoard(string username, DiscordBoard board, out ulong channelId, out ulong messageId, out string tagline)
         {
             channelId = 0;
             messageId = 0;
@@ -45,209 +44,104 @@ namespace KMHServerAddon.Features.Discord
             if (string.IsNullOrEmpty(username)) return;
             lock (_lock)
             {
-                if (_users.TryGetValue(username, out UserState s))
-                {
-                    channelId = s.ShowcaseChannelId;
-                    messageId = s.ShowcaseMessageId;
-                    tagline   = s.ShowcaseTagline ?? "";
-                }
+                if (!_users.TryGetValue(username, out UserState s)) return;
+                bool sc = board == DiscordBoard.Showcase;
+                channelId = sc ? s.ShowcaseChannelId : s.WtbChannelId;
+                messageId = sc ? s.ShowcaseMessageId : s.WtbMessageId;
+                tagline   = (sc ? s.ShowcaseTagline : s.WtbTagline) ?? "";
             }
         }
 
-        public static void SetShowcase(string username, ulong channelId, ulong messageId, string tagline)
-        {
-            if (string.IsNullOrEmpty(username)) return;
-            lock (_lock)
+        // A zero message id clears the reference; the tagline survives on purpose, for the next post.
+        public static void SetBoardRef(string username, DiscordBoard board, ulong channelId, ulong messageId)
+            => Change(username, s =>
             {
-                UserState s = GetOrCreateLocked(username);
-                s.ShowcaseChannelId        = channelId;
-                s.ShowcaseMessageId        = messageId;
-                s.ShowcaseTagline          = tagline ?? "";
-                s.ShowcaseLastUpdatedTicks = DateTime.UtcNow.Ticks;
-            }
-            SaveToDisk();
-        }
+                long ticks = messageId == 0 ? 0 : DateTime.UtcNow.Ticks;
+                if (messageId == 0) channelId = 0;
+                if (board == DiscordBoard.Showcase) { s.ShowcaseChannelId = channelId; s.ShowcaseMessageId = messageId; s.ShowcaseLastUpdatedTicks = ticks; }
+                else                                { s.WtbChannelId      = channelId; s.WtbMessageId      = messageId; s.WtbLastUpdatedTicks      = ticks; }
+                return true;
+            }, create: messageId != 0);
 
-        public static void SetTagline(string username, string tagline)
-        {
-            if (string.IsNullOrEmpty(username)) return;
-            lock (_lock)
-            {
-                UserState s = GetOrCreateLocked(username);
-                s.ShowcaseTagline = tagline ?? "";
-            }
-            SaveToDisk();
-        }
+        public static void ClearBoardRef(string username, DiscordBoard board) => SetBoardRef(username, board, 0, 0);
 
-        public static void ClearShowcase(string username)
-        {
-            if (string.IsNullOrEmpty(username)) return;
-            lock (_lock)
+        public static void SetBoardTagline(string username, DiscordBoard board, string tagline)
+            => Change(username, s =>
             {
-                if (_users.TryGetValue(username, out UserState s))
-                {
-                    s.ShowcaseChannelId        = 0;
-                    s.ShowcaseMessageId        = 0;
-                    s.ShowcaseLastUpdatedTicks = 0;
-                    // The tagline survives on purpose, so it is still there for the next showcase.
-                }
-            }
-            SaveToDisk();
-        }
+                if (board == DiscordBoard.Showcase) s.ShowcaseTagline = tagline ?? "";
+                else                                s.WtbTagline      = tagline ?? "";
+                return true;
+            });
 
-        public static void GetWtb(string username,
-                                  out ulong channelId,
-                                  out ulong messageId,
-                                  out string tagline,
-                                  out List<WtbEntry> entries)
+        public static List<WtbEntry> WtbEntries(string username)
         {
-            channelId = 0;
-            messageId = 0;
-            tagline   = "";
-            entries   = new List<WtbEntry>();
-            if (string.IsNullOrEmpty(username)) return;
+            if (string.IsNullOrEmpty(username)) return new List<WtbEntry>();
             lock (_lock)
-            {
-                if (_users.TryGetValue(username, out UserState s))
-                {
-                    channelId = s.WtbChannelId;
-                    messageId = s.WtbMessageId;
-                    tagline   = s.WtbTagline ?? "";
-                    if (s.WtbEntries != null) entries = new List<WtbEntry>(s.WtbEntries);
-                }
-            }
-        }
-
-        public static void SetWtbRef(string username, ulong channelId, ulong messageId)
-        {
-            if (string.IsNullOrEmpty(username)) return;
-            lock (_lock)
-            {
-                UserState s = GetOrCreateLocked(username);
-                s.WtbChannelId        = channelId;
-                s.WtbMessageId        = messageId;
-                s.WtbLastUpdatedTicks = DateTime.UtcNow.Ticks;
-            }
-            SaveToDisk();
-        }
-
-        public static void SetWtbTagline(string username, string tagline)
-        {
-            if (string.IsNullOrEmpty(username)) return;
-            lock (_lock)
-            {
-                GetOrCreateLocked(username).WtbTagline = tagline ?? "";
-            }
-            SaveToDisk();
+                return _users.TryGetValue(username, out UserState s) && s.WtbEntries != null
+                    ? new List<WtbEntry>(s.WtbEntries) : new List<WtbEntry>();
         }
 
         // Idempotent: re-adding a defName updates that row rather than adding a second one.
         public static bool AddOrUpdateWtb(string username, string defName, int maxQty, int maxUnitPrice, int maxEntries)
         {
-            if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(defName)) return false;
-            if (maxQty <= 0 || maxUnitPrice <= 0) return false;
-            lock (_lock)
+            if (string.IsNullOrEmpty(defName) || maxQty <= 0 || maxUnitPrice <= 0) return false;
+            return Change(username, s =>
             {
-                UserState s = GetOrCreateLocked(username);
                 if (s.WtbEntries == null) s.WtbEntries = new List<WtbEntry>();
-
-                WtbEntry existing = null;
-                foreach (WtbEntry e in s.WtbEntries)
+                WtbEntry e = s.WtbEntries.Find(x => x != null && string.Equals(x.ItemDefName, defName, StringComparison.OrdinalIgnoreCase));
+                if (e == null)
                 {
-                    if (e != null && string.Equals(e.ItemDefName, defName, StringComparison.OrdinalIgnoreCase))
-                    { existing = e; break; }
+                    if (s.WtbEntries.Count >= maxEntries) return false;
+                    s.WtbEntries.Add(e = new WtbEntry { ItemDefName = defName });
                 }
-                if (existing != null)
-                {
-                    existing.MaxQty             = maxQty;
-                    existing.MaxUnitPriceSilver = maxUnitPrice;
-                    existing.AddedUtcTicks      = DateTime.UtcNow.Ticks;
-                }
-                else
-                {
-                    if (s.WtbEntries.Count >= maxEntries) return false; // caller reports cap
-                    s.WtbEntries.Add(new WtbEntry
-                    {
-                        ItemDefName        = defName,
-                        MaxQty             = maxQty,
-                        MaxUnitPriceSilver = maxUnitPrice,
-                        AddedUtcTicks      = DateTime.UtcNow.Ticks,
-                    });
-                }
-            }
-            SaveToDisk();
-            return true;
+                e.MaxQty             = maxQty;
+                e.MaxUnitPriceSilver = maxUnitPrice;
+                e.AddedUtcTicks      = DateTime.UtcNow.Ticks;
+                return true;
+            });
         }
 
         public static int RemoveWtb(string username, string defName)
         {
-            if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(defName)) return 0;
+            if (string.IsNullOrEmpty(defName)) return 0;
             int removed = 0;
-            lock (_lock)
-            {
-                if (_users.TryGetValue(username, out UserState s) && s.WtbEntries != null)
-                {
-                    removed = s.WtbEntries.RemoveAll(e =>
-                        e != null && string.Equals(e.ItemDefName, defName, StringComparison.OrdinalIgnoreCase));
-                }
-            }
-            if (removed > 0) SaveToDisk();
+            Change(username, s => (removed = s.WtbEntries?.RemoveAll(e =>
+                e != null && string.Equals(e.ItemDefName, defName, StringComparison.OrdinalIgnoreCase)) ?? 0) > 0, create: false);
             return removed;
         }
 
         public static int ClearWtb(string username)
         {
-            if (string.IsNullOrEmpty(username)) return 0;
             int count = 0;
-            lock (_lock)
-            {
-                if (_users.TryGetValue(username, out UserState s) && s.WtbEntries != null)
-                {
-                    count = s.WtbEntries.Count;
-                    s.WtbEntries.Clear();
-                }
-            }
-            if (count > 0) SaveToDisk();
+            Change(username, s => { count = s.WtbEntries?.Count ?? 0; s.WtbEntries?.Clear(); return count > 0; }, create: false);
             return count;
-        }
-
-        public static void ClearWtbBoard(string username)
-        {
-            if (string.IsNullOrEmpty(username)) return;
-            lock (_lock)
-            {
-                if (_users.TryGetValue(username, out UserState s))
-                {
-                    s.WtbChannelId        = 0;
-                    s.WtbMessageId        = 0;
-                    s.WtbLastUpdatedTicks = 0;
-                }
-            }
-            SaveToDisk();
         }
 
         public static List<string> ListUsersWithShowcase()
         {
             List<string> result = new List<string>();
             lock (_lock)
-            {
                 foreach (KeyValuePair<string, UserState> kv in _users)
-                {
-                    if (kv.Value.ShowcaseChannelId != 0 && kv.Value.ShowcaseMessageId != 0)
-                        result.Add(kv.Key);
-                }
-            }
+                    if (kv.Value.ShowcaseChannelId != 0 && kv.Value.ShowcaseMessageId != 0) result.Add(kv.Key);
             return result;
         }
 
-        private static UserState GetOrCreateLocked(string username)
+        // Saved only when the change says it changed something.
+        private static bool Change(string username, Func<UserState, bool> change, bool create = true)
         {
-            if (!_users.TryGetValue(username, out UserState s))
+            if (string.IsNullOrEmpty(username)) return false;
+            bool changed;
+            lock (_lock)
             {
-                s = new UserState();
-                _users[username] = s;
+                if (!_users.TryGetValue(username, out UserState s))
+                {
+                    if (!create) return false;
+                    _users[username] = s = new UserState();
+                }
+                changed = change(s);
             }
-            return s;
+            if (changed) SaveToDisk();
+            return changed;
         }
 
         public static void LoadFromDisk()
@@ -262,14 +156,16 @@ namespace KMHServerAddon.Features.Discord
             }
         }
 
-        public static void SaveToDisk()
+        public static bool SaveToDisk()
         {
             PersistedState state = new PersistedState();
+            long seq;
             lock (_lock)
             {
                 state.Users = KmhDeepCopy.Of(new Dictionary<string, UserState>(_users, StringComparer.OrdinalIgnoreCase));
+                seq = JsonFileStore.NextSequence();
             }
-            JsonFileStore.Save(KmhDataPaths.DiscordUserStateFile, state);
+            return JsonFileStore.Save(KmhDataPaths.DiscordUserStateFile, state, seq);
         }
 
         private class PersistedState

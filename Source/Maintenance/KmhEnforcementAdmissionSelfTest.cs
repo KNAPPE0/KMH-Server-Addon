@@ -34,6 +34,14 @@ namespace KMHServerAddon.Maintenance
             Check("DeclineNeverReleasesPostLogin", !Release(session));
             var next = Fresh(); next.AcceptHello(true);
             Check("OldTicketCannotReleaseNewSession", !next.TryRelease(session.Id, "server", "profile", 11, true));
+            var waiting = Fresh(); bool beforeHello = waiting.Pending; waiting.AcceptHello(true); bool afterHello = waiting.Pending;
+            var done = Fresh(); done.AcceptHello(true); Release(done);
+            Check("OnlyAWaitingAdmissionTimesOutNotARefusedOrReleasedOne", beforeHello && afterHello && !session.Pending && !done.Pending);
+            string hostile = EnforcementAdmission.ClientReason("<@everyone> `ping`\n" + new string('x', 400));
+            Check("ClientRefusalReasonIsLoggedAsPlainCappedText",
+                EnforcementAdmission.ClientReason("Config profile refused: unsafe path.") == "Config profile refused: unsafe path."
+                && hostile.Length <= 160 && hostile.IndexOfAny(new[] { '<', '>', '@', '`', '\n' }) < 0
+                && EnforcementAdmission.ClientReason(null) == "no reason given");
             const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
             var post = typeof(PM_Login).GetMethod("PostLogin", flags, null, new[] { typeof(ServerClient) }, null);
             Check("RwtInteropExactPostLoginSignatureResolves", post != null && post.ReturnType == typeof(void));

@@ -19,9 +19,18 @@ namespace KMHServerAddon.SubProtocol
         public const string Federation = "federation";
         // Wants priced in milli-silver: without it a client posts whole silver, which an older server reads.
         public const string WantDecimalPrices = "want_decimal_prices";
+        // Verifies v2 join tickets, so a client asks Global for the one that carries the verified Discord link.
+        public const string JoinTicketV2 = "join-ticket-v2";
+        // Only while this server's Discord is on: only then does it ask a player to use their Discord link here.
+        public const string DiscordLinks = "discord_links";
+
+        // This server sends its FourthSpeed switch in the hello's disabled list; without it a client keeps RimWorld's rule.
+        public const string FourthSpeed = "fourth_speed";
 
         private static readonly List<string> _all = new List<string>
         {
+            JoinTicketV2,
+            FourthSpeed,
             ConfigEditor,
             Federation,
             WantDecimalPrices,
@@ -35,6 +44,7 @@ namespace KMHServerAddon.SubProtocol
             Features.Enforcement.EnforcementAdmission.Capability,
         };
 
-        public static string Manifest => string.Join(",", _all);
+        public static string Manifest
+            => Features.LinkedAccounts.DiscordIdentity.ServerUsesDiscord ? string.Join(",", _all) + "," + DiscordLinks : string.Join(",", _all);
     }
 }

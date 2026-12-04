@@ -12,8 +12,7 @@ namespace KMHServerAddon.Features.Treasury
 
         // Fires inside the read, not around the call, so a caller holding another store's lock across it is caught.
         internal static Action OnGuildSilverReadForTest;
-        private static readonly Dictionary<string, TreasurySnapshot> _vaults
-            = new Dictionary<string, TreasurySnapshot>(StringComparer.OrdinalIgnoreCase);
+        private static readonly VaultTable _vaults = new VaultTable();
 
         public const int MaxTransactionLogEntries = 100;
 
@@ -43,7 +42,7 @@ namespace KMHServerAddon.Features.Treasury
             if (string.IsNullOrEmpty(guildName) || IsPersonalKey(guildName)) return 0;
             lock (_lock)
             {
-                return _vaults.TryGetValue(guildName, out TreasurySnapshot v) ? v.SilverBalance : 0;
+                return _vaults.TryPeek(guildName, out TreasurySnapshot v) ? v.SilverBalance : 0;
             }
         }
 
@@ -93,7 +92,7 @@ namespace KMHServerAddon.Features.Treasury
         public static long GetPersonalSilver(string username)
         {
             string key = PersonalKeyFor(username);
-            lock (_lock) { return _vaults.TryGetValue(key, out TreasurySnapshot v) ? v.SilverBalance : 0; }
+            lock (_lock) { return _vaults.TryPeek(key, out TreasurySnapshot v) ? v.SilverBalance : 0; }
         }
 
         // Storyteller threat, Standings and `kmh audit-player` all read this one list, so it cannot drift between them.
@@ -122,27 +121,18 @@ namespace KMHServerAddon.Features.Treasury
         public static long PersonalVaultValue(string username)
         {
             string key = PersonalKeyFor(username);
-            lock (_lock) return _vaults.TryGetValue(key, out TreasurySnapshot v) ? VaultValueLocked(v) : 0;
+            lock (_lock) return _vaults.TryPeek(key, out TreasurySnapshot v) ? VaultValueLocked(v) : 0;
         }
 
         // A guild vault valued the same way, goods included: what it holds counts toward raids like anything else off-map.
         public static long GuildVaultValue(string guildName)
         {
             if (string.IsNullOrEmpty(guildName) || IsPersonalKey(guildName)) return 0;
-            lock (_lock) return _vaults.TryGetValue(guildName, out TreasurySnapshot v) ? VaultValueLocked(v) : 0;
+            lock (_lock) return _vaults.TryPeek(guildName, out TreasurySnapshot v) ? VaultValueLocked(v) : 0;
         }
 
         private static long VaultValueLocked(TreasurySnapshot v)
-        {
-            long total = v.SilverBalance;
-            if (v.Items != null)
-                foreach (KeyValuePair<string, int> kv in v.Items)
-                    total += Items.KmhItemSafety.GetTrustedMarketValue((kv.Key ?? "").Split('|')[0]) * kv.Value;
-            if (v.ItemPayloads != null)
-                foreach (Items.KmhThingPayload p in v.ItemPayloads)
-                    total += Items.KmhItemSafety.GetTrustedMarketValue(p?.DefName ?? "") * Math.Max(1, p?.StackCount ?? 1);
-            return total;
-        }
+            => v.SilverBalance + Items.KmhItemSafety.ValueOfItems(v.Items) + Items.KmhItemSafety.ValueOfPayloads(v.ItemPayloads);
 
         public static (Dictionary<string, int> Items, List<Items.KmhThingPayload> Payloads) GuildGoodsFor(string guildName)
         {
@@ -150,7 +140,7 @@ namespace KMHServerAddon.Features.Treasury
             if (string.IsNullOrEmpty(guildName) || IsPersonalKey(guildName)) return (items, new List<Items.KmhThingPayload>());
             lock (_lock)
             {
-                if (!_vaults.TryGetValue(guildName, out TreasurySnapshot v)) return (items, new List<Items.KmhThingPayload>());
+                if (!_vaults.TryPeek(guildName, out TreasurySnapshot v)) return (items, new List<Items.KmhThingPayload>());
                 if (v.Items != null) foreach (KeyValuePair<string, int> kv in v.Items) if (kv.Value > 0) items[kv.Key] = kv.Value;
                 return (items, GroupForDisplay(v.ItemPayloads));
             }
@@ -160,7 +150,7 @@ namespace KMHServerAddon.Features.Treasury
         {
             if (string.IsNullOrEmpty(guildName) || IsPersonalKey(guildName) || string.IsNullOrEmpty(itemKey)) return 0;
             lock (_lock)
-                return _vaults.TryGetValue(guildName, out TreasurySnapshot v) && v.Items != null
+                return _vaults.TryPeek(guildName, out TreasurySnapshot v) && v.Items != null
                        && v.Items.TryGetValue(itemKey, out int n) ? n : 0;
         }
 
@@ -196,7 +186,7 @@ namespace KMHServerAddon.Features.Treasury
             if (string.IsNullOrEmpty(guildName) || IsPersonalKey(guildName)) return null;
             lock (_lock)
             {
-                if (!_vaults.TryGetValue(guildName, out TreasurySnapshot v)) return null;
+                if (!_vaults.TryPeek(guildName, out TreasurySnapshot v)) return null;
                 List<(Items.KmhThingPayload Stack, int Units)> plan = PlanPayloadTakeLocked(v.ItemPayloads, fingerprint, qty);
                 if (plan.Count == 0) return null;
                 var outp = new List<Items.KmhThingPayload>(plan.Count);
@@ -253,22 +243,7 @@ namespace KMHServerAddon.Features.Treasury
                 TreasurySnapshot v = LiveGuildVaultLocked(guildName, identity, note);
                 if (v == null) return false;
                 if (IsAppliedMarkerLocked(v, marker)) return true;
-                if (items != null)
-                    foreach (KeyValuePair<string, int> kv in items)
-                    {
-                        if (string.IsNullOrEmpty(kv.Key) || kv.Value <= 0) continue;
-                        if (!v.Items.TryGetValue(kv.Key, out int cur)) cur = 0;
-                        v.Items[kv.Key] = AddQty(v, cur, kv.Value, kv.Key, "guild withdrawal returned");
-                        RecordTransactionLocked(v, guildName, TreasuryTransaction.KindDeposit, kv.Value, kv.Key, note);
-                    }
-                if (payloads != null)
-                    foreach (Items.KmhThingPayload p in payloads)
-                    {
-                        if (p == null || !Items.KmhItemSafety.ValidatePayload(p)) continue;
-                        AddPayloadLocked(v, p);
-                        RecordTransactionLocked(v, guildName, TreasuryTransaction.KindDeposit, p.StackCount,
-                            Items.KmhItemSafety.DescribeStateForLedger(p), note);
-                    }
+                AddGoodsLocked(v, guildName, items, payloads, "guild withdrawal returned", note);
                 AddMarkerLocked(v, marker);
                 if (!CommitLocked(guildName, before)) return false;
             }
@@ -281,18 +256,19 @@ namespace KMHServerAddon.Features.Treasury
             string key = PersonalKeyFor(username);
             lock (_lock)
             {
-                if (!_vaults.TryGetValue(key, out TreasurySnapshot v)) return (0, 0, 0);
+                if (!_vaults.TryPeek(key, out TreasurySnapshot v)) return (0, 0, 0);
                 return (v.SilverBalance, (v.Items?.Count ?? 0) + (v.ItemPayloads?.Count ?? 0), v.PendingDeposits?.Count ?? 0);
             }
         }
 
         // Putting silver BACK after a failed withdrawal: the vault is already debited and there is no
         // guild-side recovery hold, so a compensation that cannot be written destroys the silver outright.
-        public static bool ReturnGuildSilver(string guildName, int amount, string actor, string note)
+        // A marker records the return in the same commit, so whoever later reads the take's marker can see it came back.
+        public static bool ReturnGuildSilver(string guildName, int amount, string actor, string note, string marker = null, string identity = null)
         {
-            if (DepositGuildSilver(guildName, amount, actor, note)) return true;
-            // Disbanded meanwhile, its vault already handed out: held for an admin rather than rebuilding the vault.
-            if (amount > 0 && !Guilds.GuildIdentity.IsLive(guildName))
+            if (DepositGuildSilverOnce(guildName, marker, amount, actor, note, identity)) return true;
+            // Disbanded meanwhile (the name may be another guild's now), its vault handed out: held for an admin instead.
+            if (amount > 0 && !Guilds.GuildIdentity.IsLive(guildName, identity))
                 return Recovery.RecoveryStore.HoldSilver(actor, amount, note, $"guild '{guildName}' disbanded before this could be returned to its vault") > 0;
             Diagnostics.ServerLog.Error(
                 $"Treasury: {amount} silver could not be returned to guild '{guildName}' after a failed "
@@ -315,7 +291,7 @@ namespace KMHServerAddon.Features.Treasury
                 RecordTransactionLocked(v, contributorUsername, TreasuryTransaction.KindDeposit, amount, "", note);
                 if (!CommitLocked(guildName, before)) return false;
             }
-            Extensibility.KmhEventBus.Instance.RaiseTreasuryChanged(new KMH.Sdk.Server.Events.TreasuryChangedEvent { OwnerKey = guildName, IsGuildOwned = true, Reason = note ?? "" });
+            RaiseChanged(guildName, note);
             return true;
         }
 
@@ -338,7 +314,7 @@ namespace KMHServerAddon.Features.Treasury
                 AddMarkerLocked(v, marker);
                 if (!CommitLocked(guildName, before)) return false;
             }
-            Extensibility.KmhEventBus.Instance.RaiseTreasuryChanged(new KMH.Sdk.Server.Events.TreasuryChangedEvent { OwnerKey = guildName, IsGuildOwned = true, Reason = note ?? "" });
+            RaiseChanged(guildName, note);
             return true;
         }
 
@@ -354,7 +330,7 @@ namespace KMHServerAddon.Features.Treasury
                 RecordTransactionLocked(v, actorUsername, TreasuryTransaction.KindWithdraw, amount, "", note);
                 if (!CommitLocked(guildName, before)) return false;
             }
-            Extensibility.KmhEventBus.Instance.RaiseTreasuryChanged(new KMH.Sdk.Server.Events.TreasuryChangedEvent { OwnerKey = guildName, IsGuildOwned = true, Reason = note ?? "" });
+            RaiseChanged(guildName, note);
             return true;
         }
 
@@ -409,7 +385,7 @@ namespace KMHServerAddon.Features.Treasury
                 AddMarkerLocked(v, marker);
                 if (!CommitLocked(guildName, before)) return false;
             }
-            Extensibility.KmhEventBus.Instance.RaiseTreasuryChanged(new KMH.Sdk.Server.Events.TreasuryChangedEvent { OwnerKey = guildName, IsGuildOwned = true, Reason = note ?? "" });
+            RaiseChanged(guildName, note);
             return true;
         }
 
@@ -418,7 +394,7 @@ namespace KMHServerAddon.Features.Treasury
         {
             if (string.IsNullOrEmpty(guildName) || IsPersonalKey(guildName) || string.IsNullOrEmpty(marker)) return false;
             lock (_lock)
-                return _vaults.TryGetValue(guildName, out TreasurySnapshot v) && IsAppliedMarkerLocked(v, marker);
+                return _vaults.TryPeek(guildName, out TreasurySnapshot v) && IsAppliedMarkerLocked(v, marker);
         }
 
         // A guild vault is credited only while that guild lives as the incarnation the caller expects. Checked under _lock
@@ -446,17 +422,19 @@ namespace KMHServerAddon.Features.Treasury
             return v;
         }
 
+        internal static int SnapshotBuildsForTest;
+
         // A copy, so another thread mutating mid-send cannot corrupt what is serialized.
         public static TreasurySnapshot GetSnapshotFor(string username)
         {
+            System.Threading.Interlocked.Increment(ref SnapshotBuildsForTest);
             string ownerKey   = ResolveOwnerKeyFor(username);
-            bool   isGuild    = ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase) == false;
 
             lock (_lock)
             {
                 // Reading must not create a vault, or every lookup of an unknown name would persist an empty row.
-                if (!_vaults.TryGetValue(ownerKey, out TreasurySnapshot live))
-                    live = new TreasurySnapshot { OwnerKey = ownerKey, IsGuildOwned = isGuild };
+                if (!_vaults.TryPeek(ownerKey, out TreasurySnapshot live))
+                    live = new TreasurySnapshot { OwnerKey = ownerKey };
 
                 TreasurySnapshot copy = new TreasurySnapshot
                 {
@@ -472,9 +450,9 @@ namespace KMHServerAddon.Features.Treasury
                     PendingDeposits    = StripPendingBlobs(live.PendingDeposits),
                 };
 
-                bool isOwner = string.Equals(ownerKey, PersonalKeyFor(username), StringComparison.OrdinalIgnoreCase);
-                copy.CanDeposit  = isOwner;
-                copy.CanWithdraw = isOwner;
+                // Always the caller's own vault: guild vaults are reached by name, never through this.
+                copy.CanDeposit  = true;
+                copy.CanWithdraw = true;
                 copy.Revision    = Util.KmhSnapshotRevision.Next();
 
                 return copy;
@@ -489,7 +467,7 @@ namespace KMHServerAddon.Features.Treasury
             lock (_lock)
             {
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
-                TreasurySnapshot v = GetOrCreateLocked(ownerKey, ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase) == false);
+                TreasurySnapshot v = GetOrCreateLocked(ownerKey, isGuildOwned: false);
                 if (PassesCeiling(v, v.SilverBalance, amount, "deposit")) return false;
                 v.SilverBalance     = AddSilver(v, amount, "deposit");
                 v.LifetimeSilverIn  += amount;
@@ -549,9 +527,9 @@ namespace KMHServerAddon.Features.Treasury
             string ownerKey = ResolveOwnerKeyFor(username);
             lock (_lock)
             {
+                // Looked up, never created: a refused withdraw must not leave an empty vault behind for the next save.
+                if (!_vaults.TryGetValue(ownerKey, out TreasurySnapshot v) || v.SilverBalance < amount) return false;
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
-                TreasurySnapshot v = GetOrCreateLocked(ownerKey, ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase) == false);
-                if (v.SilverBalance < amount) return false;
                 v.SilverBalance     -= amount;
                 v.LifetimeSilverOut += amount;
                 RecordTransactionLocked(v, username, TreasuryTransaction.KindWithdraw, amount, "", note);
@@ -570,7 +548,7 @@ namespace KMHServerAddon.Features.Treasury
             lock (_lock)
             {
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
-                TreasurySnapshot v = GetOrCreateLocked(ownerKey, ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase) == false);
+                TreasurySnapshot v = GetOrCreateLocked(ownerKey, isGuildOwned: false);
                 if (!v.Items.TryGetValue(itemDefName, out int cur))
                 {
                     if (v.Items.Count >= MaxItemKeysPerVault) return false;
@@ -581,13 +559,7 @@ namespace KMHServerAddon.Features.Treasury
                 RecordTransactionLocked(v, username, TreasuryTransaction.KindDeposit, qty, itemDefName, note);
                 if (!CommitLocked(ownerKey, before)) return false;
             }
-            // Recorded only after the deposit commits, so a failed deposit cannot credit a contribution.
-            if (!ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase))
-            {
-                long contributed = Math.Max(0, Features.ItemLabels.ItemLabelCache.BaseValue(itemDefName)) * qty;
-                Guilds.GuildStore.AddItemsContributed(ownerKey, username, qty);
-                Guilds.Contributions.KmhGuildContributionLedger.RecordItem(ownerKey, username, contributed, $"{qty}x {itemDefName}");
-            }
+            // A personal deposit is never a guild contribution: members contribute only by donating silver.
             RaiseChanged(ownerKey, note);
             return true;
         }
@@ -614,16 +586,8 @@ namespace KMHServerAddon.Features.Treasury
                 AddMarkerLocked(v, marker);
                 if (!CommitLocked(guildName, before)) return false;
             }
-            Extensibility.KmhEventBus.Instance.RaiseTreasuryChanged(new KMH.Sdk.Server.Events.TreasuryChangedEvent
-            { OwnerKey = guildName, IsGuildOwned = true, Reason = note ?? "" });
+            RaiseChanged(guildName, note);
             return true;
-        }
-
-        public static bool HasGuildMarker(string guildName, string marker)
-        {
-            if (string.IsNullOrEmpty(guildName) || string.IsNullOrEmpty(marker)) return false;
-            lock (_lock)
-                return _vaults.TryGetValue(guildName, out TreasurySnapshot v) && v != null && IsAppliedMarkerLocked(v, marker);
         }
 
         // Records no contribution, or a member could farm standing simply by owning a productive guild site.
@@ -641,8 +605,7 @@ namespace KMHServerAddon.Features.Treasury
                 RecordTransactionLocked(v, guildName, TreasuryTransaction.KindDeposit, qty, itemDefName, note);
                 if (!CommitLocked(guildName, before)) return false;
             }
-            Extensibility.KmhEventBus.Instance.RaiseTreasuryChanged(new KMH.Sdk.Server.Events.TreasuryChangedEvent
-            { OwnerKey = guildName, IsGuildOwned = true, Reason = note ?? "" });
+            RaiseChanged(guildName, note);
             return true;
         }
 
@@ -652,9 +615,8 @@ namespace KMHServerAddon.Features.Treasury
             string ownerKey = ResolveOwnerKeyFor(username);
             lock (_lock)
             {
+                if (!_vaults.TryGetValue(ownerKey, out TreasurySnapshot v) || !v.Items.TryGetValue(itemDefName, out int cur) || cur < qty) return false;
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
-                TreasurySnapshot v = GetOrCreateLocked(ownerKey, ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase) == false);
-                if (!v.Items.TryGetValue(itemDefName, out int cur) || cur < qty) return false;
                 int next = cur - qty;
                 if (next <= 0) v.Items.Remove(itemDefName);
                 else           v.Items[itemDefName] = next;
@@ -674,7 +636,7 @@ namespace KMHServerAddon.Features.Treasury
             lock (_lock)
             {
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
-                TreasurySnapshot v = GetOrCreateLocked(ownerKey, !ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase));
+                TreasurySnapshot v = GetOrCreateLocked(ownerKey, isGuildOwned: false);
                 if (IsAppliedMarkerLocked(v, marker)) return true;
                 if (!v.Items.TryGetValue(itemDefName, out int cur) || cur < qty) return false;
                 int next = cur - qty;
@@ -694,10 +656,6 @@ namespace KMHServerAddon.Features.Treasury
                                                                         string refundMarker = null)
         {
             if (string.IsNullOrEmpty(marker)) return null;
-            string ownerKey = ResolveOwnerKeyFor(username);
-            lock (_lock)
-                if (_vaults.TryGetValue(ownerKey, out TreasurySnapshot known) && IsAppliedMarkerLocked(known, marker))
-                    return null;
             return WithdrawPayloadsInternal(username, fingerprint, qty, marker, note, refundMarker);
         }
 
@@ -709,7 +667,7 @@ namespace KMHServerAddon.Features.Treasury
             lock (_lock)
             {
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
-                TreasurySnapshot v = GetOrCreateLocked(ownerKey, !ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase));
+                TreasurySnapshot v = GetOrCreateLocked(ownerKey, isGuildOwned: false);
                 if (IsAppliedMarkerLocked(v, marker)) return true;
                 if (v.SilverBalance < amount) return false;
                 v.SilverBalance     -= amount;
@@ -728,7 +686,29 @@ namespace KMHServerAddon.Features.Treasury
             if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(marker)) return false;
             string ownerKey = ResolveOwnerKeyFor(username);
             lock (_lock)
-                return _vaults.TryGetValue(ownerKey, out TreasurySnapshot v) && IsAppliedMarkerLocked(v, marker);
+                return _vaults.TryPeek(ownerKey, out TreasurySnapshot v) && IsAppliedMarkerLocked(v, marker);
+        }
+
+        // Goods coming back into a vault, a ledger line each; invalid payloads are skipped. Caller holds _lock and commits.
+        private static void AddGoodsLocked(TreasurySnapshot v, string actor, IDictionary<string, int> items,
+                                           IEnumerable<Items.KmhThingPayload> payloads, string why, string note)
+        {
+            if (items != null)
+                foreach (KeyValuePair<string, int> kv in items)
+                {
+                    if (string.IsNullOrEmpty(kv.Key) || kv.Value <= 0) continue;
+                    if (!v.Items.TryGetValue(kv.Key, out int cur)) cur = 0;
+                    v.Items[kv.Key] = AddQty(v, cur, kv.Value, kv.Key, why);
+                    RecordTransactionLocked(v, actor, TreasuryTransaction.KindDeposit, kv.Value, kv.Key, note);
+                }
+            if (payloads != null)
+                foreach (Items.KmhThingPayload p in payloads)
+                {
+                    if (p == null || !Items.KmhItemSafety.ValidatePayload(p)) continue;
+                    AddPayloadLocked(v, p);
+                    RecordTransactionLocked(v, actor, TreasuryTransaction.KindDeposit, p.StackCount,
+                        Items.KmhItemSafety.DescribeStateForLedger(p), note);
+                }
         }
 
         // Dedup marker written in the SAME commit as the balance, so a replayed compensation cannot pay twice or half-apply.
@@ -741,33 +721,18 @@ namespace KMHServerAddon.Features.Treasury
             lock (_lock)
             {
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
-                TreasurySnapshot v = GetOrCreateLocked(ownerKey, !ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase));
+                TreasurySnapshot v = GetOrCreateLocked(ownerKey, isGuildOwned: false);
                 if (IsAppliedMarkerLocked(v, txnId)) return true;
+                // Refused whole, not clamped, so the caller keeps its record of what is owed.
+                if (silver > 0 && PassesCeiling(v, v.SilverBalance, silver, "escrow return")) return false;
 
                 if (silver > 0)
                 {
-                    int chunk = (int)Math.Min(silver, int.MaxValue);
-                    v.SilverBalance     = AddSilver(v, chunk, "escrow return");
-                    v.LifetimeSilverIn += chunk;
-                    RecordTransactionLocked(v, username, TreasuryTransaction.KindDeposit, chunk, "", note);
+                    v.SilverBalance     = AddSilver(v, silver, "escrow return");
+                    v.LifetimeSilverIn += silver;
+                    RecordTransactionLocked(v, username, TreasuryTransaction.KindDeposit, silver, "", note);
                 }
-                if (items != null)
-                    foreach (KeyValuePair<string, int> kv in items)
-                    {
-                        if (string.IsNullOrEmpty(kv.Key) || kv.Value <= 0) continue;
-                        if (!v.Items.TryGetValue(kv.Key, out int cur)) cur = 0;
-                        v.Items[kv.Key] = AddQty(v, cur, kv.Value, kv.Key, "escrow return");
-                        RecordTransactionLocked(v, username, TreasuryTransaction.KindDeposit, kv.Value, kv.Key, note);
-                    }
-                if (payloads != null)
-                    foreach (Items.KmhThingPayload p in payloads)
-                    {
-                        if (p == null || !Items.KmhItemSafety.ValidatePayload(p)) continue;
-                        AddPayloadLocked(v, p);
-                        RecordTransactionLocked(v, username, TreasuryTransaction.KindDeposit, p.StackCount,
-                            Items.KmhItemSafety.DescribeStateForLedger(p), note);
-                    }
-
+                AddGoodsLocked(v, username, items, payloads, "escrow return", note);
                 AddMarkerLocked(v, txnId);
                 if (!CommitLocked(ownerKey, before)) return false;
             }
@@ -784,7 +749,7 @@ namespace KMHServerAddon.Features.Treasury
             lock (_lock)
             {
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
-                TreasurySnapshot v = GetOrCreateLocked(ownerKey, !ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase));
+                TreasurySnapshot v = GetOrCreateLocked(ownerKey, isGuildOwned: false);
                 AddPayloadLocked(v, payload);
                 RecordTransactionLocked(v, username, TreasuryTransaction.KindDeposit, payload.StackCount,
                     Items.KmhItemSafety.DescribeStateForLedger(payload), note);
@@ -807,8 +772,11 @@ namespace KMHServerAddon.Features.Treasury
             List<Items.KmhThingPayload> granted = new List<Items.KmhThingPayload>();
             lock (_lock)
             {
+                // Under the lock that takes the goods, so the same marker can never take them twice.
+                if (!string.IsNullOrEmpty(marker) && _vaults.TryPeek(ownerKey, out TreasurySnapshot known) && IsAppliedMarkerLocked(known, marker))
+                    return null;
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
-                TreasurySnapshot v = GetOrCreateLocked(ownerKey, !ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase));
+                TreasurySnapshot v = GetOrCreateLocked(ownerKey, isGuildOwned: false);
 
                 foreach ((Items.KmhThingPayload e, int units) in PlanPayloadTakeLocked(v.ItemPayloads, fingerprint, qty))
                 {
@@ -883,7 +851,7 @@ namespace KMHServerAddon.Features.Treasury
                 if (removed == 0) return true;
                 // Kept cleared if this save fails: the row naming the take is already written, and a take rolled back to
                 // pending once outlived its pruned row, so boot handed the goods back a second time.
-                if (!SaveToDisk())
+                if (!SaveTouched())
                     Diagnostics.ServerLog.Warn($"Treasury: cleared take {takeMarker} for {ownerKey} in memory only - written by the save retry.");
                 return true;
             }
@@ -913,7 +881,7 @@ namespace KMHServerAddon.Features.Treasury
         {
             var all = new List<Dto.PendingTake>();
             lock (_lock)
-                foreach (TreasurySnapshot v in _vaults.Values)
+                foreach (TreasurySnapshot v in _vaults.ReadOnlyValues)
                     if (v?.PendingTakes != null)
                         foreach (Dto.PendingTake p in v.PendingTakes)
                             if (p != null && !string.IsNullOrEmpty(p.TakeMarker)) all.Add(p);
@@ -927,7 +895,7 @@ namespace KMHServerAddon.Features.Treasury
             string ownerKey = ResolveOwnerKeyFor(username);
             lock (_lock)
             {
-                if (!_vaults.TryGetValue(ownerKey, out TreasurySnapshot v) || v.ItemPayloads == null) return null;
+                if (!_vaults.TryPeek(ownerKey, out TreasurySnapshot v) || v.ItemPayloads == null) return null;
                 foreach (Items.KmhThingPayload p in v.ItemPayloads)
                     if (p != null && string.Equals(p.Fingerprint, fingerprint, StringComparison.Ordinal)) return p.DefName;
                 return null;
@@ -942,15 +910,6 @@ namespace KMHServerAddon.Features.Treasury
                 return _vaults.TryGetValue(ownerKey, out TreasurySnapshot v) && v.ItemPayloads != null
                      ? new List<Items.KmhThingPayload>(v.ItemPayloads)
                      : new List<Items.KmhThingPayload>();
-        }
-
-        private static List<Items.KmhThingPayload> StripBlobs(List<Items.KmhThingPayload> src)
-        {
-            List<Items.KmhThingPayload> outList = new List<Items.KmhThingPayload>();
-            if (src == null) return outList;
-            foreach (Items.KmhThingPayload p in src)
-                outList.Add(Items.KmhItemService.CloneWithoutBlob(p));
-            return outList;
         }
 
         // Display only: stacks of one exact state share a row; two saved states never do, or a take would drain both.
@@ -981,15 +940,10 @@ namespace KMHServerAddon.Features.Treasury
             if (src == null) return outList;
             foreach (Dto.PendingDeposit d in src)
             {
-                // Only the blobs go: a committed record that lost its fee could not give that fee back on a reversal.
-                outList.Add(new Dto.PendingDeposit
-                {
-                    TxnId = d.TxnId, Username = d.Username, CreatedUtcTicks = d.CreatedUtcTicks, CommittedUtcTicks = d.CommittedUtcTicks,
-                    State = d.State, Kind = d.Kind, Silver = d.Silver, ItemDefName = d.ItemDefName, Qty = d.Qty, Note = d.Note,
-                    SaveGenAtOpen = d.SaveGenAtOpen, Fee = d.Fee, GuildName = d.GuildName, GuildIdentity = d.GuildIdentity,
-                    LedgerId = d.LedgerId, ConfirmedGeneration = d.ConfirmedGeneration,
-                    Payloads = StripBlobs(d.Payloads),
-                });
+                // Every field but the blobs, derived rather than listed: a hand-kept list once lost the fee a reversal returns.
+                Dto.PendingDeposit copy = d.ShallowClone();
+                copy.Payloads = Items.KmhPayloadEscrow.StripBlobs(d.Payloads);
+                outList.Add(copy);
             }
             return outList;
         }
@@ -1018,7 +972,8 @@ namespace KMHServerAddon.Features.Treasury
             int totalMerged = 0;
             lock (_lock)
             {
-                foreach (KeyValuePair<string, TreasurySnapshot> kv in _vaults)
+                // Walked without marking every vault, or the next unrelated commit would compare them all.
+                foreach (KeyValuePair<string, TreasurySnapshot> kv in _vaults.ReadOnlyPairs)
                 {
                     TreasurySnapshot v = kv.Value;
                     if (v?.ItemPayloads == null || v.ItemPayloads.Count < 2) continue;
@@ -1037,10 +992,11 @@ namespace KMHServerAddon.Features.Treasury
                     }
                     if (mergedHere > 0) { v.ItemPayloads = outList; totalMerged += mergedHere; changedKeys.Add(kv.Key); }
                 }
+                _vaults.Retouch(changedKeys);
             }
             if (totalMerged > 0)
             {
-                SaveToDisk();
+                Persist(all: false);
                 foreach (string k in changedKeys) RaiseChanged(k, "fungible payloads consolidated");
                 Diagnostics.ServerLog.Info($"Treasury: consolidated {totalMerged} legacy fungible payload fragment(s) across {changedKeys.Count} vault(s).");
             }
@@ -1058,7 +1014,7 @@ namespace KMHServerAddon.Features.Treasury
             lock (_lock)
             {
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
-                TreasurySnapshot v = GetOrCreateLocked(ownerKey, !ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase));
+                TreasurySnapshot v = GetOrCreateLocked(ownerKey, isGuildOwned: false);
                 int rem = qty;
                 foreach (Items.KmhThingPayload e in new List<Items.KmhThingPayload>(v.ItemPayloads))
                 {
@@ -1114,7 +1070,7 @@ namespace KMHServerAddon.Features.Treasury
         {
             bool removed;
             lock (_lock) removed = marker != null && _handOvers.Remove(marker);
-            if (removed) SaveToDisk();
+            if (removed) SaveTouched();
         }
 
         // Boot, after quests rolled forward: anything not belonging to a still-claimed delivery is spent evidence.
@@ -1204,6 +1160,154 @@ namespace KMHServerAddon.Features.Treasury
 
         internal const int MaxItemKeysPerVault = 5_000;
 
+        // A commit serializes its vault's stacks under the lock, so their count is bounded like item kinds are.
+        internal const int MaxPayloadStacksPerVault = 5_000;
+        // Saved gear stays in memory, so this bounds RAM: about 32 MB of strings per vault.
+        internal const long MaxSavedCharsPerVault = 16L * 1024 * 1024;
+        // All vaults together, so many accounts cannot run the server out of memory either.
+        internal const long MaxSavedCharsServer = 256L * 1024 * 1024;
+        // One transfer's worth, kept free at preflight so an approved deposit is never refused after the goods left.
+        internal const long SavedCharsHeadroom = SubProtocol.KmhFragments.MaxTransferBytes;
+
+        internal static long SavedCharsOf(IEnumerable<Items.KmhThingPayload> payloads) => TreasuryVaultFiles.SavedCharsOf(payloads);
+
+        // Pending deposits count, or thirty-two unconfirmed ones could be parked past the bound before one commits.
+        internal static string SavedRoomRefusal(string username, long incomingChars, int incomingStacks)
+        {
+            string ownerKey = ResolveOwnerKeyFor(username);
+            long held = 0;
+            int stacks = 0;
+            lock (_lock)
+            {
+                if (_vaults.TryPeek(ownerKey, out TreasurySnapshot v))
+                    foreach (List<Items.KmhThingPayload> list in TreasuryVaultFiles.PayloadLists(v)) { held += SavedCharsOf(list); stacks += list.Count; }
+                if (TreasuryVaultFiles.SavedCharsTotal + incomingChars > ServerSavedLimit)
+                {
+                    WarnServerSavedFull();
+                    return "The server's room for saved gear is full - staff have been told. Compact items and silver still deposit.";
+                }
+            }
+            if (held + incomingChars > MaxSavedCharsPerVault) return VaultSavedFull;
+            if (stacks + incomingStacks > MaxPayloadStacksPerVault) return $"Your vault holds {MaxPayloadStacksPerVault} stacks of saved gear - withdraw some first.";
+            return null;
+        }
+
+        internal const string VaultSavedFull = "Your vault holds as much saved gear as it can - withdraw some first.";
+
+        internal static long? ServerSavedLimitForTest;
+        private static long ServerSavedLimit => ServerSavedLimitForTest ?? MaxSavedCharsServer;
+        internal static long ServerSavedCharsForTest { get { lock (_lock) return TreasuryVaultFiles.SavedCharsTotal; } }
+
+        private static long _savedFullWarnedTicks;
+
+        private static void WarnServerSavedFull()
+        {
+            long now = DateTime.UtcNow.Ticks;
+            if (now - _savedFullWarnedTicks < TimeSpan.TicksPerHour) return;
+            _savedFullWarnedTicks = now;
+            Diagnostics.ServerLog.Error($"Treasury: vaults together hold {TreasuryVaultFiles.SavedCharsTotal / (1024 * 1024)}M characters of saved gear, "
+                + $"the server's limit of {MaxSavedCharsServer / (1024 * 1024)}M - new saved-gear deposits are refused. 'kmh inspect treasury' shows who holds it.");
+        }
+
+        internal static void WithStoreLock(Action run) { lock (_lock) run(); }
+
+        public static string SavedGearLine()
+        {
+            lock (_lock)
+            {
+                var top = TreasuryVaultFiles.LargestSaved(5);
+                return $"saved gear {TreasuryVaultFiles.SavedCharsTotal / 1024}K of {MaxSavedCharsServer / 1024}K chars"
+                     + (top.Count == 0 ? "" : "; largest: " + string.Join(", ", top.ConvertAll(t => $"{t.Key} {t.Chars / 1024}K")));
+            }
+        }
+
+        // One commit for the whole deposit, so it never lands a stack short after the goods left.
+        public static int DepositPayloads(string username, List<Items.KmhThingPayload> payloads, string note = "")
+        {
+            if (string.IsNullOrEmpty(username) || payloads == null) return 0;
+            var valid = new List<Items.KmhThingPayload>();
+            foreach (Items.KmhThingPayload p in payloads) if (p != null && Items.KmhItemSafety.ValidatePayload(p)) valid.Add(p);
+            if (valid.Count == 0) return 0;
+            string ownerKey = ResolveOwnerKeyFor(username);
+            int units = 0;
+            lock (_lock)
+            {
+                TreasurySnapshot before = RollbackPointLocked(ownerKey);
+                TreasurySnapshot v = GetOrCreateLocked(ownerKey, isGuildOwned: false);
+                foreach (Items.KmhThingPayload p in valid)
+                {
+                    AddPayloadLocked(v, p);
+                    RecordTransactionLocked(v, username, TreasuryTransaction.KindDeposit, p.StackCount, Items.KmhItemSafety.DescribeStateForLedger(p), note);
+                    units += p.StackCount;
+                }
+                if (!CommitLocked(ownerKey, before)) return 0;
+            }
+            RaiseChanged(ownerKey, note);
+            return units;
+        }
+
+        // An hour's grace keeps an unnamed blob that a backup or an arriving deposit is about to need.
+        public static int SweepUnusedBlobs()
+        {
+            lock (_lock)
+                return TreasuryVaultFiles.JournalOpen || _writesBlocked != null ? 0
+                     : TreasuryVaultFiles.CollectGarbageLocked(_vaults, DateTime.UtcNow - TimeSpan.FromHours(1), 2_000);
+        }
+
+        // A change still only in memory (a failed save, or a path that saved nothing) is written and named. A rotating
+        // slice per run, so the check never holds the lock across every vault.
+        internal static int CheckSlice = 64;
+        private static int _checkCursor;
+
+        public static int CheckPersisted()
+        {
+            int wroteCount = CheckPersistedLocked();
+            // As in Persist: the audit lines released with what was written reach the ledger now, not on its next beat.
+            Persistence.TransactionLedger.Flush();
+            return wroteCount;
+        }
+
+        private static int CheckPersistedLocked()
+        {
+            lock (_lock)
+            {
+                if (_writesBlocked != null) return 0;
+                List<string> keys = _vaults.TakeTouched();
+                if (keys != null)
+                {
+                    var all = new List<string>(_vaults.Keys);
+                    all.Sort(StringComparer.Ordinal);
+                    int take = Math.Min(Math.Max(1, CheckSlice), all.Count);
+                    if (_checkCursor >= all.Count) _checkCursor = 0;
+                    for (int i = 0; i < take; i++) keys.Add(all[(_checkCursor + i) % all.Count]);
+                    _checkCursor = all.Count == 0 ? 0 : (_checkCursor + take) % all.Count;
+                }
+                if (!TreasuryVaultFiles.PersistLocked(_vaults, keys, MetaJsonLocked(), out string error, out List<string> wrote))
+                {
+                    _vaults.Retouch(keys);
+                    Diagnostics.ServerLog.Warn($"Treasury: the periodic check could not save - {error}.");
+                    return 0;
+                }
+                if (wrote.Count > 0)
+                    Diagnostics.ServerLog.Warn($"Treasury: the periodic check saved {wrote.Count} vault(s) whose latest change was in memory only: {string.Join(", ", wrote)}.");
+                ReleaseLinesLocked(_lineSeq);
+                return wrote.Count;
+            }
+        }
+
+        internal static void SeedSavedForTest(string username, string blob, int copies, bool pending)
+        {
+            string ownerKey = ResolveOwnerKeyFor(username);
+            lock (_lock)
+            {
+                TreasurySnapshot v = GetOrCreateLocked(ownerKey, false);
+                var stacks = new List<Items.KmhThingPayload>();
+                for (int i = 0; i < copies; i++) stacks.Add(new Items.KmhThingPayload { DefName = "Steel", ScribeXml = blob, StackCount = 1 });
+                if (pending) v.PendingDeposits.Add(new Dto.PendingDeposit { TxnId = "selftest-saved", Payloads = stacks });
+                else v.ItemPayloads.AddRange(stacks);
+            }
+        }
+
         // In memory only: filling a vault to its key cap through real deposits is thousands of durable commits.
         internal static void SeedItemKeysForTest(string username, int count)
         {
@@ -1220,7 +1324,7 @@ namespace KMHServerAddon.Features.Treasury
         {
             string ownerKey = ResolveOwnerKeyFor(username);
             lock (_lock)
-                return _vaults.TryGetValue(ownerKey, out TreasurySnapshot v) && v.Items.Count >= MaxItemKeysPerVault
+                return _vaults.TryPeek(ownerKey, out TreasurySnapshot v) && v.Items.Count >= MaxItemKeysPerVault
                     && !v.Items.ContainsKey(itemKey ?? "");
         }
 
@@ -1232,7 +1336,7 @@ namespace KMHServerAddon.Features.Treasury
             string ownerKey = ResolveOwnerKeyFor(username);
             lock (_lock)
             {
-                if (!_vaults.TryGetValue(ownerKey, out TreasurySnapshot v) || v.PendingDeposits == null) return 0;
+                if (!_vaults.TryPeek(ownerKey, out TreasurySnapshot v) || v.PendingDeposits == null) return 0;
                 int n = 0;
                 foreach (Dto.PendingDeposit d in v.PendingDeposits)
                     if (d.State == Dto.PendingDeposit.StatePending) n++;
@@ -1261,7 +1365,7 @@ namespace KMHServerAddon.Features.Treasury
             lock (_lock)
             {
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
-                TreasurySnapshot v = GetOrCreateLocked(ownerKey, !ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase));
+                TreasurySnapshot v = GetOrCreateLocked(ownerKey, isGuildOwned: false);
                 if (IsKnownTxnLocked(v, d.TxnId)) return false;
                 d.Username        = username;
                 d.State           = Dto.PendingDeposit.StatePending;
@@ -1291,7 +1395,7 @@ namespace KMHServerAddon.Features.Treasury
                 if (expectedIdentity != null && !string.Equals(identity, expectedIdentity, StringComparison.Ordinal))
                 { reason = "Your guild changed while that was processing - nothing was taken."; return false; }
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
-                TreasurySnapshot v = GetOrCreateLocked(ownerKey, !ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase));
+                TreasurySnapshot v = GetOrCreateLocked(ownerKey, isGuildOwned: false);
                 if (IsKnownTxnLocked(v, txnId)) { reason = "That donation was already received."; return false; }
                 if (v.SilverBalance < amount)
                 { reason = "You don't have that much silver in your personal vault."; return false; }
@@ -1320,7 +1424,7 @@ namespace KMHServerAddon.Features.Treasury
             if (string.IsNullOrEmpty(guildName) || IsPersonalKey(guildName)) return 0;
             long total = 0;
             lock (_lock)
-                foreach (TreasurySnapshot v in _vaults.Values)
+                foreach (TreasurySnapshot v in _vaults.ReadOnlyValues)
                     if (v?.PendingDeposits != null)
                         foreach (Dto.PendingDeposit d in v.PendingDeposits)
                             if (d.State == Dto.PendingDeposit.StatePending
@@ -1373,10 +1477,21 @@ namespace KMHServerAddon.Features.Treasury
             lock (_lock) _vaults[key] = new TreasurySnapshot { OwnerKey = key, IsGuildOwned = true, SilverBalance = silver, Items = NormalizeItemKeys(null) };
         }
 
+        // Every stuff and quality of a def in a personal vault: how the self-tests count goods.
+        internal static int UnitsOfForTest(string owner, string def)
+        {
+            int n = 0;
+            TreasurySnapshot s = GetSnapshotFor(owner);
+            if (s?.Items != null)
+                foreach (KeyValuePair<string, int> kv in s.Items)
+                    if (Util.ItemKey.Matches(kv.Key, def, "", 0)) n += kv.Value;
+            return n;
+        }
+
         internal static int GuildItemForTest(string guild, string def)
         {
             lock (_lock)
-                return _vaults.TryGetValue(guild ?? "", out TreasurySnapshot v) && v?.Items != null
+                return _vaults.TryPeek(guild ?? "", out TreasurySnapshot v) && v?.Items != null
                     && v.Items.TryGetValue(def, out int n) ? n : 0;
         }
 
@@ -1394,14 +1509,14 @@ namespace KMHServerAddon.Features.Treasury
         {
             List<string> candidates = new List<string>();
             lock (_lock)
-                foreach (KeyValuePair<string, TreasurySnapshot> kv in _vaults)
+                foreach (KeyValuePair<string, TreasurySnapshot> kv in _vaults.ReadOnlyPairs)
                     if (IsUnusedVault(kv.Value)) candidates.Add(kv.Key);
 
             int removed = 0;
             foreach (string k in candidates) if (TryRemoveEmptyVault(k)) removed++;
             if (removed > 0)
             {
-                SaveToDisk();
+                Persist(all: false);
                 Diagnostics.ServerLog.Info($"Treasury: removed {removed} vault(s) that were created but never used.");
             }
             return removed;
@@ -1449,6 +1564,14 @@ namespace KMHServerAddon.Features.Treasury
             }
         }
 
+        // Pending, or committed within the marker window: what a held deposit's landing is judged by.
+        internal static bool KnowsTxn(string username, string txnId)
+        {
+            if (string.IsNullOrEmpty(username) || !IsClientTxnId(txnId)) return false;
+            string ownerKey = ResolveOwnerKeyFor(username);
+            lock (_lock) return _vaults.TryPeek(ownerKey, out TreasurySnapshot v) && IsKnownTxnLocked(v, txnId);
+        }
+
         private static bool IsKnownTxnLocked(TreasurySnapshot v, string txnId)
         {
             foreach (Dto.PendingDeposit p in v.PendingDeposits)
@@ -1463,6 +1586,7 @@ namespace KMHServerAddon.Features.Treasury
             => incoming > 0 && seen > 0 && incoming < seen;
 
         // Detection only. The watermark is the colony ledger's, or player-wide when the client sends no ledger id.
+        // Raised in memory; the handler saves it once the report's commits are done (PersistSaveGeneration).
         public static long NoteSaveGeneration(string username, long generation, string ledgerId = "")
         {
             if (string.IsNullOrEmpty(username) || generation <= 0) return 0;
@@ -1498,9 +1622,25 @@ namespace KMHServerAddon.Features.Treasury
 
         internal const int MaxLedgersPerVault = 32;
 
+        // A commit after the mark rose already wrote it; with none this does, so a restart still knows the newest save.
+        // Only vaults that differ from disk are written, so a report that changed nothing writes nothing.
+        public static bool PersistSaveGeneration() => Persist(all: false);
+
+        internal static long LedgerGenerationForTest(string username, string ledgerId)
+        {
+            lock (_lock) return _vaults.TryPeek(ResolveOwnerKeyFor(username), out TreasurySnapshot v) && v.LedgerGenerations != null
+                && v.LedgerGenerations.TryGetValue(ledgerId, out long g) ? g : 0;
+        }
+
         internal static int LedgerCountForTest(string username)
         {
-            lock (_lock) return _vaults.TryGetValue(ResolveOwnerKeyFor(username), out TreasurySnapshot v) ? v.LedgerGenerations?.Count ?? 0 : 0;
+            lock (_lock) return _vaults.TryPeek(ResolveOwnerKeyFor(username), out TreasurySnapshot v) ? v.LedgerGenerations?.Count ?? 0 : 0;
+        }
+
+        internal static int CommittedCountForTest(string username)
+        {
+            lock (_lock) return _vaults.TryPeek(ResolveOwnerKeyFor(username), out TreasurySnapshot v)
+                ? (v.CommittedDeposits?.Count ?? 0) + (v.RecentCommittedTxns?.Count ?? 0) : 0;
         }
 
         // A client's colony ledger id, or "" when absent or not the 32-hex form the client mints.
@@ -1515,7 +1655,7 @@ namespace KMHServerAddon.Features.Treasury
         {
             if (string.IsNullOrEmpty(username)) return 0;
             string key = ResolveOwnerKeyFor(username);
-            lock (_lock) { return _vaults.TryGetValue(key, out TreasurySnapshot v) ? v.LastSaveGeneration : 0; }
+            lock (_lock) { return _vaults.TryPeek(key, out TreasurySnapshot v) ? v.LastSaveGeneration : 0; }
         }
 
         // Idempotent: unknown or already-committed ids are ignored. ledgerId and generation name the save that holds them.
@@ -1530,8 +1670,9 @@ namespace KMHServerAddon.Features.Treasury
             List<string> fees = null;
             lock (_lock)
             {
+                // Nothing is pending without a vault; creating one left an empty row for every player who reports a save.
+                if (!_vaults.TryGetValue(ownerKey, out TreasurySnapshot v)) return 0;
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
-                TreasurySnapshot v = GetOrCreateLocked(ownerKey, !ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase));
                 Dictionary<string, TreasurySnapshot> guildsBefore = GuildRollbackPointsLocked(v, d => want.Contains(d.TxnId));
                 foreach (Dto.PendingDeposit d in new List<Dto.PendingDeposit>(v.PendingDeposits))
                 {
@@ -1579,8 +1720,9 @@ namespace KMHServerAddon.Features.Treasury
             List<Dto.PendingDeposit> donations = null;
             lock (_lock)
             {
+                // Every client reconciles once per session, so creating a vault here gave every newcomer an empty row.
+                if (!_vaults.TryGetValue(ownerKey, out TreasurySnapshot v)) return (0, 0);
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
-                TreasurySnapshot v = GetOrCreateLocked(ownerKey, !ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase));
                 Dictionary<string, TreasurySnapshot> guildsBefore = GuildRollbackPointsLocked(v,
                     d => ReconcileVerdictFor(d.TxnId, d.CreatedUtcTicks, have, keep, cutoff) == ReconcileVerdict.Commit);
                 foreach (Dto.PendingDeposit d in new List<Dto.PendingDeposit>(v.PendingDeposits))
@@ -1620,14 +1762,20 @@ namespace KMHServerAddon.Features.Treasury
             return createdTicks < cutoffTicks ? ReconcileVerdict.Revert : ReconcileVerdict.Keep;
         }
 
+        // Age alone destroys deposits whose goods an offline owner already saved out; their next reconcile decides instead.
+        internal const int AbandonedPendingDays = 30;
+        // Not configurable: the retired Treasury.PendingTimeoutMinutes could only shorten it.
+        internal static int StalePendingMinutes() => AbandonedPendingDays * 24 * 60;
+
         public static int SweepStalePendingDeposits(int timeoutMinutes, Func<string, bool> isOwnerOnline = null)
         {
             if (timeoutMinutes <= 0) return 0;
             long cutoff = DateTime.UtcNow.Ticks - TimeSpan.FromMinutes(timeoutMinutes).Ticks;
             int reverted = 0;
+            var changed = new List<string>();
             lock (_lock)
             {
-                foreach (KeyValuePair<string, TreasurySnapshot> kv in _vaults)
+                foreach (KeyValuePair<string, TreasurySnapshot> kv in _vaults.ReadOnlyPairs)
                 {
                     TreasurySnapshot v = kv.Value;
                     if (v?.PendingDeposits == null || v.PendingDeposits.Count == 0) continue;
@@ -1639,12 +1787,14 @@ namespace KMHServerAddon.Features.Treasury
                         if (isOwnerOnline != null && isOwnerOnline(d.Username)) continue;
                         RevertPendingLocked(v, d);
                         reverted++;
+                        changed.Add(kv.Key);
                         Diagnostics.ServerLog.Warn($"Treasury: expired pending deposit {d.TxnId} for {d.Username} " +
                             $"({DescribePending(d)}) after {timeoutMinutes}m unconfirmed - reverted (never became spendable).");
                     }
                 }
+                _vaults.Retouch(changed);
             }
-            if (reverted > 0) SaveToDisk();
+            if (reverted > 0) Persist(all: false);
             return reverted;
         }
 
@@ -1667,19 +1817,22 @@ namespace KMHServerAddon.Features.Treasury
         {
             if (string.IsNullOrEmpty(guildName)) return 0;
             int reverted = 0;
+            var changed = new List<string>();
             lock (_lock)
             {
-                foreach (TreasurySnapshot v in _vaults.Values)
+                foreach (KeyValuePair<string, TreasurySnapshot> kv in _vaults.ReadOnlyPairs)
                 {
+                    TreasurySnapshot v = kv.Value;
                     if (v?.PendingDeposits == null) continue;
                     foreach (Dto.PendingDeposit d in new List<Dto.PendingDeposit>(v.PendingDeposits))
                         if (d.State == Dto.PendingDeposit.StatePending && d.Kind == Dto.PendingDeposit.KindGuildDonate
                             && string.Equals(d.GuildName, guildName, StringComparison.OrdinalIgnoreCase)
                             && !(!string.IsNullOrEmpty(d.GuildIdentity) && Guilds.GuildIdentity.IsLive(d.GuildName, d.GuildIdentity)))
-                        { RevertPendingLocked(v, d); reverted++; }
+                        { RevertPendingLocked(v, d); reverted++; changed.Add(kv.Key); }
                 }
+                _vaults.Retouch(changed);
             }
-            if (reverted > 0) SaveToDisk();
+            if (reverted > 0) Persist(all: false);
             return reverted;
         }
 
@@ -1734,14 +1887,7 @@ namespace KMHServerAddon.Features.Treasury
                     RecordTransactionLocked(v, d.Username, TreasuryTransaction.KindDeposit, d.Qty, d.ItemDefName, d.Note);
                     break;
                 case Dto.PendingDeposit.KindPayload:
-                    if (d.Payloads != null)
-                        foreach (Items.KmhThingPayload p in d.Payloads)
-                        {
-                            if (p == null || !Items.KmhItemSafety.ValidatePayload(p)) continue;
-                            AddPayloadLocked(v, p);
-                            RecordTransactionLocked(v, d.Username, TreasuryTransaction.KindDeposit, p.StackCount,
-                                Items.KmhItemSafety.DescribeStateForLedger(p), d.Note);
-                        }
+                    AddGoodsLocked(v, d.Username, null, d.Payloads, "pending commit", d.Note);
                     break;
             }
             v.PendingDeposits.Remove(d);
@@ -1754,7 +1900,7 @@ namespace KMHServerAddon.Features.Treasury
             rec.LedgerId = ledgerId ?? "";
             rec.ConfirmedGeneration = Math.Max(0, generation);
             v.CommittedDeposits.Add(rec);
-            while (v.CommittedDeposits.Count > MaxRecentCommittedTxns) v.CommittedDeposits.RemoveAt(0);
+            if (v.CommittedDeposits.Count > MaxRecentCommittedTxns) v.CommittedDeposits.RemoveRange(0, v.CommittedDeposits.Count - MaxRecentCommittedTxns);
         }
 
         // Guild donations are reported rather than reversed, because other members may already have spent them.
@@ -1835,7 +1981,13 @@ namespace KMHServerAddon.Features.Treasury
             return true;
         }
 
-        // Returns a note when part was already spent; the balance is never driven negative. Caller holds _lock.
+        // What an item is, as a committed record still knows it once its blob is stripped.
+        private static bool SameItem(Items.KmhThingPayload a, Items.KmhThingPayload b)
+            => string.Equals(a.DefName, b.DefName, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(a.StuffDefName ?? "", b.StuffDefName ?? "", StringComparison.OrdinalIgnoreCase)
+            && a.Quality == b.Quality;
+
+        // Returns a note when part was already spent or held; the balance is never driven negative. Caller holds _lock.
         private static string ReverseCommittedLocked(TreasurySnapshot v, Dto.PendingDeposit c)
         {
             switch (c.Kind)
@@ -1864,16 +2016,20 @@ namespace KMHServerAddon.Features.Treasury
                 }
                 case Dto.PendingDeposit.KindPayload:
                 {
-                    int wanted = 0; foreach (Items.KmhThingPayload p in c.Payloads ?? new List<Items.KmhThingPayload>()) wanted += p?.StackCount ?? 0;
-                    int took = 0;
-                    foreach (Items.KmhThingPayload want in c.Payloads ?? new List<Items.KmhThingPayload>())
+                    List<Items.KmhThingPayload> wants = c.Payloads ?? new List<Items.KmhThingPayload>();
+                    int wanted = 0; foreach (Items.KmhThingPayload p in wants) wanted += p?.StackCount ?? 0;
+                    int took = 0, kept = 0;
+                    var holds = new List<long>();
+                    for (int leg = 0; leg < wants.Count; leg++)
                     {
+                        Items.KmhThingPayload want = wants[leg];
                         if (want == null) continue;
                         int need = want.StackCount;
+                        // The deposited instance by fingerprint AND what it is, so a borrowed fingerprint never names another item.
                         foreach (Items.KmhThingPayload held in new List<Items.KmhThingPayload>(v.ItemPayloads))
                         {
                             if (need <= 0) break;
-                            if (!string.Equals(held.Fingerprint, want.Fingerprint, StringComparison.Ordinal)) continue;
+                            if (!string.Equals(held.Fingerprint, want.Fingerprint, StringComparison.Ordinal) || !SameItem(held, want)) continue;
                             switch (Items.KmhItemService.PlanTake(held.StackCount, need, Items.KmhPayloadEscrow.IsSplittable(held)))
                             {
                                 case Items.KmhItemService.TakeKind.Whole:
@@ -1882,11 +2038,31 @@ namespace KMHServerAddon.Features.Treasury
                                     took += need; held.StackCount -= need; need = 0; break;
                             }
                         }
+                        if (need <= 0 || !want.Mergeable) continue;
+                        // Merged into a stack that kept its own fingerprint: which units were these is unknowable, so they go to
+                        // a hold an admin settles - out of the vault (never kept twice), not destroyed. Held first, keyed, so a
+                        // re-run after a crash finds the same hold; nothing is taken against a hold the disk refused.
+                        int stack = 0;
+                        foreach (Items.KmhThingPayload held in new List<Items.KmhThingPayload>(v.ItemPayloads))
+                        {
+                            if (need <= 0) break;
+                            if (!Items.KmhItemSafety.SameFungibleKind(held, want)) continue;
+                            int units = Math.Min(need, held.StackCount);
+                            long id = Recovery.RecoveryStore.HoldItemOnce(c.Username, Clone(held, units), $"reversal:{v.OwnerKey}:{c.TxnId}:{leg}:{stack++}",
+                                "deposit reversed after an older save was loaded, but it had merged into a stack - held for an admin to settle");
+                            if (id <= 0) break;
+                            if (units >= held.StackCount) v.ItemPayloads.Remove(held); else held.StackCount -= units;
+                            need -= units; kept += units; holds.Add(id);
+                        }
                     }
                     if (took > 0)
                         RecordTransactionLocked(v, c.Username, TreasuryTransaction.KindWithdraw, took, c.ItemDefName,
                             $"deposit {c.TxnId} reversed - client loaded an older save");
-                    return took < wanted ? $" - only {took} of {wanted} unit(s) recovered, rest already withdrawn" : "";
+                    string heldNote = holds.Count == 0 ? "" : $" - {kept} merged unit(s) held as recovery #{string.Join(", #", holds)} for an admin";
+                    if (kept > 0)
+                        RecordTransactionLocked(v, c.Username, TreasuryTransaction.KindWithdraw, kept, c.ItemDefName, $"deposit {c.TxnId} reversed{heldNote}");
+                    int missing = wanted - took - kept;
+                    return heldNote + (missing > 0 ? $" - {missing} of {wanted} unit(s) not found, already withdrawn" : "");
                 }
             }
             return "";
@@ -1905,60 +2081,14 @@ namespace KMHServerAddon.Features.Treasury
             }
         }
 
-        public static (int count, long silver, long itemUnits) PendingSummaryFor(string username)
-        {
-            string ownerKey = ResolveOwnerKeyFor(username);
-            lock (_lock)
-            {
-                if (!_vaults.TryGetValue(ownerKey, out TreasurySnapshot v) || v.PendingDeposits == null) return (0, 0, 0);
-                long silver = 0, units = 0;
-                foreach (Dto.PendingDeposit d in v.PendingDeposits)
-                {
-                    if (d.State != Dto.PendingDeposit.StatePending) continue;
-                    silver += d.Silver;
-                    units  += d.Qty;
-                }
-                return (v.PendingDeposits.Count, silver, units);
-            }
-        }
-
-        // Lowest qualifying quality goes first so a claimer keeps their best gear, and it takes the full qty or nothing.
-        public static bool TryWithdrawMatching(string username, string targetDefName, int requiredQualityIndex,
-                                               int qty, string note, out List<KeyValuePair<string, int>> consumed,
-                                               string requiredStuff = "")
-        {
-            consumed = new List<KeyValuePair<string, int>>();
-            if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(targetDefName) || qty <= 0) return false;
-            string ownerKey = ResolveOwnerKeyFor(username);
-            lock (_lock)
-            {
-                TreasurySnapshot before = RollbackPointLocked(ownerKey);
-                TreasurySnapshot v = GetOrCreateLocked(ownerKey, ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase) == false);
-
-                List<KeyValuePair<string, int>> plan = PlanMatchingLocked(v, targetDefName, requiredQualityIndex, qty, requiredStuff);
-                if (plan == null) return false;
-                foreach (KeyValuePair<string, int> kv in plan)
-                {
-                    int next = v.Items[kv.Key] - kv.Value;
-                    if (next <= 0) v.Items.Remove(kv.Key);
-                    else           v.Items[kv.Key] = next;
-                    RecordTransactionLocked(v, username, TreasuryTransaction.KindWithdraw, kv.Value, kv.Key, note);
-                    consumed.Add(kv);
-                }
-                if (!CommitLocked(ownerKey, before)) { consumed.Clear(); return false; }
-            }
-            RaiseChanged(ownerKey, note);
-            return true;
-        }
-
-        // The stacks TryWithdrawMatching would take, lowest quality first, without taking them; null when short.
+        // The stacks a matching take would use, lowest quality first so a claimer keeps their best gear; null when short.
         public static List<KeyValuePair<string, int>> PlanMatching(string username, string targetDefName,
                                                                    int requiredQualityIndex, int qty, string requiredStuff = "")
         {
             if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(targetDefName) || qty <= 0) return null;
             string ownerKey = ResolveOwnerKeyFor(username);
             lock (_lock)
-                return _vaults.TryGetValue(ownerKey, out TreasurySnapshot v)
+                return _vaults.TryPeek(ownerKey, out TreasurySnapshot v)
                      ? PlanMatchingLocked(v, targetDefName, requiredQualityIndex, qty, requiredStuff) : null;
         }
 
@@ -2007,7 +2137,7 @@ namespace KMHServerAddon.Features.Treasury
             lock (_lock)
             {
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
-                TreasurySnapshot v = GetOrCreateLocked(ownerKey, !ownerKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase));
+                TreasurySnapshot v = GetOrCreateLocked(ownerKey, isGuildOwned: false);
                 if (IsAppliedMarkerLocked(v, marker)) return true;
                 if (silver > 0 && v.SilverBalance < silver) return false;
                 // The vault's own comparer: "Steel" and "sTEEL" are one stack, so they must be one need, or each passes the check alone.
@@ -2053,10 +2183,8 @@ namespace KMHServerAddon.Features.Treasury
                 ItemDefName = itemDefName ?? "",
                 Note        = note ?? "",
             });
-            while (v.RecentTransactions.Count > MaxTransactionLogEntries)
-            {
-                v.RecentTransactions.RemoveAt(0);
-            }
+            if (v.RecentTransactions.Count > MaxTransactionLogEntries)
+                v.RecentTransactions.RemoveRange(0, v.RecentTransactions.Count - MaxTransactionLogEntries);
 
             // Held for the save that carries the change: queued here, a refused commit's line reached the file anyway.
             _unsavedLines.Add(new UnsavedLine { Seq = ++_lineSeq, Utc = DateTime.UtcNow, Vault = v.OwnerKey, Actor = username,
@@ -2128,7 +2256,7 @@ namespace KMHServerAddon.Features.Treasury
         {
             int full = 0, partial = 0, legacy = 0;
             lock (_lock)
-                foreach (TreasurySnapshot v in _vaults.Values)
+                foreach (TreasurySnapshot v in _vaults.ReadOnlyValues)
                 {
                     if (v?.ItemPayloads == null) continue;
                     foreach (Items.KmhThingPayload p in v.ItemPayloads)
@@ -2144,34 +2272,225 @@ namespace KMHServerAddon.Features.Treasury
 
         public static void LoadFromDisk()
         {
-            if (JsonFileStore.TryLoad(KmhDataPaths.TreasuryFile, out PersistedState state) && state?.Vaults != null)
+            lock (_lock)
             {
-                lock (_lock)
+                bool legacy = System.IO.File.Exists(KmhDataPaths.TreasuryFile) && !TreasuryVaultFiles.IsDowngradeGuard(KmhDataPaths.TreasuryFile);
+                bool store = TreasuryVaultFiles.StoreExists || System.IO.File.Exists(KmhDataPaths.TreasuryJournalFile);
+                if (!store && !legacy) { TreasuryVaultFiles.PlaceDowngradeGuard(); return; }
+                _writesBlocked = null;
+                if (!store) { if (!MigrateFromLegacyLocked()) return; }
+                else
                 {
-                    _vaults.Clear();
-                    _handOvers.Clear();
-                    _owedFees.Clear();
-                    _feeReturns.Clear();
-                    _unsavedLines.Clear();
-                    if (state.HandOvers != null) foreach (KeyValuePair<string, long> kv in state.HandOvers) _handOvers[kv.Key] = kv.Value;
-                    if (state.OwedFees != null)
-                        foreach (KeyValuePair<string, OwedFee> kv in state.OwedFees)
-                            if (!string.IsNullOrEmpty(kv.Key) && kv.Value != null && kv.Value.Amount > 0) _owedFees[kv.Key] = kv.Value;
-                    if (state.FeeReturns != null)
-                        foreach (KeyValuePair<string, OwedFee> kv in state.FeeReturns)
-                            if (!string.IsNullOrEmpty(kv.Key) && kv.Value != null && kv.Value.Amount > 0) _feeReturns[kv.Key] = kv.Value;
-                    foreach (TreasurySnapshot v in state.Vaults)
-                    {
-                        if (v == null || string.IsNullOrEmpty(v.OwnerKey)) continue;
-                        // Those flags are per-caller, so stored state must not carry them.
-                        v.CanDeposit  = false;
-                        v.CanWithdraw = false;
-                        v.Items       = NormalizeItemKeys(v.Items);   // JSON hands back an ordinal dictionary
-                        _vaults[v.OwnerKey] = v;
-                    }
+                    LoadStoreLocked();
+                    if (legacy) SettleLegacyBesideStoreLocked();
                 }
-                Diagnostics.ServerLog.Diag($"Treasury: loaded {state.Vaults.Count} vault(s) from disk");
-                WarnOnUnreconcilableDeposits();
+                TreasuryVaultFiles.PlaceDowngradeGuard();
+            }
+            WarnOnUnreconcilableDeposits();
+        }
+
+        private static void ClearLocked()
+        {
+            _vaults.Clear();
+            _handOvers.Clear();
+            _owedFees.Clear();
+            _feeReturns.Clear();
+            _unsavedLines.Clear();
+            _legacySha256 = "";
+            _migratedUtcTicks = 0;
+        }
+
+        private static void AdoptLocked(TreasurySnapshot v)
+        {
+            if (v == null || string.IsNullOrEmpty(v.OwnerKey)) return;
+            // Those flags are per-caller, so stored state must not carry them.
+            v.CanDeposit  = false;
+            v.CanWithdraw = false;
+            v.Items       = NormalizeItemKeys(v.Items);   // JSON hands back an ordinal dictionary
+            _vaults[v.OwnerKey] = v;
+        }
+
+        private static void AdoptFeesLocked(IDictionary<string, long> handOvers, IDictionary<string, OwedFee> owed, IDictionary<string, OwedFee> returns)
+        {
+            if (handOvers != null) foreach (KeyValuePair<string, long> kv in handOvers) _handOvers[kv.Key] = kv.Value;
+            if (owed != null)
+                foreach (KeyValuePair<string, OwedFee> kv in owed)
+                    if (!string.IsNullOrEmpty(kv.Key) && kv.Value != null && kv.Value.Amount > 0) _owedFees[kv.Key] = kv.Value;
+            if (returns != null)
+                foreach (KeyValuePair<string, OwedFee> kv in returns)
+                    if (!string.IsNullOrEmpty(kv.Key) && kv.Value != null && kv.Value.Amount > 0) _feeReturns[kv.Key] = kv.Value;
+        }
+
+        private static void LoadStoreLocked()
+        {
+            TreasuryVaultFiles.LoadResult r = TreasuryVaultFiles.LoadLocked();
+            ClearLocked();
+            if (!string.IsNullOrEmpty(r.MetaJson))
+            {
+                try
+                {
+                    TreasuryMeta m = JsonFileStore.FromJson<TreasuryMeta>(r.MetaJson);
+                    AdoptFeesLocked(m?.HandOvers, m?.OwedFees, m?.FeeReturns);
+                    _legacySha256 = m?.LegacySha256 ?? "";
+                    _migratedUtcTicks = m?.MigratedUtcTicks ?? 0;
+                }
+                catch (Exception ex)
+                {
+                    r.Problems.Add($"TreasuryMeta.json could not be read ({ex.Message})");
+                    JsonFileStore.NoteStoreDamage(KmhDataPaths.TreasuryMetaFile, $"it could not be read ({ex.Message})");
+                }
+            }
+            foreach (TreasurySnapshot v in r.Vaults) AdoptLocked(v);
+            _vaults.TakeTouched();
+            foreach (string p in r.Problems) Diagnostics.ServerLog.Error($"Treasury: {p} - restore it from KMH-Data-Backups.");
+            Diagnostics.ServerLog.Diag($"Treasury: loaded {r.Vaults.Count} vault(s) from the vault store");
+            // A vault left unread would be overwritten by a fresh one, and the hourly sweep would delete the gear it names.
+            if (r.Problems.Count > 0)
+                _writesBlocked = $"{r.Problems.Count} part(s) of the vault store could not be read this start ({r.Problems[0]})";
+            else if (!TreasuryVaultFiles.JournalOpen)
+            {
+                int gone = TreasuryVaultFiles.CollectGarbageLocked(_vaults, DateTime.UtcNow, int.MaxValue);
+                if (gone > 0) Diagnostics.ServerLog.Diag($"Treasury: removed {gone} saved item file(s) no vault names any more.");
+            }
+        }
+
+        private static bool MigrateFromLegacyLocked()
+        {
+            // Unread, it must still meet an empty store next start; a meta file written now would brand it foreign.
+            if (!JsonFileStore.TryLoad(KmhDataPaths.TreasuryFile, out PersistedState state))
+            {
+                _writesBlocked = "Treasury.json could not be read for its move to one file per vault";
+                return false;
+            }
+            if (state?.Vaults == null) return false;
+            ClearLocked();
+            TreasuryVaultFiles.ForgetWrittenLocked();
+            AdoptFeesLocked(state.HandOvers, state.OwedFees, state.FeeReturns);
+            foreach (TreasurySnapshot v in state.Vaults) AdoptLocked(v);
+            _legacySha256 = Sha256OfFile(KmhDataPaths.TreasuryFile) ?? "";
+            _migratedUtcTicks = DateTime.UtcNow.Ticks;
+            Diagnostics.ServerLog.Info($"Treasury: moving {_vaults.Count} vault(s) from Treasury.json to one file per vault...");
+            string error = null;
+            if (!TreasuryVaultFiles.PersistLocked(_vaults, null, MetaJsonLocked(), out error)
+                || !TreasuryVaultFiles.MatchesDisk(_vaults.ReadOnlyValues, out error))
+            {
+                // Without the meta file the next start migrates again from the untouched Treasury.json.
+                try { System.IO.File.Delete(KmhDataPaths.TreasuryMetaFile); } catch { }
+                _writesBlocked = $"the move from Treasury.json to one file per vault did not check out ({error})";
+                JsonFileStore.NoteStoreDamage(KmhDataPaths.TreasuryFile, _writesBlocked + " - Treasury.json is untouched");
+                Diagnostics.ServerLog.Error($"Treasury: {_writesBlocked}. Treasury.json is untouched and nothing is saved until this is fixed.");
+                return true;
+            }
+            _vaults.TakeTouched();
+            SetLegacyAsideLocked();
+            Diagnostics.ServerLog.Success($"Treasury: {_vaults.Count} vault(s) now live in one file each; Treasury.json was kept beside them as a backup.");
+            return true;
+        }
+
+        // Only the exact file migrated from is set aside; any other means an older build ran on this data.
+        private static void SettleLegacyBesideStoreLocked()
+        {
+            string sha = Sha256OfFile(KmhDataPaths.TreasuryFile);
+            if (sha != null && sha == _legacySha256) { SetLegacyAsideLocked(); return; }
+            string why = "a single-file Treasury.json sits beside the vault store, so an older build may have run on this data. "
+                       + "Adopt it with 'kmh treasury-store import-legacy confirm' at the console, or move it out of the Treasury folder";
+            JsonFileStore.NoteStoreDamage(KmhDataPaths.TreasuryFile, why);
+            Diagnostics.ServerLog.Error("Treasury: " + why + ".");
+        }
+
+        private static void SetLegacyAsideLocked()
+        {
+            string to = KmhDataPaths.TreasuryFile + ".v1-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss") + ".migrated";
+            try { System.IO.File.Move(KmhDataPaths.TreasuryFile, to); }
+            catch (Exception ex) { Diagnostics.ServerLog.Warn($"Treasury: could not set Treasury.json aside ({ex.Message}) - the next start does it."); }
+        }
+
+        private static string Sha256OfFile(string path)
+        {
+            try
+            {
+                using (var s = System.IO.File.OpenRead(path))
+                    return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(s)).ToLowerInvariant();
+            }
+            catch { return null; }
+        }
+
+        private static PersistedState LegacyState()
+        {
+            PersistedState state = new PersistedState();
+            lock (_lock)
+            {
+                state.Vaults = KmhDeepCopy.OfList(_vaults.ReadOnlyValues);
+                state.HandOvers = new Dictionary<string, long>(_handOvers, StringComparer.Ordinal);
+                foreach (KeyValuePair<string, OwedFee> kv in _owedFees) state.OwedFees[kv.Key] = kv.Value;
+                foreach (KeyValuePair<string, OwedFee> kv in _feeReturns) state.FeeReturns[kv.Key] = kv.Value;
+            }
+            return state;
+        }
+
+        internal static string LegacyJson() => JsonFileStore.ToJson(LegacyState());
+
+        // For a downgrade.
+        internal static bool ExportLegacy(out string path, out string error)
+        {
+            error = null;
+            path = System.IO.Path.Combine(KmhDataPaths.TreasuryDir, "Treasury.legacy-export-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss") + ".json");
+            if (JsonFileStore.Save(path, LegacyState())) return true;
+            error = "the export could not be written";
+            return false;
+        }
+
+        // After a downgrade.
+        internal static bool ImportLegacy(out string message)
+        {
+            if (!System.IO.File.Exists(KmhDataPaths.TreasuryFile) || TreasuryVaultFiles.IsDowngradeGuard(KmhDataPaths.TreasuryFile))
+            { message = "There is no Treasury.json from an older build in the Treasury folder to adopt."; return false; }
+            lock (_lock)
+            {
+                // An older build refused on this data still saves its empty treasury; adopting that would empty every vault.
+                if (_vaults.Count > 0 && LegacyHoldsNoVaults())
+                {
+                    message = $"Treasury.json holds no vaults, so adopting it would empty all {_vaults.Count}. It is what an older build "
+                            + "that was refused on this data saved: move it out of the Treasury folder, delete DAMAGED.txt and restart.";
+                    return false;
+                }
+                string aside = KmhDataPaths.TreasuryDir + ".store-before-import-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+                try
+                {
+                    System.IO.Directory.CreateDirectory(aside);
+                    foreach (string p in new[] { KmhDataPaths.TreasuryMetaFile, KmhDataPaths.TreasuryJournalFile })
+                        if (System.IO.File.Exists(p)) System.IO.File.Move(p, System.IO.Path.Combine(aside, System.IO.Path.GetFileName(p)));
+                    if (System.IO.Directory.Exists(KmhDataPaths.TreasuryVaultDir))
+                        System.IO.Directory.Move(KmhDataPaths.TreasuryVaultDir, System.IO.Path.Combine(aside, "Vaults"));
+                    // Copied, not moved: the live index still names them, and cleanup would delete the set-aside store's saved gear.
+                    CopyTree(KmhDataPaths.TreasuryBlobDir, System.IO.Path.Combine(aside, "Blobs"));
+                }
+                catch (Exception ex) { message = $"The current vault store could not be set aside ({ex.Message}) - nothing changed."; return false; }
+                _writesBlocked = null;
+                if (!MigrateFromLegacyLocked() || _writesBlocked != null)
+                {
+                    message = $"Treasury.json could not be adopted ({_writesBlocked ?? "it did not load"}); the previous store is in {aside}.";
+                    return false;
+                }
+                message = $"Adopted Treasury.json ({_vaults.Count} vault(s)); the previous store is in {aside}.";
+            }
+            return true;
+        }
+
+        private static bool LegacyHoldsNoVaults()
+        {
+            try { return !(Newtonsoft.Json.Linq.JObject.Parse(System.IO.File.ReadAllText(KmhDataPaths.TreasuryFile))["Vaults"] is Newtonsoft.Json.Linq.JArray v && v.Count > 0); }
+            catch (Exception) { return false; }
+        }
+
+        private static void CopyTree(string from, string to)
+        {
+            if (!System.IO.Directory.Exists(from)) return;
+            foreach (string file in System.IO.Directory.GetFiles(from, "*", System.IO.SearchOption.AllDirectories))
+            {
+                string target = System.IO.Path.Combine(to, System.IO.Path.GetRelativePath(from, file));
+                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(target));
+                System.IO.File.Copy(file, target, overwrite: false);
             }
         }
 
@@ -2180,7 +2499,7 @@ namespace KMHServerAddon.Features.Treasury
         {
             List<string> stuck = new List<string>();
             lock (_lock)
-                foreach (TreasurySnapshot v in _vaults.Values)
+                foreach (TreasurySnapshot v in _vaults.ReadOnlyValues)
                     foreach (Dto.PendingDeposit d in v.PendingDeposits)
                         if (d != null && !string.Equals(d.State, Dto.PendingDeposit.StatePending, StringComparison.OrdinalIgnoreCase))
                             stuck.Add($"{d.TxnId} ({v.OwnerKey}, state '{d.State}')");
@@ -2195,7 +2514,7 @@ namespace KMHServerAddon.Features.Treasury
         {
             long total = 0;
             lock (_lock)
-                foreach (TreasurySnapshot v in _vaults.Values)
+                foreach (TreasurySnapshot v in _vaults.ReadOnlyValues)
                     if (v != null && v.SilverBalance > 0) total += v.SilverBalance;
             return total;
         }
@@ -2204,7 +2523,7 @@ namespace KMHServerAddon.Features.Treasury
         {
             List<(string, long, bool)> all = new List<(string, long, bool)>();
             lock (_lock)
-                foreach (KeyValuePair<string, TreasurySnapshot> kv in _vaults)
+                foreach (KeyValuePair<string, TreasurySnapshot> kv in _vaults.ReadOnlyPairs)
                     all.Add((kv.Key, kv.Value.SilverBalance, kv.Value.IsGuildOwned));
             all.Sort((a, b) => b.Item2.CompareTo(a.Item2));
             if (n > 0 && all.Count > n) all = all.GetRange(0, n);
@@ -2234,6 +2553,22 @@ namespace KMHServerAddon.Features.Treasury
             return had;
         }
 
+        // Every kind of value one vault holds, into another. Payloads move apart from Items, or gear with state would be lost.
+        private static void MergeVaultIntoLocked(TreasurySnapshot into, TreasurySnapshot from, string why)
+        {
+            into.SilverBalance    = AddSilver(into, from.SilverBalance, why);
+            into.LifetimeSilverIn += from.SilverBalance;
+            if (from.Items != null)
+                foreach (KeyValuePair<string, int> kv in from.Items)
+                {
+                    into.Items.TryGetValue(kv.Key, out int cur);
+                    into.Items[kv.Key] = AddQty(into, cur, kv.Value, kv.Key, why);
+                }
+            if (from.ItemPayloads != null)
+                foreach (Items.KmhThingPayload p in from.ItemPayloads)
+                    if (p != null) AddPayloadLocked(into, p);
+        }
+
         // Removes the guild vault too, so re-creating the guild name cannot resurrect it.
         public static long MoveGuildVaultToPersonal(string guildName, string toUsername)
         {
@@ -2248,18 +2583,7 @@ namespace KMHServerAddon.Features.Treasury
                 if (moved > 0 || (gv.Items != null && gv.Items.Count > 0) || hasPayloads)
                 {
                     TreasurySnapshot pv = GetOrCreateLocked(PersonalKeyFor(toUsername), isGuildOwned: false);
-                    pv.SilverBalance    = AddSilver(pv, gv.SilverBalance, "guild vault transfer");
-                    pv.LifetimeSilverIn += gv.SilverBalance;
-                    if (gv.Items != null)
-                        foreach (KeyValuePair<string, int> kv in gv.Items)
-                        {
-                            pv.Items.TryGetValue(kv.Key, out int cur);
-                            pv.Items[kv.Key] = AddQty(pv, cur, kv.Value, kv.Key, "guild vault transfer");
-                        }
-                    // Payloads move separately from Items, or gear with state would be lost on disband.
-                    if (hasPayloads)
-                        foreach (Items.KmhThingPayload p in gv.ItemPayloads)
-                            if (p != null) AddPayloadLocked(pv, p);
+                    MergeVaultIntoLocked(pv, gv, "guild vault transfer");
                     RecordTransactionLocked(pv, toUsername, TreasuryTransaction.KindDeposit,
                         moved, "", $"guild '{guildName}' vault returned on disband");
                 }
@@ -2271,8 +2595,7 @@ namespace KMHServerAddon.Features.Treasury
                 Maintenance.KmhMaintenanceGate.SetPersistenceDegraded(true);
             }
             if (moved > 0)
-                Extensibility.KmhEventBus.Instance.RaiseTreasuryChanged(new KMH.Sdk.Server.Events.TreasuryChangedEvent
-                { OwnerKey = PersonalKeyFor(toUsername), IsGuildOwned = false, Reason = "guild disband refund" });
+                RaiseChanged(PersonalKeyFor(toUsername), "guild disband refund");
             return moved;
         }
 
@@ -2319,7 +2642,7 @@ namespace KMHServerAddon.Features.Treasury
         {
             var outp = new List<(string, long, int, int)>();
             lock (_lock)
-                foreach (KeyValuePair<string, TreasurySnapshot> kv in _vaults)
+                foreach (KeyValuePair<string, TreasurySnapshot> kv in _vaults.ReadOnlyPairs)
                 {
                     if (kv.Value == null || IsPersonalKey(kv.Key)) continue;
                     if (!kv.Key.StartsWith(OrphanVaultPrefix, StringComparison.Ordinal) && Guilds.GuildIdentity.IsLive(kv.Key)) continue;
@@ -2339,20 +2662,10 @@ namespace KMHServerAddon.Features.Treasury
                 if (!key.StartsWith(OrphanVaultPrefix, StringComparison.Ordinal) && Guilds.GuildIdentity.IsLive(key))
                 { message = $"'{key}' belongs to a live guild - it is not orphaned."; return false; }
                 TreasurySnapshot before = RollbackPointLocked(PersonalKeyFor(toUsername));
-                var others = new Dictionary<string, TreasurySnapshot> { { key, JsonFileStore.FromJson<TreasurySnapshot>(JsonFileStore.ToJson(gv)) } };
+                var others = new Dictionary<string, TreasurySnapshot> { { key, KmhDeepCopy.Of(gv) } };
                 _vaults.Remove(key);
                 TreasurySnapshot pv = GetOrCreateLocked(PersonalKeyFor(toUsername), isGuildOwned: false);
-                pv.SilverBalance    = AddSilver(pv, gv.SilverBalance, "orphan vault release");
-                pv.LifetimeSilverIn += gv.SilverBalance;
-                if (gv.Items != null)
-                    foreach (KeyValuePair<string, int> kv in gv.Items)
-                    {
-                        pv.Items.TryGetValue(kv.Key, out int cur);
-                        pv.Items[kv.Key] = AddQty(pv, cur, kv.Value, kv.Key, "orphan vault release");
-                    }
-                if (gv.ItemPayloads != null)
-                    foreach (Items.KmhThingPayload p in gv.ItemPayloads)
-                        if (p != null) AddPayloadLocked(pv, p);
+                MergeVaultIntoLocked(pv, gv, "orphan vault release");
                 RecordTransactionLocked(pv, toUsername, TreasuryTransaction.KindDeposit, gv.SilverBalance, "", $"orphaned vault '{key}' released by {actor}");
                 if (!CommitLocked(PersonalKeyFor(toUsername), before, others)) { message = "The server could not save that - nothing moved."; return false; }
                 message = $"Released '{key}' ({gv.SilverBalance}s, {gv.Items?.Count ?? 0} item kind(s), {gv.ItemPayloads?.Count ?? 0} payload(s)) to {toUsername} - by {actor}.";
@@ -2362,27 +2675,62 @@ namespace KMHServerAddon.Features.Treasury
         }
 
         // False means in memory only; every value path treats that as a refusal, not a move a restart would undo.
-        public static bool SaveToDisk()
+        public static bool SaveToDisk() => Persist(all: true);
+
+        // For per-request paths: what they changed was reached through the table or is the meta file, so comparing every
+        // vault (serialise and hash each) under the lock bought nothing; the periodic check still sweeps the rest.
+        private static bool SaveTouched() => Persist(all: false);
+
+        // Set when a migration failed its read-back: nothing may be written over a store that is not provably whole.
+        private static string _writesBlocked;
+
+        // Only vaults that differ from disk are written, so a commit costs what it touched, not every treasury.
+        private static bool Persist(bool all)
         {
-            PersistedState state = new PersistedState();
-            long seq, upTo;
             lock (_lock)
             {
-                state.Vaults = KmhDeepCopy.OfList(_vaults.Values);
-                state.HandOvers = new Dictionary<string, long>(_handOvers, StringComparer.Ordinal);
-                foreach (KeyValuePair<string, OwedFee> kv in _owedFees)
-                    state.OwedFees[kv.Key] = new OwedFee { Payer = kv.Value.Payer, Amount = kv.Value.Amount, Note = kv.Value.Note };
-                foreach (KeyValuePair<string, OwedFee> kv in _feeReturns)
-                    state.FeeReturns[kv.Key] = new OwedFee { Payer = kv.Value.Payer, Amount = kv.Value.Amount, Note = kv.Value.Note };
-                seq = JsonFileStore.NextSequence(); // ticket under the lock = snapshot order, so an older save can't clobber a newer
-                upTo = _lineSeq;
+                List<string> keys = _vaults.TakeTouched();
+                if (_writesBlocked != null)
+                {
+                    _vaults.Retouch(keys);
+                    Diagnostics.ServerLog.Warn($"Treasury: not saved - {_writesBlocked}.");
+                    return false;
+                }
+                if (!TreasuryVaultFiles.PersistLocked(_vaults, all ? null : keys, MetaJsonLocked(), out string error))
+                {
+                    _vaults.Retouch(all ? null : keys);
+                    Diagnostics.ServerLog.Warn($"Treasury: not saved - {error}.");
+                    return false;
+                }
+                // The audit line lands with the balance it describes: on the flusher's 2 s beat, a kill in between kept
+                // the balance and lost the line.
+                ReleaseLinesLocked(_lineSeq);
             }
-            if (!JsonFileStore.Save(KmhDataPaths.TreasuryFile, state, seq)) return false;
-            // The audit line lands with the balance it describes: on the flusher's 2 s beat, a kill in between kept the
-            // balance and lost the line.
-            lock (_lock) ReleaseLinesLocked(upTo);
             Persistence.TransactionLedger.Flush();
             return true;
+        }
+
+        private sealed class TreasuryMeta
+        {
+            public int Format { get; set; } = TreasuryVaultFiles.Format;
+            public SortedDictionary<string, long> HandOvers { get; set; } = new SortedDictionary<string, long>(StringComparer.Ordinal);
+            public SortedDictionary<string, OwedFee> OwedFees { get; set; } = new SortedDictionary<string, OwedFee>(StringComparer.Ordinal);
+            public SortedDictionary<string, OwedFee> FeeReturns { get; set; } = new SortedDictionary<string, OwedFee>(StringComparer.Ordinal);
+            public string LegacySha256 { get; set; } = "";
+            public long MigratedUtcTicks { get; set; }
+        }
+
+        private static string _legacySha256 = "";
+        private static long _migratedUtcTicks;
+
+        // Sorted, so the same state always writes the same bytes and an unchanged meta is never rewritten.
+        private static string MetaJsonLocked()
+        {
+            var m = new TreasuryMeta { LegacySha256 = _legacySha256 ?? "", MigratedUtcTicks = _migratedUtcTicks };
+            foreach (KeyValuePair<string, long> kv in _handOvers) m.HandOvers[kv.Key] = kv.Value;
+            foreach (KeyValuePair<string, OwedFee> kv in _owedFees) m.OwedFees[kv.Key] = new OwedFee { Payer = kv.Value.Payer, Amount = kv.Value.Amount, Note = kv.Value.Note };
+            foreach (KeyValuePair<string, OwedFee> kv in _feeReturns) m.FeeReturns[kv.Key] = new OwedFee { Payer = kv.Value.Payer, Amount = kv.Value.Amount, Note = kv.Value.Note };
+            return JsonFileStore.ToJson(m);
         }
 
         // The state to put back if the write fails; null means there was no vault, so a failed write must leave none behind either.
@@ -2390,9 +2738,8 @@ namespace KMHServerAddon.Features.Treasury
         private static TreasurySnapshot RollbackPointLocked(string ownerKey)
         {
             _commitMark = _lineSeq;
-            return _vaults.TryGetValue(ownerKey, out TreasurySnapshot v)
-                 ? JsonFileStore.FromJson<TreasurySnapshot>(JsonFileStore.ToJson(v))
-                 : null;
+            // Shares the strings, so a vault of saved gear costs its stacks to copy, not its blobs.
+            return _vaults.TryGetValue(ownerKey, out TreasurySnapshot v) ? KmhDeepCopy.Of(v) : null;
         }
 
         // Called inside _lock once the mutation is applied; the rollback copy costs a fraction of the save it guards.
@@ -2403,7 +2750,7 @@ namespace KMHServerAddon.Features.Treasury
         // credited while the donation itself went back to pending, ready to be committed or refunded again.
         private static bool CommitLocked(string ownerKey, TreasurySnapshot before, Dictionary<string, TreasurySnapshot> others)
         {
-            if (SaveToDisk()) return true;
+            if (Persist(all: false)) return true;
             if (before == null) _vaults.Remove(ownerKey);
             else                _vaults[ownerKey] = before;
             if (others != null)
@@ -2488,8 +2835,9 @@ namespace KMHServerAddon.Features.Treasury
         {
             if (amount <= 0 || string.IsNullOrEmpty(marker)) return true;
             lock (_lock) OweFeeLocked(marker, amount, payer, note);
-            if (SaveToDisk()) return true;
-            lock (_lock) _owedFees.Remove(marker);
+            if (SaveTouched()) return true;
+            // Not undone: the payer's debit is already on disk, so the next good save or the minute sweep lands it.
+            Diagnostics.ServerLog.Error($"Treasury: the owed house fee {marker} ({amount}) could not be saved; it stays owed in memory.");
             return false;
         }
 
@@ -2525,7 +2873,7 @@ namespace KMHServerAddon.Features.Treasury
                 paid++;
             }
             // A marker that outlives a failed clear is harmless: the pool already holds it, so the retry moves nothing.
-            if (paid > 0 && !SaveToDisk())
+            if (paid > 0 && !SaveTouched())
                 Diagnostics.ServerLog.Warn($"Treasury: {paid} house-pool fee(s) were settled but their records could not be cleared yet - a retry moves nothing.");
             return paid;
         }

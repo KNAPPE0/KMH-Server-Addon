@@ -16,7 +16,7 @@ namespace KMHServerAddon.Maintenance
             RequestShape(r);
             ResultShape(r);
             Privacy(r);
-            return r.Select(x => (x.Item1, x.Item2, x.Item3)).ToList();
+            return r;
         }
 
         private static void ModeGuards(List<(string, bool, string)> r)
@@ -39,8 +39,9 @@ namespace KMHServerAddon.Maintenance
             r.Add(("coordinator mode on with no url: enabled, but the link refuses to guess an endpoint",
                    unconfigured.CoordinatorMode && unconfigured.Coordinator.Url.Length == 0, ""));
 
-            r.Add(("coordinator mode: no link is active in an offline suite, so nothing dials out",
-                   !DiscordCoordinatorLink.Active, DiscordCoordinatorLink.Describe()));
+            // True on a live server too: the link runs only where the loaded config asks for coordinator mode.
+            r.Add(("coordinator mode: a link is active only where the config turns coordinator mode on, so nothing else dials out",
+                   !DiscordCoordinatorLink.Active || (DiscordBridge.Config?.CoordinatorMode ?? false), DiscordCoordinatorLink.Describe()));
 
             // Every DiscordConfig.json written before coordinator mode existed has no Coordinator property at all.
             DiscordConfig legacy = Newtonsoft.Json.JsonConvert.DeserializeObject<DiscordConfig>(
@@ -55,13 +56,6 @@ namespace KMHServerAddon.Maintenance
             r.Add(("fresh install: coordinator mode is off until an owner turns it on",
                    !fresh.CoordinatorMode && fresh.Coordinator.Url.Length == 0, ""));
 
-            // Summary and bridge must read the same flag (Enabled vs IsEnabled), or one says "configured" while off.
-            DiscordConfig enabledNoToken = new DiscordConfig { Enabled = true };
-            bool honest = enabledNoToken.Enabled && !enabledNoToken.IsEnabled
-                       && Features.Comms.CommsStartup.DescribeDiscord(enabledNoToken) == "off - enabled but no bot token";
-            r.Add(("discord summary: Enabled with no token is reported as off, not as configured", honest,
-                   Features.Comms.CommsStartup.DescribeDiscord(enabledNoToken)));
-
             r.Add(("discord summary: a bridge that will actually run is reported as configured",
                    Features.Comms.CommsStartup.DescribeDiscord(direct) == "configured",
                    Features.Comms.CommsStartup.DescribeDiscord(direct)));
@@ -70,15 +64,21 @@ namespace KMHServerAddon.Maintenance
                    Features.Comms.CommsStartup.DescribeDiscord(fleet) == "configured",
                    Features.Comms.CommsStartup.DescribeDiscord(fleet)));
 
+            // A fleet server has no gateway client of its own, so waiting on one never posted the notice there.
+            List<string> waits = KmhIlReader.CallsMadeBy("KMHServerAddon.Maintenance.KmhOwnerNotice", "TrySendDiscord");
+            r.Add(("coordinator mode: the regenerated-config notice waits for the bridge to be ready, not for a gateway client",
+                   waits.Contains("get_Ready") && !waits.Contains("get_Client"), string.Join(",", waits.Distinct())));
+
             DiscordConfig turnedOff = new DiscordConfig { Enabled = false };
             turnedOff.Bot.Token = "a-local-bot-token";
             r.Add(("discord summary: a bridge the owner turned off is reported as disabled even with a token",
                    Features.Comms.CommsStartup.DescribeDiscord(turnedOff) == "disabled",
                    Features.Comms.CommsStartup.DescribeDiscord(turnedOff)));
 
-            // Enabled defaults to true, so this is what every fresh server prints until an owner adds a token.
-            r.Add(("discord summary: a fresh install says off rather than claiming a bridge it has not got",
-                   Features.Comms.CommsStartup.DescribeDiscord(fresh) == "off - enabled but no bot token",
+            // Enabled defaults to true, so this is what every fresh server prints until an owner adds a token; summary and
+            // bridge must read the same flag (Enabled vs IsEnabled), or one says "configured" while off.
+            r.Add(("discord summary: a fresh install (enabled, no token) says off rather than claiming a bridge it has not got",
+                   fresh.Enabled && !fresh.IsEnabled && Features.Comms.CommsStartup.DescribeDiscord(fresh) == "off - enabled but no bot token",
                    Features.Comms.CommsStartup.DescribeDiscord(fresh)));
         }
 

@@ -90,12 +90,13 @@ namespace KMHServerAddon.Maintenance
             });
             Try(() => s.Players        = Features.PlayerStats.PlayerStatsStore.PlayerCount);
             Try(() => s.Guilds         = Features.Guilds.GuildStore.ListGuilds().Count);
-            Try(() => s.LinkedAccounts = Features.LinkedAccounts.LinkedAccountsStore.BuildSnapshot().Links.Count);
+            Try(() => s.LinkedAccounts = Features.LinkedAccounts.LinkedAccountsStore.Count);
+            // Visible to anyone, so these two count a snapshot; the others count a store without copying it.
             Try(() => s.MarketplaceListings = Features.Marketplace.MarketplaceStore.BuildSnapshot(null).Listings.Count);
-            Try(() => s.Auctions       = Features.Auctions.AuctionStore.AllForAdmin().Count);
-            Try(() => s.Wants          = Features.WantBoard.WantStore.AllForAdmin().Count);
+            Try(() => s.Auctions       = Features.Auctions.AuctionStore.Count);
+            Try(() => s.Wants          = Features.WantBoard.WantStore.Count);
             Try(() => s.Quests         = Features.Quests.QuestStore.BuildSnapshot(null).Quests.Count);
-            Try(() => s.Sites          = Features.Sites.SiteStore.AllForApi().Count);
+            Try(() => s.Sites          = Features.Sites.SiteStore.Count);
             Try(() => s.ActiveEvents       = Features.World.WorldStore.ActiveEvents().Count);
             Try(() => s.ActiveGlobalQuests = Features.World.WorldStore.ActiveQuests().Count);
             Try(() => s.MailMessages       = Features.Mail.MailStore.TotalCount);

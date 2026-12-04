@@ -11,11 +11,7 @@ namespace KMHServerAddon.Features.Global
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             Check("Global link: registration is refused without an owner-approved grant", () =>
             {
@@ -98,6 +94,66 @@ namespace KMHServerAddon.Features.Global
                 return (checksGrant, checksGrant
                     ? "the poll refuses to advance when Global sent no grant"
                     : "AN APPROVED LINK WITH NO GRANT WOULD READ AS OWNER-VERIFIED");
+            });
+
+            Check("Global link: an outage while waiting for approval keeps the wait; only a definite refusal ends it", () =>
+            {
+                string setupFile = Persistence.KmhDataPaths.GlobalSetupFile;
+                string hadFile = System.IO.File.Exists(setupFile) ? System.IO.File.ReadAllText(setupFile) : null;
+                string priorUrl = GlobalConfig.Current.BaseUrl;
+                bool? priorSelfTest = KmhGlobalSafety.SelfTestOverride;
+                var priorTransport = KmhGlobalClient.TransportForTest;
+                GlobalSetupState prior = GlobalSetupState.ApplyForTest(new GlobalSetupState
+                {
+                    PendingLinkId = "selftest-link", Current = SetupStage.OwnerLinkPending,
+                    PendingLinkExpiresUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 600,
+                });
+                try
+                {
+                    GlobalConfig.Current.BaseUrl = "http://127.0.0.1:59999";
+                    KmhGlobalSafety.SelfTestOverride = true;
+                    var status = System.Net.HttpStatusCode.ServiceUnavailable;
+                    string body = "{}";
+                    KmhGlobalClient.TransportForTest = (req, ct) => System.Threading.Tasks.Task.FromResult(
+                        new System.Net.Http.HttpResponseMessage(status)
+                        { Content = new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, "application/json") });
+
+                    KmhGlobalRegistration.PollOwnerLinkAsync(CancellationToken.None).GetAwaiter().GetResult();
+                    SetupStage afterOutage = GlobalSetupState.Current_.Current;
+                    status = System.Net.HttpStatusCode.NotFound;
+                    body = "{\"error\":{\"code\":\"KMH-LNK-704\"}}";
+                    KmhGlobalRegistration.PollOwnerLinkAsync(CancellationToken.None).GetAwaiter().GetResult();
+                    SetupStage afterRefusal = GlobalSetupState.Current_.Current;
+                    bool ok = afterOutage == SetupStage.OwnerLinkPending && afterRefusal == SetupStage.Failed;
+                    return (ok, $"after a 503: {afterOutage}; after a refusal: {afterRefusal}");
+                }
+                finally
+                {
+                    KmhGlobalClient.TransportForTest = priorTransport;
+                    GlobalConfig.Current.BaseUrl = priorUrl;
+                    KmhGlobalSafety.SelfTestOverride = priorSelfTest;
+                    GlobalSetupState.ApplyForTest(prior);
+                    if (hadFile != null) System.IO.File.WriteAllText(setupFile, hadFile);
+                    else if (System.IO.File.Exists(setupFile)) System.IO.File.Delete(setupFile);
+                }
+            });
+
+            Check("Global link: a refusal whose error is a bare string is read as that refusal, not as unreachable", () =>
+            {
+                var priorTransport = KmhGlobalClient.TransportForTest;
+                bool? priorSelfTest = KmhGlobalSafety.SelfTestOverride;
+                try
+                {
+                    KmhGlobalSafety.SelfTestOverride = true;
+                    KmhGlobalClient.TransportForTest = (req, ct) => System.Threading.Tasks.Task.FromResult(
+                        new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.Forbidden)
+                        { Content = new System.Net.Http.StringContent("{\"error\":\"KMH-SRV-399\"}", System.Text.Encoding.UTF8, "application/json") });
+                    GlobalCallResult r = new KmhGlobalClient("http://127.0.0.1:59999")
+                        .PostAsync("/api/v1/owner-links/selftest/poll", null, null, CancellationToken.None).GetAwaiter().GetResult();
+                    bool ok = !r.Unreachable && r.Status == 403 && r.ErrorCode == "KMH-SRV-399";
+                    return (ok, $"unreachable={r.Unreachable} status={r.Status} code='{r.ErrorCode}'");
+                }
+                finally { KmhGlobalClient.TransportForTest = priorTransport; KmhGlobalSafety.SelfTestOverride = priorSelfTest; }
             });
 
             Check("Global link: a grant is held only while it can still authorise a registration", () =>

@@ -47,6 +47,17 @@ namespace KMHServerAddon.Features.Guilds
             r.Add(("Guild: withdraw tally day rollover", staleBothReset && staleTallyUsesMirror && tallyWins,
                    "new day resets; live tally beats the mirror; stale tally defers to it"));
 
+            var live = new Dictionary<string, (long DayStartUtc, long Withdrawn)>
+            { ["g\u0001ann"] = (day, 400), ["g\u0001bob"] = (prevDay, 900), ["g\u0001cyd"] = (day, 0) };
+            Dictionary<string, long[]> saved = GuildStore.TallyToSave(live, day);
+            var reloaded = new Dictionary<string, (long DayStartUtc, long Withdrawn)>(System.StringComparer.OrdinalIgnoreCase);
+            GuildStore.SeedTally(Persistence.JsonFileStore.FromJson<Dictionary<string, long[]>>(Persistence.JsonFileStore.ToJson(saved)), day, reloaded);
+            bool keptToday = saved.Count == 1 && reloaded.TryGetValue("G\u0001ANN", out var ann) && ann.Withdrawn == 400 && !reloaded.ContainsKey("g\u0001bob");
+            bool wired = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Guilds.GuildStore", "SaveToDisk").Contains("TallyToSave")
+                      && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Guilds.GuildStore", "LoadFromDisk").Contains("SeedTally");
+            r.Add(("Guild: today's withdraw tally is saved with the guilds, so leaving and rejoining after a restart keeps the cap",
+                   keptToday && wired, $"saved={saved.Count} reloadedAnn={reloaded.ContainsKey("g\u0001ann")} wired={wired}"));
+
             return r;
         }
     }

@@ -56,13 +56,7 @@ namespace KMHServerAddon.Features.Mail
                 {
                     if (m == null || m.AttachState != AttachEscrowed) continue;
                     if (!string.Equals(m.FromUsername, username, StringComparison.OrdinalIgnoreCase)) continue;
-                    v += m.AttachedSilver;
-                    if (m.AttachedItems != null)
-                        foreach (System.Collections.Generic.KeyValuePair<string, int> kv in m.AttachedItems)
-                            v += Items.KmhItemSafety.GetTrustedMarketValue((kv.Key ?? "").Split('|')[0]) * kv.Value;
-                    if (m.AttachedPayloads != null)
-                        foreach (Items.KmhThingPayload p in m.AttachedPayloads)
-                            v += Items.KmhItemSafety.GetTrustedMarketValue(p?.DefName ?? "") * Math.Max(1, p?.StackCount ?? 1);
+                    v += m.AttachedSilver + Items.KmhItemSafety.ValueOfItems(m.AttachedItems) + Items.KmhItemSafety.ValueOfPayloads(m.AttachedPayloads);
                 }
             return v;
         }
@@ -85,7 +79,7 @@ namespace KMHServerAddon.Features.Mail
             if (attachSilver > MaxAttachSilver) { reason = "That's more silver than you can attach to one message."; return 0; }
 
             // Refused before any escrow, so a rejected send can never strand goods.
-            if (MailConfig.Current.BlockAppliesToMail && Chat.ChatModerationStore.IsBlocked(to, from))
+            if (MailConfig.Current.BlockAppliesToMail && Chat.ChatModerationStore.Enforces(to, from))
             { reason = "That player isn't accepting mail from you."; return 0; }
 
             Dictionary<string, int> items = SanitizeItems(attachItems);
@@ -97,17 +91,21 @@ namespace KMHServerAddon.Features.Mail
 
             long now = DateTime.UtcNow.Ticks;
 
+            // Before escrow, so a refused send costs no ledger or treasury writes.
+            bool allowed;
+            lock (_lock) allowed = AllowSendLocked(from, now);
+            if (!allowed) { reason = "You're sending mail too fast - wait a moment."; return 0; }
+
             // Escrowed before the store lock, because TreasuryStore holds its own and the two must never nest.
             if (!EscrowGoods(from, attachSilver, items, gearSel, out List<Items.KmhThingPayload> payloads, out long fee,
                              out Transactions.KmhTransaction tx, out reason)) return 0;
             AtSendPhaseForTest?.Invoke("escrowed");
 
             // The lock only decides accept or reject; the refund happens after it is released.
-            long id = 0; string refuseNote = null; PendingRefund evicted = default;
+            long id = 0; string refuseNote = null; PendingRefund evicted = default; bool saved = false;
             lock (_lock)
             {
-                if (!AllowSendLocked(from, now)) { reason = "You're sending mail too fast - wait a moment."; refuseNote = "mail send rate-limited"; }
-                else if (!MakeRoomLocked(to, out evicted)) { reason = "That player's inbox is full right now."; refuseNote = "recipient inbox full"; }
+                if (!MakeRoomLocked(to, out evicted)) { reason = "That player's inbox is full right now."; refuseNote = "recipient inbox full"; }
                 else
                 {
                     id = _nextId++;
@@ -122,20 +120,22 @@ namespace KMHServerAddon.Features.Mail
                         AttachState      = hasAttach ? AttachEscrowed : AttachNone,
                     };
                     if (tx != null) _sendTx[id] = tx.Id;
+                    // Saved before the lock is let go: a claim or recall between the insert and a failed save was paid
+                    // from the escrow the rollback then refunded whole. Eviction and message are undone together.
+                    saved = SaveToDisk();
+                    if (!saved)
+                    {
+                        _byId.Remove(id);
+                        _sendTx.Remove(id);
+                        RestoreEvictedLocked(evicted);
+                        if (evicted.Marker != null) _pendingPayouts.Remove(evicted.Marker);
+                    }
                 }
             }
             // The fee goes back with the attachment, so only a committed message ever collects it.
             if (refuseNote != null) { RefundEscrow(tx); return 0; }
-            // Eviction and the new message are undone together if unwritten, or the escrow is left with no message.
-            if (!SaveToDisk())
+            if (!saved)
             {
-                lock (_lock)
-                {
-                    _byId.Remove(id);
-                    _sendTx.Remove(id);
-                    if (evicted.Any) RestoreEvictedLocked(evicted);
-                    if (evicted.Marker != null) _pendingPayouts.Remove(evicted.Marker);
-                }
                 RefundEscrow(tx);
                 reason = "The server couldn't send that - your attachment was returned. Try again shortly.";
                 return 0;
@@ -196,7 +196,7 @@ namespace KMHServerAddon.Features.Mail
             if (silver <= 0 && items.Count == 0 && !anyGear) return true;
 
             // Held with the escrow rather than collected now, so a later refusal can return it.
-            long wantFee = MailConfig.Current.FeeFor(silver, true);
+            long wantFee = MailConfig.Current.FeeFor(silver);
             long have = Treasury.TreasuryStore.GetPersonalSilver(from);
             if (silver > 0 && have < silver) { reason = "You don't have that much silver in your treasury to attach."; return false; }
             if (wantFee > 0 && have < silver + wantFee)
@@ -273,6 +273,7 @@ namespace KMHServerAddon.Features.Mail
             public string Marker;
             // The evicted message itself, so an unwritable send can put the inbox back exactly as it was.
             public MailMessage Message;
+            public int AttachWas;
             public bool Any => Silver > 0 || (Items != null && Items.Count > 0) || (Payloads != null && Payloads.Count > 0);
         }
 
@@ -284,11 +285,39 @@ namespace KMHServerAddon.Features.Mail
             public bool Any => Silver > 0 || ItemUnits > 0 || GearCount > 0;
         }
 
+        private struct Payout
+        {
+            public string Marker, User, Note;
+            public long Silver;
+            public Dictionary<string, int> Items;
+            public List<Items.KmhThingPayload> Payloads;
+        }
+
+        // Once the attachment is resolved: its goods are copied out and their payout recorded for the same save that closes it.
+        private static Payout PayoutLocked(MailMessage m, long id, string user, string kind, string note, out AttachTotals totals)
+        {
+            var p = new Payout { User = user, Note = note, Silver = m.AttachedSilver, Items = CopyItems(m.AttachedItems), Payloads = CopyPayloads(m.AttachedPayloads) };
+            totals = new AttachTotals { Silver = p.Silver, ItemUnits = SumUnits(p.Items), GearCount = p.Payloads?.Count ?? 0 };
+            p.Marker = RecordPayoutLocked(user, id, kind, p.Silver, p.Items, p.Payloads, note);
+            return p;
+        }
+
+        // Persisted before crediting, so a crash cannot pay twice; an unwritten close puts the attachment back.
+        private static bool SaveOrUnwindLocked(MailMessage m, Payout p)
+        {
+            if (SaveToDisk()) return true;
+            m.AttachState = AttachEscrowed;
+            if (p.Marker != null) _pendingPayouts.Remove(p.Marker);
+            return false;
+        }
+
+        private static void Settle(Payout p) => SettlePayout(p.Marker, p.User, p.Silver, p.Items, p.Payloads, p.Note);
+
         // The state moves under the lock and the credit happens outside it, so a claim can only land once.
         public static bool Claim(string username, long id, out AttachTotals totals, out string sender, out string reason)
         {
             reason = null; sender = null; totals = default;
-            Dictionary<string, int> items = null; List<Items.KmhThingPayload> payloads = null; string marker = null;
+            Payout p;
             string from;
             lock (_lock) from = _byId.TryGetValue(id, out MailMessage peek) && MayReceive(peek, username) ? peek.FromUsername : null;
             // A frozen sender's attachment may be what they minted, so it waits for staff; checked outside this lock so the two never nest.
@@ -299,19 +328,10 @@ namespace KMHServerAddon.Features.Mail
                 if (!_byId.TryGetValue(id, out MailMessage m) || !MayReceive(m, username)) { reason = "No such message."; return false; }
                 sender = m.FromUsername;
                 if (!TryResolveAttachment(m, AttachClaimed)) { reason = "There's nothing to accept on that message."; return false; }
-                totals.Silver = m.AttachedSilver; items = CopyItems(m.AttachedItems); payloads = CopyPayloads(m.AttachedPayloads);
-                totals.ItemUnits = SumUnits(items); totals.GearCount = payloads?.Count ?? 0;
-                marker = RecordPayoutLocked(username, id, "claim", totals.Silver, items, payloads, $"mail #{id} attachment claimed");
-                // Persisted before crediting, so a crash loses the credit rather than allowing a second claim;
-                // a failed write must unwind.
-                if (!SaveToDisk())
-                {
-                    m.AttachState = AttachEscrowed;
-                    if (marker != null) _pendingPayouts.Remove(marker);
-                    reason = "The server couldn't record that - nothing was taken. Try again shortly."; return false;
-                }
+                p = PayoutLocked(m, id, username, "claim", $"mail #{id} attachment claimed", out totals);
+                if (!SaveOrUnwindLocked(m, p)) { reason = "The server couldn't record that - nothing was taken. Try again shortly."; return false; }
             }
-            SettlePayout(marker, username, totals.Silver, items, payloads, $"mail #{id} attachment claimed");
+            Settle(p);
             return true;
         }
 
@@ -319,25 +339,17 @@ namespace KMHServerAddon.Features.Mail
         public static bool Recall(string username, long id, out AttachTotals totals, out string recipient, out string reason)
         {
             reason = null; recipient = null; totals = default;
-            Dictionary<string, int> items = null; List<Items.KmhThingPayload> payloads = null; string marker = null;
+            Payout p;
             lock (_lock)
             {
                 if (!_byId.TryGetValue(id, out MailMessage m) || !MayRecall(m, username)) { reason = "No such message."; return false; }
                 recipient = m.ToUsername;
                 if (m.ReadUtcTicks > 0) { reason = "They've already read that mail."; return false; }
                 if (!TryResolveAttachment(m, AttachRefunded)) { reason = "There's nothing to recall on that message."; return false; }
-                totals.Silver = m.AttachedSilver; items = CopyItems(m.AttachedItems); payloads = CopyPayloads(m.AttachedPayloads);
-                totals.ItemUnits = SumUnits(items); totals.GearCount = payloads?.Count ?? 0;
-                marker = RecordPayoutLocked(username, id, "recall", totals.Silver, items, payloads, $"mail #{id} attachment recalled");
-                // Refunded persists before crediting, so a crash cannot re-refund; an unwritten one must unwind.
-                if (!SaveToDisk())
-                {
-                    m.AttachState = AttachEscrowed;
-                    if (marker != null) _pendingPayouts.Remove(marker);
-                    reason = "The server couldn't record that - nothing was returned. Try again shortly."; return false;
-                }
+                p = PayoutLocked(m, id, username, "recall", $"mail #{id} attachment recalled", out totals);
+                if (!SaveOrUnwindLocked(m, p)) { reason = "The server couldn't record that - nothing was returned. Try again shortly."; return false; }
             }
-            SettlePayout(marker, username, totals.Silver, items, payloads, $"mail #{id} attachment recalled");
+            Settle(p);
             return true;
         }
 
@@ -349,40 +361,30 @@ namespace KMHServerAddon.Features.Mail
             if (days <= 0) return returned;
             long cutoff = now - TimeSpan.FromDays(days).Ticks;
 
-            var pending = new List<(string Sender, long Id, AttachTotals Totals, Dictionary<string, int> Items, List<Items.KmhThingPayload> Payloads, string Recipient, string Marker)>();
+            var pending = new List<(MailMessage M, AttachTotals Totals, Payout P)>();
+            bool saved = true;
             lock (_lock)
+            {
                 foreach (MailMessage m in _byId.Values)
                 {
-                    if (m.AttachState != AttachEscrowed || !HasAttachment(m)) continue;
-                    if (m.ReadUtcTicks > 0 || m.SentUtcTicks > cutoff) continue;
-                    string sender = m.FromUsername, to = m.ToUsername;
-                    Dictionary<string, int> items = CopyItems(m.AttachedItems);
-                    List<Items.KmhThingPayload> payloads = CopyPayloads(m.AttachedPayloads);
-                    AttachTotals t = new AttachTotals { Silver = m.AttachedSilver, ItemUnits = SumUnits(items), GearCount = payloads?.Count ?? 0 };
-                    if (!TryResolveAttachment(m, AttachRefunded)) continue;
-                    pending.Add((sender, m.Id, t, items, payloads, to,
-                                 RecordPayoutLocked(sender, m.Id, "sweep", t.Silver, items, payloads,
-                                                    $"mail #{m.Id} attachment unclaimed - returned")));
+                    if (m.ReadUtcTicks > 0 || m.SentUtcTicks > cutoff || !TryResolveAttachment(m, AttachRefunded)) continue;
+                    Payout p = PayoutLocked(m, m.Id, m.FromUsername, "sweep", $"mail #{m.Id} attachment unclaimed - returned", out AttachTotals t);
+                    pending.Add((m, t, p));
                 }
-
+                // One save for the pass, in the same lock, so no delete lands between a close and its unwind.
+                if (pending.Count > 0 && !(saved = SaveToDisk()))
+                    foreach (var e in pending) { e.M.AttachState = AttachEscrowed; if (e.P.Marker != null) _pendingPayouts.Remove(e.P.Marker); }
+            }
             if (pending.Count == 0) return returned;
-            // Refunded persists before crediting, so a crash cannot re-refund;
-            // an unwritten sweep rolls back and waits for the next pass.
-            if (!SaveToDisk())
+            if (!saved)
             {
-                lock (_lock)
-                    foreach (var p in pending)
-                    {
-                        if (_byId.TryGetValue(p.Id, out MailMessage m)) m.AttachState = AttachEscrowed;
-                        if (p.Marker != null) _pendingPayouts.Remove(p.Marker);
-                    }
                 Diagnostics.ServerLog.Warn($"Mail: could not save {pending.Count} unclaimed-attachment return(s) - left escrowed for the next sweep.");
                 return returned;
             }
-            foreach (var p in pending)
+            foreach (var e in pending)
             {
-                SettlePayout(p.Marker, p.Sender, p.Totals.Silver, p.Items, p.Payloads, $"mail #{p.Id} attachment unclaimed - returned");
-                returned.Add((p.Sender, p.Recipient, p.Id, p.Totals));
+                Settle(e.P);
+                returned.Add((e.P.User, e.M.ToUsername, e.M.Id, e.Totals));
             }
             return returned;
         }
@@ -391,25 +393,26 @@ namespace KMHServerAddon.Features.Mail
         public static bool Decline(string username, long id, out AttachTotals totals, out string sender, out string reason)
         {
             reason = null; sender = null; totals = default;
-            Dictionary<string, int> items = null; List<Items.KmhThingPayload> payloads = null; string marker = null;
+            Payout p;
             lock (_lock)
             {
                 if (!_byId.TryGetValue(id, out MailMessage m) || !MayReceive(m, username)) { reason = "No such message."; return false; }
                 sender = m.FromUsername;
                 if (!TryResolveAttachment(m, AttachRefunded)) { reason = "There's nothing to return on that message."; return false; }
-                totals.Silver = m.AttachedSilver; items = CopyItems(m.AttachedItems); payloads = CopyPayloads(m.AttachedPayloads);
-                totals.ItemUnits = SumUnits(items); totals.GearCount = payloads?.Count ?? 0;
-                marker = RecordPayoutLocked(sender, id, "decline", totals.Silver, items, payloads, $"mail #{id} attachment declined");
-                // Refunded persists before crediting the sender, so a crash cannot re-refund.
-                if (!SaveToDisk())
-                {
-                    m.AttachState = AttachEscrowed;
-                    if (marker != null) _pendingPayouts.Remove(marker);
-                    reason = "The server couldn't record that - nothing was returned. Try again shortly."; return false;
-                }
+                p = PayoutLocked(m, id, sender, "decline", $"mail #{id} attachment declined", out totals);
+                if (!SaveOrUnwindLocked(m, p)) { reason = "The server couldn't record that - nothing was returned. Try again shortly."; return false; }
             }
-            SettlePayout(marker, sender, totals.Silver, items, payloads, $"mail #{id} attachment declined");
+            Settle(p);
             return true;
+        }
+
+        // What a message actually escrows, for notices and events: never the counts the sender's client asked for.
+        internal static AttachTotals TotalsOf(long id)
+        {
+            lock (_lock)
+                return _byId.TryGetValue(id, out MailMessage m) && m != null
+                    ? new AttachTotals { Silver = m.AttachedSilver, ItemUnits = SumUnits(m.AttachedItems), GearCount = m.AttachedPayloads?.Count ?? 0 }
+                    : default;
         }
 
         // Pure, so the claim-once and refund-once guard can be pinned by a test.
@@ -546,11 +549,7 @@ namespace KMHServerAddon.Features.Mail
         internal static int DropPendingPayoutsFor(string user)
         {
             if (string.IsNullOrEmpty(user)) return 0;
-            int dropped = 0;
-            lock (_lock)
-                foreach (PendingPayout p in new List<PendingPayout>(_pendingPayouts.Values))
-                    if (p != null && Eq(p.User, user) && _pendingPayouts.Remove(p.Marker)) dropped++;
-            return dropped;
+            lock (_lock) return Util.KmhRetention.RemoveWhere(_pendingPayouts, p => p != null && Eq(p.User, user));
         }
 
         // Outgoing escrow sits outside the treasury, so a save reset must burn it or value carries across.
@@ -683,8 +682,8 @@ namespace KMHServerAddon.Features.Mail
                                         out string subject, out string body, out string reason)
         {
             reason  = null;
-            subject = Clamp(Sanitize(subjectIn), MaxSubjectLength);
-            body    = Clamp(Sanitize(bodyIn),    MaxBodyLength);
+            subject = Util.KmhSafe.Cap(Sanitize(subjectIn), MaxSubjectLength);
+            body    = Util.KmhSafe.Cap(Sanitize(bodyIn),    MaxBodyLength);
             if (string.IsNullOrEmpty(from)) { reason = "No sender.";    return false; }
             if (string.IsNullOrEmpty(to))   { reason = "No recipient."; return false; }
             if (to.Length > Util.KmhSafe.MaxUsernameLength) { reason = "That player name is too long."; return false; }
@@ -706,6 +705,29 @@ namespace KMHServerAddon.Features.Mail
             public long                    Revision;   // stamped under the lock; the client drops an older one
         }
 
+        // A copy, serialized outside the lock, with no saved-state blob and an inert label.
+        internal static MailMessage ForView(MailMessage m)
+        {
+            MailMessage c = new MailMessage
+            {
+                Id = m.Id, FromUsername = m.FromUsername, ToUsername = m.ToUsername, Subject = m.Subject, Body = m.Body,
+                SentUtcTicks = m.SentUtcTicks, ReadUtcTicks = m.ReadUtcTicks, AttachedSilver = m.AttachedSilver,
+                AttachedItems = CopyItems(m.AttachedItems), AttachState = m.AttachState,
+            };
+            if (m.AttachedPayloads != null)
+            {
+                c.AttachedPayloads = new List<Items.KmhThingPayload>(m.AttachedPayloads.Count);
+                foreach (Items.KmhThingPayload p in m.AttachedPayloads)
+                {
+                    if (p == null) continue;
+                    Items.KmhThingPayload shown = Items.KmhItemService.CloneWithoutBlob(p);
+                    shown.DisplayLabel = Items.KmhItemSafety.LabelForNote(p.DisplayLabel);
+                    c.AttachedPayloads.Add(shown);
+                }
+            }
+            return c;
+        }
+
         public static InboxView BuildView(string username)
         {
             InboxView v = new InboxView
@@ -722,12 +744,12 @@ namespace KMHServerAddon.Features.Mail
                 {
                     if (MayReceive(m, username))
                     {
-                        v.Inbox.Add(m);
+                        v.Inbox.Add(ForView(m));
                         if (m.ReadUtcTicks == 0) v.Unread++;
                     }
                     if (!MayRecall(m, username) || m.AttachState != AttachEscrowed) continue;
 
-                    if (m.ReadUtcTicks == 0 && HasAttachment(m)) v.Outgoing.Add(m);
+                    if (m.ReadUtcTicks == 0 && HasAttachment(m)) v.Outgoing.Add(ForView(m));
                     v.EscrowedOutSilver += m.AttachedSilver > 0 ? m.AttachedSilver : 0;
                     if (m.AttachedItems != null)
                         foreach (KeyValuePair<string, int> kv in m.AttachedItems)
@@ -839,16 +861,19 @@ namespace KMHServerAddon.Features.Mail
             }
             if (count < MaxInboxPerUser) return true;
             if (oldestRead == null) return false;
-            if (TryResolveAttachment(oldestRead, AttachRefunded))
-                evicted = new PendingRefund
+            int attachWas = oldestRead.AttachState;
+            // Kept even with nothing attached: an unwritable send puts every evicted message back, not only a paid one.
+            evicted = TryResolveAttachment(oldestRead, AttachRefunded)
+                ? new PendingRefund
                 {
                     Sender = oldestRead.FromUsername, Silver = oldestRead.AttachedSilver,
                     Items = CopyItems(oldestRead.AttachedItems), Payloads = CopyPayloads(oldestRead.AttachedPayloads),
-                    Id = oldestRead.Id, Message = oldestRead,
                     Marker = RecordPayoutLocked(oldestRead.FromUsername, oldestRead.Id, "evict", oldestRead.AttachedSilver,
                                                 oldestRead.AttachedItems, oldestRead.AttachedPayloads,
                                                 $"mail #{oldestRead.Id} evicted from a full inbox"),
-                };
+                }
+                : new PendingRefund();
+            evicted.Id = oldestRead.Id; evicted.Message = oldestRead; evicted.AttachWas = attachWas;
             _byId.Remove(oldestRead.Id);
             return true;
         }
@@ -856,7 +881,7 @@ namespace KMHServerAddon.Features.Mail
         private static void RestoreEvictedLocked(PendingRefund evicted)
         {
             if (evicted.Message == null) return;
-            evicted.Message.AttachState = AttachEscrowed;
+            evicted.Message.AttachState = evicted.AttachWas;
             _byId[evicted.Id] = evicted.Message;
         }
 
@@ -871,9 +896,6 @@ namespace KMHServerAddon.Features.Mail
                 if (c == '\n' || c == '\t' || !char.IsControl(c)) sb.Append(c);
             return sb.ToString().Trim();
         }
-
-        private static string Clamp(string s, int max)
-            => string.IsNullOrEmpty(s) ? "" : (s.Length > max ? s.Substring(0, max) : s);
 
         private static bool Eq(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
@@ -892,7 +914,7 @@ namespace KMHServerAddon.Features.Mail
             lock (_lock)
             {
                 _byId.Clear();
-                if (s.Messages != null) foreach (MailMessage m in s.Messages) if (m != null && m.Id > 0) _byId[m.Id] = m;
+                if (s.Messages != null) foreach (MailMessage m in s.Messages) if (m != null && m.Id > 0) { StripIfResolved(m); _byId[m.Id] = m; }
                 _nextId = Math.Max(1, s.NextId);
                 _pendingPayouts.Clear();
                 _sendTx.Clear();
@@ -903,6 +925,20 @@ namespace KMHServerAddon.Features.Mail
             }
         }
 
+        // Resolved goods are already paid out, so their blobs only grow the file. Labels stay for the view.
+        internal static void StripIfResolved(MailMessage m)
+        {
+            if (m?.AttachedPayloads == null || (m.AttachState != AttachClaimed && m.AttachState != AttachRefunded)) return;
+            m.AttachedPayloads = m.AttachedPayloads.ConvertAll(p => p == null ? null : Items.KmhItemService.CloneWithoutBlob(p));
+        }
+
+        internal static string SavedBlobForTest(long id)
+        {
+            if (!JsonFileStore.TryLoad(KmhDataPaths.MailFile, out PersistedState s) || s?.Messages == null) return null;
+            MailMessage m = s.Messages.Find(x => x != null && x.Id == id);
+            return m?.AttachedPayloads != null && m.AttachedPayloads.Count > 0 ? m.AttachedPayloads[0]?.ScribeXml : null;
+        }
+
         // False means in-memory only; persist-before-credit protects attachments only while this reports failed writes.
         public static bool SaveToDisk()
         {
@@ -911,6 +947,7 @@ namespace KMHServerAddon.Features.Mail
             lock (_lock)
             {
                 s.Messages.AddRange(KmhDeepCopy.OfList(_byId.Values));
+                foreach (MailMessage m in s.Messages) StripIfResolved(m);
                 s.PendingPayouts.AddRange(KmhDeepCopy.OfList(_pendingPayouts.Values));
                 foreach (KeyValuePair<long, string> kv in _sendTx) if (_byId.ContainsKey(kv.Key)) s.SendTx[kv.Key] = kv.Value;
                 s.NextId = _nextId;

@@ -42,8 +42,6 @@ namespace KMHServerAddon.Features.Chat
             return expiry.HasValue && expiry.Value <= utcNow.AddSeconds(skewSeconds);
         }
 
-        internal static bool IsSigned(string url) => SignedExpiryUtc(url).HasValue;
-
         // The offsets below follow the CDN path shape: /attachments/<channelId>/<attachmentId>/<filename>
         internal static bool TryParseAttachmentUrl(string url, out ulong channelId, out ulong attachmentId, out string fileName)
         {
@@ -61,21 +59,6 @@ namespace KMHServerAddon.Features.Chat
                 return true;
             }
             catch { return false; }
-        }
-
-        // Shown instead of a 200-character signed url above the picture it is already displaying.
-        internal static string ShortLabel(string url)
-        {
-            try
-            {
-                if (!Uri.TryCreate(url ?? "", UriKind.Absolute, out Uri uri) || uri == null) return "media";
-                string[] seg = uri.AbsolutePath.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
-                string last = seg.Length > 0 ? seg[seg.Length - 1] : "";
-                if (last.Length > 0 && last.IndexOf('.') > 0)
-                    return last.Length <= 48 ? last : last.Substring(0, 45) + "...";
-                return uri.Host;
-            }
-            catch { return "media"; }
         }
 
         private static string QueryValue(string url, string key)

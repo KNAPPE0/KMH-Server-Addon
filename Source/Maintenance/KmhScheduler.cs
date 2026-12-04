@@ -170,8 +170,6 @@ namespace KMHServerAddon.Maintenance
             if (Default.Start()) ServerLog.Verbose($"Scheduler started (resolution {Resolution.TotalSeconds:F0}s)");
         }
 
-        public static void Stop() => Default.Stop();
-
         public static bool IsBusy => Default.IsBusy;
 
         public static bool StopAndDrain(TimeSpan timeout) => Default.StopAndDrain(timeout, park: true);

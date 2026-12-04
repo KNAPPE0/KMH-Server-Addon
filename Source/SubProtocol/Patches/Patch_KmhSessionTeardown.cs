@@ -15,6 +15,7 @@ namespace KMHServerAddon.SubProtocol.Patches
                 Features.Transport.KmhApiServer.CloseForSession(client);
                 KmhRouter.ForgetPeer(client);
                 Features.Global.KmhVerifiedPlayers.Forget(client);
+                Features.LinkedAccounts.DiscordIdentity.Forget(client);
                 Features.Global.Federation.FederationHandler.Forget(client);
             }
             catch (System.Exception ex) { ServerLog.Error("Session teardown threw", ex); }

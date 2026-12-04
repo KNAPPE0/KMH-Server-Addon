@@ -71,8 +71,12 @@ namespace KMHServerAddon.Features.Reports
             {
                 if (!string.Equals(held.Reporter, user, StringComparison.OrdinalIgnoreCase))
                     return Refuse(ReasonInvalid, "That report id is already taken.");
-                if (s.Destinations != null) Widen(held, destinations);
-                return ResultFor(held);
+                if (s.Destinations == null) return ResultFor(held);
+                StoredReport widened = Widen(held, destinations);
+                if (widened != null) return ResultFor(widened);
+                // Gone meanwhile (a developers-only copy Global took) is stored afresh below; still there, the save failed.
+                if (ReportStore.Load(id) != null)
+                    return Refuse(ReasonStorage, "The server could not save your report. Tell the server owner.");
             }
 
             // Only the player's own choice sends a report to Global, and only the owner's switch lets it leave.
@@ -132,22 +136,26 @@ namespace KMHServerAddon.Features.Reports
         }
 
         // A resend that adds a destination the first copy lacked: shown to staff from now, or queued for Global if allowed.
-        private static void Widen(StoredReport held, string destinations)
+        // Changed under the store's lock, so a forward landing meanwhile is kept; null when unsaved or gone.
+        private static StoredReport Widen(StoredReport held, string destinations)
         {
-            bool wasStaff = held.StaffVisible;
-            string widened = ReportDestinations.Union(held.Destinations, destinations);
-            bool changed = widened != held.Destinations;
-            held.Destinations = widened;
-            if (ReportDestinations.WantsDevelopers(destinations) && held.ForwardState == ReportForwardStates.Off && ReportForwarder.CanForward(out _))
+            bool forward = ReportDestinations.WantsDevelopers(destinations) && ReportForwarder.CanForward(out _);
+            if (ReportDestinations.Union(held.Destinations, destinations) == held.Destinations
+                && !(forward && held.ForwardState == ReportForwardStates.Off)) return held;
+            bool wasStaff = false;
+            StoredReport r = ReportStore.Change(held.ReportId, x =>
             {
-                held.ForwardState = ReportForwardStates.Pending;
-                held.ForwardAttempts = 0;
-                held.NextAttemptUnix = 0;
-                changed = true;
-            }
-            if (!changed || !ReportStore.Update(held)) return;
-            if (!wasStaff && held.StaffVisible) ReportDiscord.Post(held);
-            if (held.ForwardState == ReportForwardStates.Pending) ReportForwarder.Nudge();
+                wasStaff = x.StaffVisible;
+                x.Destinations = ReportDestinations.Union(x.Destinations, destinations);
+                if (!forward || x.ForwardState != ReportForwardStates.Off) return;
+                x.ForwardState = ReportForwardStates.Pending;
+                x.ForwardAttempts = 0;
+                x.NextAttemptUnix = 0;
+            });
+            if (r == null) return null;
+            if (!wasStaff && r.StaffVisible) ReportDiscord.Post(r);
+            if (r.ForwardState == ReportForwardStates.Pending) ReportForwarder.Nudge();
+            return r;
         }
 
         internal static ReportResultWire ResultFor(StoredReport r)

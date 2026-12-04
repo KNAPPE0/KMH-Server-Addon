@@ -79,8 +79,8 @@ namespace KMHServerAddon.Maintenance
                                             + $"({Mb(mediaOutputBytes)}); the output limit can never be reached."));
 
             if (videoLinksOn && !videoServerOn)
-                issues.Add(Info("Chat.AllowVideoLinks", "video links are allowed but Media.Video.ServerEnabled is off - "
-                                            + "they post as plain links rather than playing in game."));
+                issues.Add(Info("Chat.AllowVideoLinks", "video links are allowed but Media.Video.ServerEnabled is off, so YouTube "
+                                            + "links offer only Watch (opens the browser), never Play here; direct video-file links still play in game."));
 
             // An empty resolver allowlist is not "allow nothing", it is "allow any https host" - see KmhMediaFetch.
             bool resolverUnrestricted = mediaHosts == null || mediaHosts.Length == 0;
@@ -135,8 +135,9 @@ namespace KMHServerAddon.Maintenance
                     Dbl(eco,  "Custom.WithdrawFeePercent",     ecoDef.Custom.WithdrawFeePercent),
                     Long(eco, "Treasury.MaxSilverDepositPerTx", ecoDef.Treasury.MaxSilverDepositPerTx)));
             if (eco != null && eco["EconomyMode"] is JToken mode && mode.Type == JTokenType.String
-                && Array.FindIndex(Features.Economy.EconomyConfig.ValidEconomyModes, k => string.Equals(k, ((string)mode).Trim(), StringComparison.OrdinalIgnoreCase)) < 0)
-                all.Add(Warn("Economy.EconomyMode", $"'{(string)mode}' is not a mode (Balanced, Localized, Hardcore, Standard or Custom); the server runs Balanced."));
+                && Util.KmhVocabulary.Canonical((string)mode, Features.Economy.EconomyConfig.ValidEconomyModes, null) == null)
+                all.Add(Warn("Economy.EconomyMode", $"{Util.KmhJsonText.Shown((string)mode)} is not a mode ({string.Join(", ", Features.Economy.EconomyConfig.ValidEconomyModes)}); the server runs Balanced."));
+            all.AddRange(CheckRetiredEconomy(eco));
 
             var tpDef = new Features.Transport.TransportConfig();
             JObject tp = ReadJson(KmhDataPaths.TransportConfigFile);
@@ -166,6 +167,20 @@ namespace KMHServerAddon.Maintenance
                     Bool(media, "Video.ServerEnabled",         mediaDef.Video.ServerEnabled)));
 
             return all;
+        }
+
+        // Retired keys may be named in docs and notices; the contract's setting-name rules read this list.
+        internal static readonly string[] RetiredEconomyKeys = { "Treasury.PendingTimeoutMinutes" };
+
+        // Upgraded files keep a retired key, and an owner editing it would otherwise see nothing happen.
+        internal static List<KmhValidationIssue> CheckRetiredEconomy(JObject eco)
+        {
+            var issues = new List<KmhValidationIssue>();
+            if (eco?.SelectToken(RetiredEconomyKeys[0]) != null)
+                issues.Add(Info("Economy." + RetiredEconomyKeys[0],
+                    "is no longer used: an unconfirmed deposit waits for its owner's next save, and reverts only after "
+                  + $"{Features.Treasury.TreasuryStore.AbandonedPendingDays} days offline. Delete the key."));
+            return issues;
         }
 
         private static KmhValidationIssue Err(string w, string m)  => new KmhValidationIssue(KmhValidationSeverity.Error, w, m);
@@ -200,10 +215,13 @@ namespace KMHServerAddon.Maintenance
         // SelectToken, not o[k]: grouped keys are PATHS, and a plain index returns null, silently reading the default.
         private static JToken At(JObject o, string k) => o?.SelectToken(k);
 
-        private static int  Int(JObject o, string k, int d)  => At(o, k)?.Type == JTokenType.Integer ? At(o, k).Value<int>()  : d;
-        private static long Long(JObject o, string k, long d)=> At(o, k)?.Type == JTokenType.Integer ? At(o, k).Value<long>() : d;
-        private static double Dbl(JObject o, string k, double d) => (At(o, k)?.Type == JTokenType.Float || At(o, k)?.Type == JTokenType.Integer) ? At(o, k).Value<double>() : d;
-        private static bool Bool(JObject o, string k, bool d) => At(o, k)?.Type == JTokenType.Boolean ? At(o, k).Value<bool>() : d;
+        // A value the type cannot hold reads as the default: converting it threw, and the load-test already reports it.
+        internal static int Int(JObject o, string k, int d)
+            => At(o, k) is JValue { Value: long v } && v >= int.MinValue && v <= int.MaxValue ? (int)v : d;
+        internal static long Long(JObject o, string k, long d) => At(o, k) is JValue { Value: long v } ? v : d;
+        private static double Dbl(JObject o, string k, double d)
+            => At(o, k) is JValue jv ? jv.Value switch { long l => l, double x => x, _ => d } : d;
+        private static bool Bool(JObject o, string k, bool d) => At(o, k) is JValue { Value: bool b } ? b : d;
 
         private static string[] Strings(JObject o, string k, string[] d)
         {

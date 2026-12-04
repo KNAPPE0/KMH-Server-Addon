@@ -38,10 +38,6 @@ namespace KMHServerAddon.Features.Discord
         // The order the website and the game open on; the first with anyone on it is the default board.
         private static readonly string[] Preferred = { "economy", "trade", "contracts" };
 
-        private const uint LiveColor  = 0x4A90E2;
-        private const uint FinalColor = 0x7A7A7A;
-        private const uint GuildColor = 0xBA84F6;
-        private const uint RepColor   = 0x6AC67A;
         private const uint CardColor  = 0xE2B94A;
 
         // Under Discord's 4096: rows stop here, so the closing link is never what gets cut.
@@ -61,20 +57,17 @@ namespace KMHServerAddon.Features.Discord
             _ => $"`#{rank,2}`",
         };
 
-        public static string NormalizeSort(string s)
-        {
-            s = (s ?? "").Trim().ToLowerInvariant();
-            LeaderboardCategory c = LeaderboardCatalog.Find(s);
-            if (c != null && c.Scope == LeaderboardScope.Player) return c.Key;
-            return Aliases.TryGetValue(s, out string key) ? key : DefaultSort;
-        }
+        public static string NormalizeSort(string s) => Normalize(s, LeaderboardScope.Player, Aliases, DefaultSort);
 
-        public static string NormalizeGuildSort(string s)
+        public static string NormalizeGuildSort(string s) => Normalize(s, LeaderboardScope.Guild, GuildAliases, DefaultGuildSort);
+
+        // A catalog key of the right scope, else an alias, else the scope's default board.
+        private static string Normalize(string s, string scope, Dictionary<string, string> aliases, string fallback)
         {
             s = (s ?? "").Trim().ToLowerInvariant();
             LeaderboardCategory c = LeaderboardCatalog.Find(s);
-            if (c != null && c.Scope == LeaderboardScope.Guild) return c.Key;
-            return GuildAliases.TryGetValue(s, out string key) ? key : DefaultGuildSort;
+            if (c != null && c.Scope == scope) return c.Key;
+            return aliases.TryGetValue(s, out string key) ? key : fallback;
         }
 
         // The automatic post's board: the first preferred one anyone is on, as the website chooses.
@@ -88,68 +81,20 @@ namespace KMHServerAddon.Features.Discord
             return DefaultSort;
         }
 
-        public static KmhEmbedSpec Build(int topN, string sortKey, bool isFinalized = false,
-                                         DateTime? liveStartedUtc = null, DateTime? resetsAtUtc = null, int updateEveryMin = 0)
-            => Build(topN, sortKey, LeaderboardEngine.Live(), isFinalized, liveStartedUtc, resetsAtUtc, updateEveryMin);
-
-        // pageFor names a board's website page, "" for none; the live one asks what Global last said.
-        internal static KmhEmbedSpec Build(int topN, string sortKey, LeaderboardEngine.Inputs inputs, bool isFinalized = false,
-                                           DateTime? liveStartedUtc = null, DateTime? resetsAtUtc = null, int updateEveryMin = 0,
-                                           Func<string, string> pageFor = null)
-        {
-            LeaderboardBoardDto board = LeaderboardEngine.Build(LeaderboardCatalog.Find(NormalizeSort(sortKey)), inputs);
-            uint colour = isFinalized ? FinalColor : board?.Key == LeaderboardCatalog.Reputation ? RepColor : LiveColor;
-            return Embed(board, topN, inputs, colour, board?.Key == LeaderboardCatalog.Reputation ? "🤝" : "🏆",
-                         isFinalized, liveStartedUtc, resetsAtUtc, updateEveryMin, pageFor);
-        }
-
-        public static KmhEmbedSpec BuildGuilds(int topN, string sortKey, bool isFinalized = false)
-            => BuildGuilds(topN, sortKey, LeaderboardEngine.Live(), isFinalized);
-
-        internal static KmhEmbedSpec BuildGuilds(int topN, string sortKey, LeaderboardEngine.Inputs inputs, bool isFinalized = false,
-                                                 Func<string, string> pageFor = null)
-        {
-            LeaderboardBoardDto board = LeaderboardEngine.Build(LeaderboardCatalog.Find(NormalizeGuildSort(sortKey)), inputs);
-            return Embed(board, topN, inputs, isFinalized ? FinalColor : GuildColor, "🏰", isFinalized, null, null, 0, pageFor);
-        }
-
-        public static KmhEmbedSpec BuildReputation(int topN) => Build(topN, LeaderboardCatalog.Reputation);
-
         // The rows as message text, for where no image can go: the coordinator carries no files.
         internal static string TextRows(LeaderboardBoardDto board, int topN, LeaderboardEngine.Inputs inputs)
-        {
-            string icon = board?.Scope == LeaderboardScope.Guild ? "🏰" : board?.Key == LeaderboardCatalog.Reputation ? "🤝" : "🏆";
-            return DiscordCompactText.Render(Embed(board, topN, inputs, LiveColor, icon, false, null, null, 0, _ => ""));
-        }
+            => DiscordCompactText.Render(Rows(board, topN, inputs));
 
         // Null when nobody is on the board: the poster then posts nothing, and a command says there is no data yet.
-        private static KmhEmbedSpec Embed(LeaderboardBoardDto board, int topN, LeaderboardEngine.Inputs inputs, uint colour, string icon,
-                                          bool isFinalized, DateTime? startedUtc, DateTime? resetsAtUtc, int updateEveryMin,
-                                          Func<string, string> pageFor)
+        internal static KmhEmbedSpec Rows(LeaderboardBoardDto board, int topN, LeaderboardEngine.Inputs inputs)
         {
             if (board == null || board.Rows.Count == 0) return null;
             topN = Math.Clamp(topN, 1, 25);
-            string page = (pageFor ?? Global.KmhGlobalService.LeaderboardPageFor)(board.Key) ?? "";
-            if (page.Length > 0)
-            {
-                // The board as the picture Global draws from the standings it published; the text is only the way there.
-                var brief = new StringBuilder();
-                AppendStatusLine(brief, isFinalized, startedUtc, resetsAtUtc, updateEveryMin);
-                brief.Append("[Full standings on the website](").Append(page).Append(')');
-                return new KmhEmbedSpecBuilder()
-                    .WithTitle($"{icon} {board.Title}")
-                    .WithColor(colour)
-                    .WithDescription(brief.ToString())
-                    .WithImageUrl(ImageUrl(page, board))
-                    .WithFooter(SourceNote(board) + $" · {board.Total} ranked · season {board.Season}")
-                    .WithCurrentTimestamp()
-                    .Build();
-            }
+            string icon = board.Scope == LeaderboardScope.Guild ? "🏰" : board.Key == LeaderboardCatalog.Reputation ? "🤝" : "🏆";
             bool players = board.Scope == LeaderboardScope.Player;
             HashSet<string> linked = players ? Linked(inputs) : null;
 
             var sb = new StringBuilder();
-            AppendStatusLine(sb, isFinalized, startedUtc, resetsAtUtc, updateEveryMin);
             int shown = 0;
             for (int i = 0; i < board.Rows.Count && shown < topN; i++)
             {
@@ -170,16 +115,10 @@ namespace KMHServerAddon.Features.Discord
 
             return new KmhEmbedSpecBuilder()
                 .WithTitle($"{icon} {board.Title} — top {shown}")
-                .WithColor(colour)
                 .WithDescription(sb.ToString())
                 .WithFooter(SourceNote(board) + $" · {board.Total} ranked · season {board.Season}")
-                .WithCurrentTimestamp()
                 .Build();
         }
-
-        // A new address for every ranking, or Discord keeps showing the picture it fetched first.
-        internal static string ImageUrl(string page, LeaderboardBoardDto board)
-            => page + "/image.png?v=" + board.GeneratedUnix.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
         // Said on every board, as the game and the website say it: whose word the numbers are.
         internal static string SourceNote(LeaderboardBoardDto board)
@@ -269,25 +208,6 @@ namespace KMHServerAddon.Features.Discord
                 .WithCurrentTimestamp()
                 .Build();
         }
-
-        private static void AppendStatusLine(StringBuilder sb, bool isFinalized, DateTime? startedUtc, DateTime? resetsAtUtc, int updateEveryMin)
-        {
-            if (isFinalized)
-            {
-                long s = ToUnix(startedUtc), e = ToUnix(DateTime.UtcNow);
-                sb.Append(s > 0 ? $"⏹ _Final snapshot · <t:{s}:f> → <t:{e}:f>_" : "⏹ _Final snapshot_").Append("\n\n");
-            }
-            else if (updateEveryMin > 0)
-            {
-                long r = ToUnix(resetsAtUtc);
-                sb.Append($"📡 _Live · updates every {updateEveryMin}m");
-                if (r > 0) sb.Append($" · resets <t:{r}:R>");
-                sb.Append('_').Append("\n\n");
-            }
-        }
-
-        private static long ToUnix(DateTime? utc)
-            => utc.HasValue ? ((DateTimeOffset)DateTime.SpecifyKind(utc.Value, DateTimeKind.Utc)).ToUnixTimeSeconds() : 0;
 
         private static long TicksToUnix(long utcTicks)
             => utcTicks > 0 ? ((DateTimeOffset)new DateTime(utcTicks, DateTimeKind.Utc)).ToUnixTimeSeconds() : 0;

@@ -142,22 +142,6 @@ namespace KMHServerAddon.Maintenance
             return outp;
         }
 
-        private static string ReadSource(string relative)
-        {
-            try
-            {
-                string dir = AppDomain.CurrentDomain.BaseDirectory;
-                for (int i = 0; i < 8 && !string.IsNullOrEmpty(dir); i++)
-                {
-                    string candidate = Path.Combine(dir, "Source", relative);
-                    if (File.Exists(candidate)) return File.ReadAllText(candidate);
-                    candidate = Path.Combine(dir, relative);
-                    if (File.Exists(candidate)) return File.ReadAllText(candidate);
-                    dir = Path.GetDirectoryName(dir);
-                }
-            }
-            catch { }
-            return null;
-        }
+        private static string ReadSource(string relative) => KmhSourceProbe.Read(relative);
     }
 }

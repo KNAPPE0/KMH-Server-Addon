@@ -48,6 +48,7 @@ namespace KMHServerAddon.Features.Enforcement
         }
 
         internal static bool HoldPostLoginForTest(ServerClient client) => HoldPostLogin(client);
+        internal static void AdmitUnheldForTest(ServerClient client) => AdmittedUnheld.AddOrUpdate(client, true);
 
         // RWT's own refusals (ban, whitelist, version, mods) never reach PostLogin, and what came with the login must not run.
         internal static bool InstallDenyHold(Harmony harmony)
@@ -97,7 +98,7 @@ namespace KMHServerAddon.Features.Enforcement
                 throw new InvalidOperationException("Colony Nexus admission: RWT Listener has no TargetClient.");
             harmony.Patch(enqueue, prefix: new HarmonyMethod(typeof(EnforcementAdmission), nameof(FilterPacket)));
             KmhRouter.RegisterHandler(VerifyKind, OnVerified);
-            KmhRouter.RegisterHandler(FailKind, (c, e) => { if (Matches(c, e)) Fail(c, "client declined or could not apply"); });
+            KmhRouter.RegisterHandler(FailKind, (c, e) => { if (Matches(c, e)) Fail(c, "client declined or could not apply: " + ClientReason(e?.GetString("reason"))); });
             Ready = true;
             ServerLog.Diag("Colony Nexus admission RWT assembly: " + typeof(PM_Login).Assembly.FullName
                 + "; SHA256=" + RwtAssemblyHash() + "; target=" + _postLogin);
@@ -186,7 +187,7 @@ namespace KMHServerAddon.Features.Enforcement
 
             await System.Threading.Tasks.Task.Delay(AdmissionTimeout - HelloTimeout);
             lock (session.Sync)
-                if (session.State != EnforcementAdmissionSession.Phase.Released) Fail(client, "admission timed out");
+                if (session.Pending) Fail(client, $"admission timed out: the client did not confirm its settings within {(int)AdmissionTimeout.TotalMinutes} minutes");
         }
 
         internal static bool HandleHello(ServerClient client)
@@ -243,8 +244,21 @@ namespace KMHServerAddon.Features.Enforcement
         {
             if (client == null) return;
             if (Sessions.TryGetValue(client, out var s)) s.Fail();
-            ServerLog.Warn("Colony Nexus admission refused: " + reason);
+            ServerLog.Warn($"Colony Nexus admission refused for {client.GetData<UserFile>()?.Username ?? "a connection not logged in yet"}: {reason}");
             client.Listener?.MarkForDisconnect();
+        }
+
+        // The client's own words are untrusted and may reach the Discord console feed: letters, digits and plain punctuation only.
+        internal static string ClientReason(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "no reason given";
+            var sb = new System.Text.StringBuilder(Math.Min(raw.Length, 160));
+            foreach (char c in raw)
+            {
+                if (sb.Length >= 160) break;
+                sb.Append(char.IsLetterOrDigit(c) || " .,:;'()-/".IndexOf(c) >= 0 ? c : ' ');
+            }
+            return sb.ToString().Trim();
         }
 
         private static string PolicyFor(ServerClient client)

@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
 using KMHServerAddon.Features.Enforcement;
 using KMHServerAddon.Persistence;
 
@@ -11,11 +14,7 @@ namespace KMHServerAddon.Maintenance
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             Check("Ledger: an append that fails leaves the entry pending, and the retry writes it once", () =>
             {
@@ -70,21 +69,83 @@ namespace KMHServerAddon.Maintenance
             Check("Shutdown: mutations stop and the scheduler drains before the final flush", () =>
             {
                 bool openBefore = KmhAdmission.AllowsValueMutation(KmhIngress.ClientApi, out _);
+                int flushes0 = KmhShutdown.FlushesForTest;
                 KmhShutdown.Begin();
 
                 bool barred    = !KmhAdmission.AllowsValueMutation(KmhIngress.ClientApi, out _);
                 // Recovery stays privileged, or the very steps that reach a durable state are gated against it.
                 bool recoveryOk = KmhAdmission.AllowsValueMutation(KmhIngress.Recovery, out _);
                 bool drained   = !KmhScheduler.IsBusy;
-                bool idempotent = true;
                 KmhShutdown.Begin();   // ProcessExit can fire alongside an explicit stop
+                bool idempotent = KmhShutdown.FlushesForTest == flushes0 + 1;
 
                 KmhShutdown.ResetForTest();
                 bool reopened = KmhAdmission.AllowsValueMutation(KmhIngress.ClientApi, out _);
                 bool ok = openBefore && barred && recoveryOk && drained && idempotent && reopened;
-                return (ok, ok ? "ordinary mutation barred, recovery still allowed, scheduler idle at flush time"
+                return (ok, ok ? "ordinary mutation barred, recovery still allowed, scheduler idle, one flush for two stops"
                               : $"openBefore={openBefore}, barred={barred}, recoveryOk={recoveryOk}, " +
-                                $"schedulerIdle={drained}, reopened={reopened}");
+                                $"schedulerIdle={drained}, flushes={KmhShutdown.FlushesForTest - flushes0}, reopened={reopened}");
+            });
+
+            Check("Shutdown: SIGTERM and SIGINT are hooked and held, in the server and in its launcher", () =>
+            {
+                bool listed = Array.IndexOf(KmhShutdown.StopSignals, PosixSignal.SIGTERM) >= 0
+                           && Array.IndexOf(KmhShutdown.StopSignals, PosixSignal.SIGINT) >= 0;
+                bool server = KmhIlReader.CallsMadeBy("KMHServerAddon.Main_", "RegisterShutdownFlush").Contains("HookStopSignals");
+                bool launcher = KmhIlReader.CallsMadeBy("KMHServerAddon.Bootstrap", "ReExecWithR2RDisabled").Contains("HookStopSignals");
+                // A live Linux server already holds them; anywhere else they are hooked for the check and unhooked after.
+                bool mine = KmhShutdown.SignalHooksHeld == 0;
+                int onThisHost = KmhShutdown.SignalHooksHeld;
+                if (mine)
+                {
+                    KmhShutdown.HookStopSignals(() => { });
+                    onThisHost = KmhShutdown.SignalHooksHeld;
+                    KmhShutdown.HookStopSignals(() => { }, windows: false);
+                }
+                int held = KmhShutdown.SignalHooksHeld;
+                if (mine) KmhShutdown.UnhookStopSignalsForTest();
+                bool platform = onThisHost == (OperatingSystem.IsWindows() ? 0 : KmhShutdown.StopSignals.Length);
+                bool ok = listed && server && launcher && platform && held == KmhShutdown.StopSignals.Length;
+                return (ok, $"listed={listed}, server={server}, launcher={launcher}, onThisHost={onThisHost} "
+                          + $"(windows={OperatingSystem.IsWindows()}), held={held}/{KmhShutdown.StopSignals.Length}");
+            });
+
+            Check("Shutdown: a stop signal saves before it exits; a second signal waits for that save, and nothing flushes twice", () =>
+            {
+                bool openBefore = KmhAdmission.AllowsValueMutation(KmhIngress.ClientApi, out _);
+                int flushes0 = KmhShutdown.FlushesForTest;
+                var holding = new ManualResetEventSlim();
+                var release = new ManualResetEventSlim();
+                // A move in flight holds the first flush at WaitForIdle, where a second signal could exit under it.
+                new Thread(() => { KmhValueOps.Enter(); holding.Set(); release.Wait(10000); KmhValueOps.Leave(); }) { IsBackground = true }.Start();
+                var ctx = new[] { new PosixSignalContext(PosixSignal.SIGINT), new PosixSignalContext(PosixSignal.SIGTERM) };
+                var exited = new[] { new ManualResetEventSlim(), new ManualResetEventSlim() };
+                var codes = new[] { -1, -1 };
+                void Signal(int i) => new Thread(() => KmhShutdown.OnStopSignal(ctx[i], KmhShutdown.Begin, c => { codes[i] = c; exited[i].Set(); }))
+                                      { IsBackground = true }.Start();
+                bool early;
+                try
+                {
+                    holding.Wait(2000);
+                    Signal(0);
+                    var sw = Stopwatch.StartNew();
+                    while (!KmhShutdown.InProgress && sw.ElapsedMilliseconds < 2000) Thread.Sleep(5);
+                    Signal(1);
+                    early = exited[0].Wait(400) || exited[1].IsSet;
+                }
+                finally { release.Set(); }
+                // As long as a second signal waits: durable writes on a slow disk outlast 20 s.
+                bool both = exited[0].Wait(60000) && exited[1].Wait(60000);
+
+                KmhShutdown.Begin();   // the ProcessExit that the handler's Environment.Exit raises
+                KmhShutdown.ResetForTest();
+                bool reopened = KmhAdmission.AllowsValueMutation(KmhIngress.ClientApi, out _);
+                bool cancelled = ctx[0].Cancel && ctx[1].Cancel;
+                bool flushedOnce = KmhShutdown.FlushesForTest == flushes0 + 1;
+                bool ok = openBefore && !early && both && codes[0] == 0 && codes[1] == 0 && cancelled && flushedOnce && reopened;
+                return (ok, ok ? "both signals cancelled, neither exited until the one flush finished"
+                              : $"openBefore={openBefore}, exitedDuringFlush={early}, bothExited={both}, codes={codes[0]}/{codes[1]}, "
+                                + $"cancelled={cancelled}, flushes={KmhShutdown.FlushesForTest - flushes0}, reopened={reopened}");
             });
 
             Check("Video queue: a backlog is bounded rather than growing until the process dies", () =>

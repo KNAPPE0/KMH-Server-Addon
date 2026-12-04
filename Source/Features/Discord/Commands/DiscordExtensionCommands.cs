@@ -74,11 +74,11 @@ namespace KMHServerAddon.Features.Discord
                 for (int i = 1; i < parts.Length; i++) _args.Add(parts[i]);
                 RawArgs = _args.Count > 0 ? string.Join(" ", _args) : "";
 
-                AuthorDisplay  = message?.Author?.Username ?? "";
+                AuthorDisplay  = string.IsNullOrEmpty(message?.Author?.Display) ? message?.Author?.Username ?? "" : message.Author.Display;
                 AuthorId       = message?.Author?.Id ?? 0;
                 ChannelId      = message?.Channel?.Id ?? 0;
                 LinkedUsername = AuthorId != 0
-                    ? (LinkedAccountsStore.FindUsernameByDiscordId(AuthorId) ?? "")
+                    ? (DiscordIdentity.PlayerFor(AuthorId, DiscordIdentity.Act) ?? "")
                     : "";
                 // An extension acts as this name, so a banned or frozen account reaches it as nobody.
                 if (Features.Moderation.BanGate.IsBannedAccount(LinkedUsername)

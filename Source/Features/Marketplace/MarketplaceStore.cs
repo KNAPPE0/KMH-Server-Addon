@@ -18,16 +18,15 @@ namespace KMHServerAddon.Features.Marketplace
         private static long _lifetimeSilverTraded    = 0;
         private static bool _housePoolSeeded         = false;
 
+        // Every save and announcement starts a new generation, so a refresh frame built before a change is never reused after it.
+        private static long _generation;
+        internal static long Generation => System.Threading.Interlocked.Read(ref _generation);
+        internal static void NoteChanged() => System.Threading.Interlocked.Increment(ref _generation);
+
         // Deliberately coarse and never cached, because being wrong here shows one player another's hidden listing.
         public static HashSet<string> SellersWithGuildOnlyListings()
         {
-            HashSet<string> sellers = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
-            lock (_lock)
-                foreach (MarketplaceListing l in _byId.Values)
-                    if (l != null && !string.IsNullOrEmpty(l.SellerUsername)
-                        && !string.Equals(l.Visibility, Guilds.GuildVisibility.Public, System.StringComparison.OrdinalIgnoreCase))
-                        sellers.Add(l.SellerUsername);
-            return sellers;
+            lock (_lock) return Guilds.GuildVisibility.OwnersOfNonPublic(_byId.Values, l => l.SellerUsername, l => l.Visibility);
         }
 
         // A visibility hook is opaque and may answer per caller, so nothing is shared while one is registered.
@@ -55,9 +54,8 @@ namespace KMHServerAddon.Features.Marketplace
         public static MarketplaceSnapshot BuildSnapshot(string callerUsername)
         {
             MarketplaceSnapshot s = new MarketplaceSnapshot();
-            string callerGuild = string.IsNullOrEmpty(callerUsername)
-                ? null
-                : Guilds.GuildStore.CurrentGuildOf(callerUsername);
+            Guilds.GuildVisibility.Reach reach = Guilds.GuildStore.ReachOf(callerUsername,
+                string.IsNullOrEmpty(callerUsername) ? null : SellersWithGuildOnlyListings());
             lock (_lock)
             {
                 s.Revision                = Util.KmhSnapshotRevision.Next();
@@ -68,15 +66,8 @@ namespace KMHServerAddon.Features.Marketplace
 
                 s.Listings = new List<MarketplaceListing>(_byId.Count);
                 foreach (MarketplaceListing l in _byId.Values)
-                {
-                    bool isMine = !string.IsNullOrEmpty(callerUsername) &&
-                                  string.Equals(l.SellerUsername, callerUsername, System.StringComparison.OrdinalIgnoreCase);
-                    if (!isMine &&
-                        !Guilds.GuildVisibility.IsVisibleTo(l.SellerTreasuryKey, l.Visibility, callerGuild, prefetched: true))
-                        continue;
-
-                    s.Listings.Add(CopyForWire(l));
-                }
+                    if (reach.SeesAs(callerUsername, l.SellerUsername, l.SellerTreasuryKey, l.Visibility))
+                        s.Listings.Add(CopyForWire(l));
             }
             // Outside the lock: a hook is third-party code that may call back into KMH. A seller always sees their own.
             if (Extensibility.KmhHooks.Instance.HasMarketplaceVisibility && s.Listings.Count > 0)
@@ -84,9 +75,7 @@ namespace KMHServerAddon.Features.Marketplace
                 var kept = new List<MarketplaceListing>(s.Listings.Count);
                 foreach (MarketplaceListing l in s.Listings)
                 {
-                    bool isMine = !string.IsNullOrEmpty(callerUsername) &&
-                                  string.Equals(l.SellerUsername, callerUsername, System.StringComparison.OrdinalIgnoreCase);
-                    if (isMine || Extensibility.KmhHooks.Instance.CheckMarketplaceVisible(
+                    if (Guilds.GuildVisibility.Owns(callerUsername, l.SellerUsername) || Extensibility.KmhHooks.Instance.CheckMarketplaceVisible(
                                       callerUsername, l.Id, l.SellerUsername, l.ItemDefName))
                         kept.Add(l);
                 }
@@ -116,6 +105,7 @@ namespace KMHServerAddon.Features.Marketplace
             if (string.IsNullOrEmpty(sellerUsername)) { reason = "No seller.";        return 0; }
             if (string.IsNullOrEmpty(itemDefName))    { reason = "No item.";          return 0; }
             if (qty <= 0)                             { reason = "Quantity must be > 0."; return 0; }
+            if ((reason = Guilds.GuildVisibility.GuildOnlyRefusal(sellerUsername, visibility)) != null) return 0;
             qualityIndex = Util.ItemKey.Clamp(qualityIndex);
             stuffDefName = stuffDefName ?? "";
 
@@ -165,7 +155,7 @@ namespace KMHServerAddon.Features.Marketplace
 
             long assignedId = 0;
             long now = DateTime.UtcNow.Ticks;
-            bool overCap;
+            bool overCap, saved = false;
             lock (_lock)
             {
                 // Re-checked because escrow released the lock, so a concurrent post could have taken the last slot.
@@ -191,6 +181,10 @@ namespace KMHServerAddon.Features.Marketplace
                         StuffDefName      = stuffDefName,
                         Visibility        = Guilds.GuildVisibility.Normalize(visibility),
                     };
+                    // Saved before the lock is let go: a buy landing between the insert and a failed save took goods the
+                    // rollback then refunded in full.
+                    saved = SaveToDisk();
+                    if (!saved) _byId.Remove(assignedId);
                 }
             }
             if (overCap)
@@ -201,9 +195,8 @@ namespace KMHServerAddon.Features.Marketplace
                 return 0;
             }
             // The goods already left the treasury, so an unwritten post is undone and the escrow handed straight back.
-            if (!SaveToDisk())
+            if (!saved)
             {
-                lock (_lock) _byId.Remove(assignedId);
                 RefundPostOnMarker(post, sellerUsername, escrowKey, qty, "marketplace post could not be saved");
                 Transactions.KmhTransactionRepository.Settle(post);
                 reason = "The server couldn't save that listing - your items were returned. Try again shortly.";
@@ -225,6 +218,7 @@ namespace KMHServerAddon.Features.Marketplace
             if (string.IsNullOrEmpty(sellerUsername)) { reason = "No seller.";        return 0; }
             if (string.IsNullOrEmpty(fingerprint))    { reason = "No item.";          return 0; }
             if (qty <= 0)                             { reason = "Quantity must be > 0."; return 0; }
+            if ((reason = Guilds.GuildVisibility.GuildOnlyRefusal(sellerUsername, visibility)) != null) return 0;
 
             Economy.EconomyConfig cfg = Economy.EconomyConfig.Current;
             int milli = unitPriceMilli > 0 ? unitPriceMilli : (int)System.Math.Min(int.MaxValue, (long)System.Math.Max(0, unitPriceSilver) * 1000);
@@ -246,40 +240,17 @@ namespace KMHServerAddon.Features.Marketplace
                 { reason = $"You already have the max {cfg.Marketplace.MaxOpenListingsPerUser} open listings."; return 0; }
             }
 
-            // Id first so the vault can stamp its marker; the row then holds the exact instances, as a rebuilt copy loses state.
-            Transactions.KmhTransaction post = Transactions.KmhTransactionRepository.PrepareTake(
-                sellerUsername, Transactions.KmhTxType.Listing, "marketplace post (full state)", 0);
-            if (post == null) { reason = "No seller."; return 0; }
-
-            List<Items.KmhThingPayload> escrow = Treasury.TreasuryStore.WithdrawPayloadsForTxn(
-                sellerUsername, fingerprint, qty, post.TakeMarker, note: "marketplace post escrow",
-                refundMarker: post.RefundMarker);
-            if (escrow == null || escrow.Count == 0) { reason = "Your treasury doesn't have that item to list."; return 0; }
-            int totalUnits = 0; foreach (Items.KmhThingPayload p in escrow) totalUnits += p.StackCount;
+            // The row holds the exact instances, as a rebuilt copy loses state.
+            List<Items.KmhThingPayload> escrow = Items.KmhPayloadEscrow.TakeForPost(
+                sellerUsername, fingerprint, qty, "marketplace post", "listing", "list", out Transactions.KmhTransaction post, out reason);
+            if (escrow == null) return 0;
+            int totalUnits = Items.KmhPayloadEscrow.TotalUnits(escrow);
             Items.KmhThingPayload meta = escrow[0];
-
-            if (!Transactions.KmhTransactionRepository.CommitTake(post, escrow))
-            {
-                Treasury.TreasuryStore.ReturnPendingTake(sellerUsername, post.TakeMarker, post.RefundMarker, escrow,
-                                                        "marketplace post could not be recorded");
-                reason = "The server couldn't record that listing - your items were returned.";
-                return 0;
-            }
-            // False only for a missing owner or marker: a refused save keeps the clear in memory for the save retry.
-            if (!Treasury.TreasuryStore.ClearPendingTake(sellerUsername, post.TakeMarker))
-            {
-                Treasury.TreasuryStore.DepositEscrowOnce(sellerUsername, post.RefundMarker, 0, null, escrow,
-                                                        "marketplace post could not be recorded");
-                reason = "The server couldn't record that listing - your items were returned.";
-                return 0;   // the transaction row stays open, so boot reconciliation still sees this
-            }
 
             // The def is known only after the pop, so a refusal returns it on the row's refund marker, the key recovery would use.
             if (!CheckUnderpricing(meta.DefName, sellerUsername, milli, out reason))
             {
-                Treasury.TreasuryStore.DepositEscrowOnce(sellerUsername, post.RefundMarker, 0, null, escrow,
-                                                        "marketplace post rejected - refund");
-                Transactions.KmhTransactionRepository.Settle(post);
+                RefundPost(post, sellerUsername, escrow, "marketplace post rejected - refund");
                 return 0;
             }
             // The same veto the compact path asks, once the def is known; a gear listing is still a listing.
@@ -287,15 +258,13 @@ namespace KMHServerAddon.Features.Marketplace
                 new KMH.Sdk.Server.Hooks.KmhMarketplaceListingContext(sellerUsername, meta.DefName, totalUnits, milli / 1000.0));
             if (vetoed.Denied)
             {
-                Treasury.TreasuryStore.DepositEscrowOnce(sellerUsername, post.RefundMarker, 0, null, escrow,
-                                                        "marketplace post vetoed - refund");
-                Transactions.KmhTransactionRepository.Settle(post);
+                RefundPost(post, sellerUsername, escrow, "marketplace post vetoed - refund");
                 reason = vetoed.Reason;
                 return 0;
             }
 
             long assignedId = 0, now = DateTime.UtcNow.Ticks;
-            bool overCap;
+            bool overCap, saved = false;
             lock (_lock)
             {
                 overCap = OpenListingsLocked(sellerUsername) >= cfg.Marketplace.MaxOpenListingsPerUser;
@@ -323,23 +292,20 @@ namespace KMHServerAddon.Features.Marketplace
                         StateFingerprint  = fingerprint,
                         StateNote         = Items.KmhItemSafety.DescribeStateForLedger(meta),
                     };
+                    saved = SaveToDisk();
+                    if (!saved) _byId.Remove(assignedId);
                 }
             }
             if (overCap)
             {
-                Treasury.TreasuryStore.DepositEscrowOnce(sellerUsername, post.RefundMarker, 0, null, escrow,
-                                                        "marketplace post refund (listing limit reached)");
-                Transactions.KmhTransactionRepository.Settle(post);
+                RefundPost(post, sellerUsername, escrow, "marketplace post refund (listing limit reached)");
                 reason = $"You already have the max {cfg.Marketplace.MaxOpenListingsPerUser} open listings - your items were returned.";
                 return 0;
             }
             // Payloads cannot be re-created from a def name, so an unwritten listing hands the exact instances back.
-            if (!SaveToDisk())
+            if (!saved)
             {
-                lock (_lock) _byId.Remove(assignedId);
-                Treasury.TreasuryStore.DepositEscrowOnce(sellerUsername, post.RefundMarker, 0, null, escrow,
-                                                        "marketplace post could not be saved");
-                Transactions.KmhTransactionRepository.Settle(post);
+                RefundPost(post, sellerUsername, escrow, "marketplace post could not be saved");
                 reason = "The server couldn't save that listing - your items were returned. Try again shortly.";
                 return 0;
             }
@@ -432,9 +398,6 @@ namespace KMHServerAddon.Features.Marketplace
         }
 
         // Server-initiated, so there is no caller to validate; returns the seller so the sweeper can push them.
-        public static bool ExpireListing(long listingId, out string sellerUsername)
-            => ExpireListing(listingId, out sellerUsername, out _, out _);
-
         public static bool ExpireListing(long listingId, out string sellerUsername, out string itemDefName, out int returnedQty)
         {
             sellerUsername = null; itemDefName = null; returnedQty = 0;
@@ -461,13 +424,7 @@ namespace KMHServerAddon.Features.Marketplace
                 foreach (MarketplaceListing l in _byId.Values)
                 {
                     if (l == null || !string.Equals(l.SellerUsername, username, StringComparison.OrdinalIgnoreCase)) continue;
-                    long item = 0;
-                    if (l.EscrowPayloads != null)
-                        foreach (Items.KmhThingPayload p in l.EscrowPayloads)
-                            item += Items.KmhItemSafety.GetTrustedMarketValue(p?.DefName ?? "") * Math.Max(1, p?.StackCount ?? 1);
-                    if (item <= 0 && l.RemainingQty > 0)
-                        item = Items.KmhItemSafety.GetTrustedMarketValue((l.ItemDefName ?? "").Split('|')[0]) * l.RemainingQty;
-                    v += item;
+                    v += Items.KmhItemSafety.LotValue(l.EscrowPayloads, l.ItemDefName, l.RemainingQty);
                 }
             return v;
         }
@@ -589,20 +546,9 @@ namespace KMHServerAddon.Features.Marketplace
             if (tx == null) return false;
             seller = listing.SellerUsername;
             refundedQty = RefundableQty(seller, remaining);
+            // An invalid seller means the goods are held in recovery rather than dropped.
             if (refundedQty > 0)
-            {
-                bool hasPayloads = listing.EscrowPayloads != null && listing.EscrowPayloads.Count > 0;
-                if (tx != null && (tx.CounterItems?.Count > 0 || tx.CounterPayloads?.Count > 0)
-                    && Treasury.TreasuryStore.DepositEscrowOnce(seller, tx.CounterMarker, 0, tx.CounterItems, tx.CounterPayloads,
-                                                               $"admin cancel listing #{listingId}"))
-                    listing.EscrowPayloads = null;
-                else if (hasPayloads)
-                    RefundPayloadsTo(seller, listing, $"admin cancel listing #{listingId}");
-                else if (!Treasury.TreasuryStore.DepositItem(seller, Util.ItemKey.Compose(listing.ItemDefName, listing.StuffDefName, listing.QualityIndex), refundedQty, note: $"admin cancel listing #{listingId}"))
-                    // An invalid seller means the goods are held in recovery rather than dropped.
-                    Features.Recovery.RecoveryStore.HoldItem(seller, Items.KmhItemSafety.MarkLegacyPartial(listing.ItemDefName, listing.StuffDefName, listing.QualityIndex, refundedQty, listing.ItemDefName),
-                        $"admin cancel listing #{listingId}", "seller invalid on refund");
-            }
+                ReturnListingEscrow(tx, seller, listing, refundedQty, $"admin cancel listing #{listingId}", "seller invalid on refund");
             Transactions.KmhTransactionRepository.Settle(tx);
             Extensibility.KmhEventBus.Instance.RaiseMarketplaceCancel(new KMH.Sdk.Server.Events.MarketplaceCancelEvent
             { ListingId = listingId, SellerUsername = seller, RemainingQty = remaining });
@@ -640,7 +586,36 @@ namespace KMHServerAddon.Features.Marketplace
         private static readonly Dictionary<string, PendingReserve> _pendingReserves =
             new Dictionary<string, PendingReserve>(StringComparer.Ordinal);
 
-        internal static int PendingReserveCountForTest { get { lock (_lock) return _pendingReserves.Count; } }
+
+        // The newest save ticket that reached disk, so a buy can tell whether its cleared note was written yet.
+        private static long _savedThrough;
+
+        private static void RefundPost(Transactions.KmhTransaction post, string seller, List<Items.KmhThingPayload> escrow, string note)
+            => Items.KmhPayloadEscrow.RefundPost(post, seller, escrow, note, "Marketplace");
+
+        // Boot drops a note whose ledger row it finds, but the ledger prunes finished rows, so the note must not linger.
+        private static void SaveIfNoteStillOnDisk(long clearedAt)
+        {
+            bool stale;
+            lock (_lock) stale = _savedThrough < clearedAt;
+            if (stale) SaveToDisk();
+        }
+
+        private static readonly List<string> _releasedBuys = new List<string>();
+        internal const int MaxReleasedBuys = 512;
+
+        private static void NoteReleasedLocked(string txId)
+        {
+            if (string.IsNullOrEmpty(txId) || _releasedBuys.Contains(txId)) return;
+            _releasedBuys.Add(txId);
+            if (_releasedBuys.Count > MaxReleasedBuys) _releasedBuys.RemoveRange(0, _releasedBuys.Count - MaxReleasedBuys);
+        }
+
+        public static bool ReleasedBuy(string txId)
+        {
+            if (string.IsNullOrEmpty(txId)) return false;
+            lock (_lock) return _releasedBuys.Contains(txId);
+        }
 
         // Runs before anything else can touch a listing: a record whose transaction never landed is units that
         // are in no listing, no vault and no ledger, which is the one outcome with nobody to complain to.
@@ -730,7 +705,6 @@ namespace KMHServerAddon.Features.Marketplace
             bool removedOnReserve;
             Transactions.KmhTransaction tx;
             List<Items.KmhThingPayload> soldPayloads = null;
-            string buyerGuild = Guilds.GuildStore.CurrentGuildOf(buyerUsername);
 
             // Read out first so the checks below run with no lock held, one of them being a third-party callback.
             string peekSeller, peekDef;
@@ -751,6 +725,7 @@ namespace KMHServerAddon.Features.Marketplace
 
             // A frozen seller's goods may be what they minted; staff decide before anyone pays for them.
             if (Moderation.KmhEconomyGuard.IsFrozen(peekSeller)) return false;
+            Guilds.GuildVisibility.Reach reach = Guilds.GuildStore.ReachOf(buyerUsername, new[] { peekSeller });
 
             // Consulted before the lock, so it is best-effort by contract rather than atomic with the sale.
             if (Extensibility.KmhHooks.Instance.HasMarketplaceVisibility
@@ -764,7 +739,7 @@ namespace KMHServerAddon.Features.Marketplace
                 if (string.Equals(listing.SellerUsername, buyerUsername, StringComparison.OrdinalIgnoreCase))
                     return false;
                 // Enforced on the action too, since a crafted client could target a hidden listing by id.
-                if (!Guilds.GuildVisibility.IsVisibleTo(listing.SellerTreasuryKey, listing.Visibility, buyerGuild, prefetched: true))
+                if (!reach.Sees(listing.SellerUsername, listing.SellerTreasuryKey, listing.Visibility))
                     return false;
                 qtyToSell = Math.Min(qty, listing.RemainingQty);
                 if (qtyToSell <= 0) return false;
@@ -837,39 +812,44 @@ namespace KMHServerAddon.Features.Marketplace
                 return false;
             }
 
-            // The ledger answers for these units from here, so the record has nothing left to say. Losing this
-            // save is harmless: boot finds the transaction and drops the record without moving anything.
-            lock (_lock) _pendingReserves.Remove(tx.Id);
-            SaveToDisk();
+            // The ledger answers for these units from here, so the record has nothing left to say. Not saved on its own:
+            // boot drops a record whose transaction it finds, and the house credit's save below carries the removal.
+            long clearedAt;
+            lock (_lock) { _pendingReserves.Remove(tx.Id); clearedAt = JsonFileStore.NextSequence(); }
 
             AtBuyPhaseForTest?.Invoke("recorded");
 
             if (!Treasury.TreasuryStore.WithdrawSilverForTxn(buyerUsername, cost, tx.TakeMarker, note: $"marketplace buy listing #{listingId}"))
             {
                 // A concurrent cancel may have orphaned the listing, so reserved units go to the seller instead.
-                bool refundReservedToSeller = false;
+                bool refundReservedToSeller = false, released = true;
                 lock (_lock)
                 {
                     if (_byId.ContainsKey(listingId) || removedOnReserve)
                     {
                         UnreserveLocked(listing, listingId, qtyToSell, soldPayloads);
-                        // The reservation is on disk, so undoing it in memory alone strands the units on a buy that never happened.
-                        SaveToDisk();
+                        // Saved with the returned units, so boot never also refunds them to the seller.
+                        NoteReleasedLocked(tx.Id);
+                        released = SaveToDisk();
                     }
                     else refundReservedToSeller = true;   // listing closed mid-buy by another thread
                 }
+                SaveIfNoteStillOnDisk(clearedAt);
+                AtBuyPhaseForTest?.Invoke("charge-failed");
                 if (refundReservedToSeller)
                 {
+                    // Boot compensation uses the same marker, so the units go back once between the two.
                     string rbNote = $"marketplace listing #{listingId} closed mid-buy - reserved units refunded";
-                    if (soldPayloads != null)
-                        foreach (Items.KmhThingPayload sp in soldPayloads)
-                            Items.KmhPayloadEscrow.Deliver(listing.SellerUsername, sp, rbNote,
-                                                           "reserved units could not be returned to the seller");
-                    else
-                        Items.KmhPayloadEscrow.DeliverCompact(listing.SellerUsername,
-                            Util.ItemKey.Compose(listing.ItemDefName, listing.StuffDefName, listing.QualityIndex), qtyToSell,
-                            rbNote, "reserved units could not be returned to the seller");
+                    if (!Treasury.TreasuryStore.DepositEscrowOnce(listing.SellerUsername, tx.CounterMarker, 0, tx.CounterItems, tx.CounterPayloads, rbNote))
+                    {
+                        Diagnostics.ServerLog.Error($"Marketplace: reserved units of buy {tx.Id} could not be returned to {listing.SellerUsername} yet - the row stays open and the next boot returns them.");
+                        sellerUsername = null;
+                        return false;
+                    }
                 }
+                // Units put back in a listing the disk has not taken: the row keeps naming them, so boot either finds the
+                // release saved or returns them to the seller.
+                if (!released) { sellerUsername = null; return false; }
                 // The units are back with the listing or the seller, so the ledger must not also owe them.
                 tx.CounterItems.Clear();
                 tx.CounterPayloads.Clear();
@@ -907,11 +887,13 @@ namespace KMHServerAddon.Features.Marketplace
                 tx.PayoutSilver = 0; tx.HouseTax = 0; tx.GuildTax = 0;
                 tx.Advance(Transactions.KmhTxState.Failed);
                 Transactions.KmhTransactionRepository.Compensate(tx);
+                SaveIfNoteStillOnDisk(clearedAt);
                 sellerUsername = null;
                 return false;
             }
 
             CompletePurchase(tx);
+            SaveIfNoteStillOnDisk(clearedAt);
 
             lock (_lock)
             {
@@ -922,8 +904,8 @@ namespace KMHServerAddon.Features.Marketplace
             PlayerStats.PlayerStatsStore.AddSalesEarned(listing.SellerUsername, sellerNet);
             PlayerStats.PlayerStatsStore.RecordSale(listing.SellerUsername, qtyToSell, cost);
             PlayerStats.PlayerStatsStore.RecordPurchase(buyerUsername, qtyToSell, cost);
-            SaveToDisk();
-            Extensibility.KmhEventBus.Instance.RaiseMarketplaceBuy(new KMH.Sdk.Server.Events.MarketplaceBuyEvent { ListingId = listingId, BuyerUsername = buyerUsername, SellerUsername = sellerUsername, ItemDefName = listing.ItemDefName, QtyBought = qtyToSell, TotalSilverPaid = cost });
+            // Not saved here: every leg above wrote itself, and the display-only counters ride this store's next save.
+            Extensibility.KmhEventBus.Instance.RaiseMarketplaceBuy(new KMH.Sdk.Server.Events.MarketplaceBuyEvent { ListingId = listingId, BuyerUsername = buyerUsername, SellerUsername = sellerUsername, ItemDefName = listing.ItemDefName, QtyBought = qtyToSell, TotalSilverPaid = cost, Visibility = Guilds.GuildVisibility.Normalize(listing.Visibility) });
             boughtQty  = qtyToSell;
             paidSilver = cost;
             return true;
@@ -1082,24 +1064,8 @@ namespace KMHServerAddon.Features.Marketplace
 
         internal static long BoostPaidTodayForTest(string seller) { lock (_lock) return BoostPaidLocked(seller); }
 
-        // The fee already came out of the payer, so a credit that will not stick is parked back to them.
-        public static void CreditFeeToHousePool(string payer, long amount, string note)
-        {
-            if (amount <= 0) return;
-            if (TryCreditHousePool(amount, note)) return;
-            Recovery.RecoveryStore.HoldSilver(payer, amount, note, "fee could not be credited to the house pool");
-        }
-
         // No other owner to park it with, so a failed write keeps the credit in memory for the save retry rather than dropping it.
-        public static void ReturnToHousePool(long amount, string note)
-        {
-            if (amount <= 0) return;
-            lock (_lock) { _houseSilverPool += amount; }
-            Persistence.TransactionLedger.RecordHousePool(credit: true, amount: amount, note: note);
-            if (!SaveToDisk())
-                Diagnostics.ServerLog.Warn($"House pool: returned {amount} ({note}) but the store could not be written - " +
-                                           "held in memory for the save retry.");
-        }
+        public static void ReturnToHousePool(long amount, string note) => ReturnToHousePoolOnce(null, amount, note);
 
         // Saved with the balance itself, so a settlement replayed after a crash cannot add the same tax twice.
         private static readonly HashSet<string> _creditMarkers = new HashSet<string>(System.StringComparer.Ordinal);
@@ -1109,20 +1075,37 @@ namespace KMHServerAddon.Features.Marketplace
         // Lowered only by the self-test, so trimming is reached without hundreds of real saves.
         internal static int CreditMarkerWindow = MaxCreditMarkers;
 
-        // Credits once per marker. True also when this marker was already applied, since the pool holds it either way.
-        public static bool TryCreditHousePoolOnce(string marker, long amount, string note = "house-pool credit")
+        public static void ReturnToHousePoolOnce(string marker, long amount, string note)
         {
-            if (string.IsNullOrEmpty(marker)) return TryCreditHousePool(amount, note);
-            if (amount <= 0) return true;
+            if (amount <= 0) return;
             lock (_lock)
             {
-                if (_creditMarkers.Contains(marker)) return true;
+                if (!string.IsNullOrEmpty(marker) && _creditMarkers.Contains(marker)) return;
                 _houseSilverPool += amount;
-                List<string> aged = AddCreditMarkerLocked(marker);
+                if (!string.IsNullOrEmpty(marker)) AddCreditMarkerLocked(marker);
+            }
+            Persistence.TransactionLedger.RecordHousePool(credit: true, amount: amount, note: note);
+            if (!SaveToDisk())
+                Diagnostics.ServerLog.Warn($"House pool: returned {amount} ({note}) but the store could not be written - " +
+                                           "held in memory for the save retry.");
+        }
+
+        // Credits once per marker (no marker: every call). True also when this marker was already applied, since the pool
+        // holds it either way. Saved and taken back under the lock, so a debit can never spend a credit the disk refused.
+        // Ledgered only once saved: a credit taken back on a failed write would otherwise leave a line describing nothing.
+        public static bool TryCreditHousePoolOnce(string marker, long amount, string note = "house-pool credit")
+        {
+            if (amount <= 0) return true;
+            bool keyed = !string.IsNullOrEmpty(marker);
+            lock (_lock)
+            {
+                if (keyed && _creditMarkers.Contains(marker)) return true;
+                _houseSilverPool += amount;
+                List<string> aged = keyed ? AddCreditMarkerLocked(marker) : null;
                 if (!SaveToDisk())
                 {
                     _houseSilverPool -= amount;
-                    UndoCreditMarkerLocked(marker, aged);
+                    if (keyed) UndoCreditMarkerLocked(marker, aged);
                     return false;
                 }
             }
@@ -1174,20 +1157,9 @@ namespace KMHServerAddon.Features.Marketplace
             foreach (string m in aged) _creditMarkers.Add(m);
         }
 
-        // False means the pool holds the silver in memory only; a caller settling value it already took needs to know.
-        // Ledgered only once saved: this one is taken back on a failed write, so an earlier line would describe nothing.
+        // False means nothing was credited; a caller settling value it already took needs to know.
         public static bool TryCreditHousePool(long amount, string note = "house-pool credit (tax/refund)")
-        {
-            if (amount <= 0) return true;
-            lock (_lock) { _houseSilverPool += amount; }
-            if (SaveToDisk())
-            {
-                Persistence.TransactionLedger.RecordHousePoolSaved(credit: true, amount: amount, note: note);
-                return true;
-            }
-            lock (_lock) { _houseSilverPool -= amount; }
-            return false;
-        }
+            => TryCreditHousePoolOnce(null, amount, note);
 
         // The only injection of new money on the server; everything after it is the closed tax loop.
         public static void SeedHousePoolOnce(long amount)
@@ -1236,6 +1208,8 @@ namespace KMHServerAddon.Features.Marketplace
                     if (state.PendingReserves != null)
                         foreach (PendingReserve p in state.PendingReserves)
                             if (p != null && !string.IsNullOrEmpty(p.TxId)) _pendingReserves[p.TxId] = p;
+                    _releasedBuys.Clear();
+                    if (state.ReleasedBuys != null) foreach (string id in state.ReleasedBuys) NoteReleasedLocked(id);
                     _boostDay = state.BoostDay;
                     _boostPaidToday.Clear();
                     if (state.BoostPaidToday != null)
@@ -1302,11 +1276,14 @@ namespace KMHServerAddon.Features.Marketplace
                 state.LifetimeSilverTraded    = _lifetimeSilverTraded;
                 state.CreditMarkers           = new List<string>(_creditMarkerOrder);
                 state.PendingReserves         = KmhDeepCopy.OfList(_pendingReserves.Values);
+                state.ReleasedBuys            = new List<string>(_releasedBuys);
                 state.BoostDay                = _boostDay;
                 state.BoostPaidToday          = new Dictionary<string, long>(_boostPaidToday, StringComparer.OrdinalIgnoreCase);
                 seq = JsonFileStore.NextSequence(); // ticket under the lock = snapshot order, so an older save can't clobber a newer
+                NoteChanged();
             }
             if (!JsonFileStore.Save(KmhDataPaths.MarketplaceFile, state, seq)) return false;
+            lock (_lock) if (seq > _savedThrough) _savedThrough = seq;
             Maintenance.KmhInvalidation.MarketplaceCommitted();
             // A house-pool line recorded before this save reaches the ledger with it, not on the flusher's next beat.
             Persistence.TransactionLedger.Flush();
@@ -1318,6 +1295,7 @@ namespace KMHServerAddon.Features.Marketplace
             public List<MarketplaceListing> Listings              { get; set; } = new List<MarketplaceListing>();
             // Absent in a file written before this existed, which reads correctly as "no reservation in flight".
             public List<PendingReserve>     PendingReserves       { get; set; } = new List<PendingReserve>();
+            public List<string>             ReleasedBuys          { get; set; } = new List<string>();
             public long                     NextId                { get; set; } = 1;
             public long                     HouseSilverPool       { get; set; } = 0;
             public bool                     HousePoolSeeded       { get; set; } = false;

@@ -59,6 +59,15 @@ namespace KMHServerAddon.Policy
                 (double)unknown.Get(K.FeePercent) == 5.0,
                 $"fee {unknown.Get(K.FeePercent)}"));
 
+            // One vocabulary rule for every enum-like setting: the known spelling, case and spaces ignored, else the fallback.
+            string spaced = Util.KmhVocabulary.Canonical(" HardCore ", KmhProfiles.All, KmhProfiles.Balanced);
+            bool vocab = spaced == KmhProfiles.Hardcore
+                      && Util.KmhVocabulary.Canonical(" ", KmhProfiles.All, KmhProfiles.Balanced) == KmhProfiles.Balanced
+                      && Util.KmhVocabulary.Canonical("Hardcorex", KmhProfiles.All, KmhProfiles.Balanced) == KmhProfiles.Balanced
+                      && (double)KmhPolicyBook.Resolve(K.System.Marketplace, " hardcore ").Get(K.FeePercent) == 12.0;
+            r.Add(("Policy: a profile or mode name matches its known spelling whatever its case or spaces, and nothing else does",
+                vocab, $"' HardCore ' -> '{spaced}'"));
+
             var report = KmhPolicyReport.Describe(KmhProfiles.Hardcore);
             int systemLines = report.FindAll(l => l.StartsWith("  ") && l.EndsWith(":")).Count;
             bool reportOk = systemLines == 10
@@ -81,6 +90,52 @@ namespace KMHServerAddon.Policy
             var afterClear = KmhPolicyBook.Resolve(K.System.Auctions, KmhProfiles.Balanced, KmhPolicyStore.Overrides(K.System.Auctions) as Dictionary<string, object>);
             bool clearOk = (double)afterClear.Get(K.FeePercent) == 5.0 && afterClear.OriginOf(K.FeePercent) == ValueOrigin.Default;
             r.Add(("Policy: store override sets then clears", setOk && clearOk, "owner override applied then reverted"));
+
+            // NaN fails every comparison, so a plain clamp passed it straight into the fee maths.
+            var nanFee = KmhPolicyBook.Resolve(K.System.Marketplace, KmhProfiles.Balanced,
+                new Dictionary<string, object> { [K.FeePercent] = double.NaN });
+            bool notTyped = !KmhPolicyStore.TryCoerce(K.System.Marketplace, K.FeePercent, "NaN", out _, out _)
+                         && !KmhPolicyStore.TryCoerce(K.System.Marketplace, K.FeePercent, "Infinity", out _, out _)
+                         && !AdminCommands.KmhConfigApply.TryParse(typeof(double), "NaN", out _, out _)
+                         && !AdminCommands.KmhConfigApply.TryParse(typeof(float), "-Infinity", out _, out _);
+            r.Add(("Policy: a NaN owner fee is held to the safe range, and NaN or Infinity cannot be typed in",
+                nanFee.Get(K.FeePercent) is double nf && nf == 0.0 && nanFee.OriginOf(K.FeePercent) == ValueOrigin.Safety && notTyped,
+                $"fee {nanFee.Get(K.FeePercent)} from {nanFee.OriginOf(K.FeePercent)}, typed NaN refused {notTyped}"));
+
+            var eco = new Features.Economy.EconomyConfig();
+            eco.Custom.DepositFeePercent = double.NaN;
+            eco.Custom.WithdrawFeePercent = double.NaN;
+            eco.Marketplace.MinUnitPrice = double.NaN;
+            Features.Economy.EconomyConfig.ClampForTest(eco);
+            var mail = new Features.Mail.MailConfig { AttachmentFeePercent = double.NaN, AttachmentFeeFlat = 3 };
+            mail.Clamp();
+            bool held = eco.Custom.DepositFeePercent == 0 && eco.Custom.WithdrawFeePercent == 0 && eco.Marketplace.MinUnitPrice == 0.001
+                     && mail.AttachmentFeePercent == 0 && mail.FeeFor(1000) == 3;
+            r.Add(("Economy: a NaN fee or price floor in a hand-edited config clamps to its floor instead of passing through", held,
+                $"deposit {eco.Custom.DepositFeePercent}, withdraw {eco.Custom.WithdrawFeePercent}, min price {eco.Marketplace.MinUnitPrice}, "
+                + $"mail fee {mail.AttachmentFeePercent} (fee on 1000 = {mail.FeeFor(1000)})"));
+
+            // A host whose culture writes "2,5" read the stored 2.5 back as text the invariant parse refused, and dropped it.
+            string policies = Persistence.KmhDataPaths.PoliciesFile;
+            string hadPolicies = System.IO.File.Exists(policies) ? System.IO.File.ReadAllText(policies) : null;
+            var culture = System.Threading.Thread.CurrentThread.CurrentCulture;
+            try
+            {
+                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(policies));
+                System.IO.File.WriteAllText(policies, "{\"Systems\":{\"marketplace\":{\"" + K.FeePercent + "\":2.5}}}");
+                System.Threading.Thread.CurrentThread.CurrentCulture = new System.Globalization.CultureInfo("de-DE");
+                KmhPolicyStore.LoadFromDisk();
+                object stored = KmhPolicyStore.All().TryGetValue("marketplace", out var sys) && sys.TryGetValue(K.FeePercent, out object v) ? v : null;
+                r.Add(("Policy: a stored decimal override survives a reload on a host that writes decimals with a comma",
+                       stored is double x && x == 2.5, $"read back {stored ?? "nothing"} under {System.Threading.Thread.CurrentThread.CurrentCulture.Name}"));
+            }
+            finally
+            {
+                System.Threading.Thread.CurrentThread.CurrentCulture = culture;
+                if (hadPolicies != null) System.IO.File.WriteAllText(policies, hadPolicies);
+                else if (System.IO.File.Exists(policies)) System.IO.File.Delete(policies);
+                KmhPolicyStore.LoadFromDisk();
+            }
 
             return r;
         }

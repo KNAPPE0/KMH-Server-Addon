@@ -18,11 +18,7 @@ namespace KMHServerAddon.Maintenance
         public static List<(string, bool, string)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             Check("World: a crafted delivery with an empty treasury credits nothing", () =>
             {
@@ -91,13 +87,20 @@ namespace KMHServerAddon.Maintenance
                         "Muffalo", "selftest hunt", "probe", 10, 5000, 60);
                     if (q == null) return (false, "could not seed a hunt quest");
 
+                    // The completion's own write must not owe it either: boot pays whatever is owed, so a crash between
+                    // that write and the drop below would pay it after all.
+                    WorldStore.ApplyContribution(q.Id, who, 10);
+                    bool owedOnDisk = WorldStore.PendingPayoutsCopy().ContainsKey(q.Id);
+                    ServerQuestDto fresh = WorldStore.CreateQuest(ServerQuestDto.KindCooperative, ServerQuestDto.ObjHunt,
+                        "Muffalo", "selftest hunt", "probe", 10, 5000, 60);
                     // The whole exploit in one line: claim the goal, collect the pot.
-                    WorldEngine.ApplyContribution(who, q.Id, 10);
+                    WorldEngine.ApplyContribution(who, fresh.Id, 10);
 
                     long paid = TreasuryStore.GetPersonalSilver(who);
                     TreasuryStore.PurgeOwnerForTest(who);
-                    return (paid == 0, paid == 0 ? "quest completed on the claim, but paid nothing"
-                                                 : $"a claimed hunt paid {paid} silver");
+                    bool ok = paid == 0 && !owedOnDisk;
+                    return (ok, ok ? "quest completed on the claim, owed nothing and paid nothing"
+                                   : $"a claimed hunt paid {paid} silver; written down as owed={owedOnDisk}");
                 }
                 finally { WorldConfig.ApplyForTest(saved); }
             });
@@ -207,6 +210,84 @@ namespace KMHServerAddon.Maintenance
                 }
             });
 
+            Check("World: a world quest's house-pool reserve is returned once, whichever way the quest ends and however often", () =>
+            {
+                long fakeId = 900_000_000L + new Random().Next(1, 1_000_000);
+                long pool0 = Features.Marketplace.MarketplaceStore.HousePoolBalance();
+                WorldEngine.ReturnReserveOnce(fakeId, 37, "selftest expired");
+                WorldEngine.ReturnReserveOnce(fakeId, 37, "selftest expired again");
+                WorldEngine.ReturnReserveOnce(fakeId, 37, "selftest cancelled");
+                long returned = Features.Marketplace.MarketplaceStore.HousePoolBalance() - pool0;
+                Features.Marketplace.MarketplaceStore.TryDebitHousePool(returned, "selftest reserve taken back");
+                const string Engine = "KMHServerAddon.Features.World.WorldEngine";
+                bool wired = true;
+                foreach (string m in new[] { "Tick", "EndWorldQuest", "FinishCompletion" })
+                {
+                    List<string> calls = KmhIlReader.CallsMadeBy(Engine, m, m == "Tick" ? 1 : -1);
+                    wired &= calls.Contains("ReturnReserveOnce") && !calls.Contains("ReturnToHousePool");
+                }
+                bool keyed = WorldEngine.ReserveMarker(5).Contains(":" + Features.Economy.KmhEconomyReset.Generation + ":");
+                // Expiry and an admin's cancel both end an operation, so both give its director slot and outpost back.
+                bool released = KmhIlReader.CallsMadeBy(Engine, "Tick", 1).Contains("Abandon")
+                             && KmhIlReader.CallsMadeBy(Engine, "EndWorldQuest", -1).Contains("Abandon");
+                return (returned == 37 && wired && keyed && released,
+                        $"returned={returned} (37 once) wired={wired} generationKeyed={keyed} every ending releases the operation={released}");
+            });
+
+            Check("Catalog: unpinning reverts to what a client vouched for, or to nothing, never the owner's figure", () =>
+            {
+                string vouched = "SelftestPin_" + Guid.NewGuid().ToString("N").Substring(0, 6);
+                string bare = "SelftestPin_" + Guid.NewGuid().ToString("N").Substring(0, 6);
+                try
+                {
+                    Features.ItemLabels.ItemLabelCache.ApplyValues(new Dictionary<string, long> { [vouched] = 50 });
+                    Features.ItemLabels.ItemLabelCache.OwnerSetValue(vouched, 7);
+                    Features.ItemLabels.ItemLabelCache.OwnerSetValue(vouched, 9);
+                    Features.ItemLabels.ItemLabelCache.ApplyValues(new Dictionary<string, long> { [vouched] = 60 });
+                    bool pinned = Features.ItemLabels.ItemLabelCache.ValueInfo(vouched) == (9, true);
+                    Features.ItemLabels.ItemLabelCache.OwnerSetValue(vouched, 0);
+                    var back = Features.ItemLabels.ItemLabelCache.ValueInfo(vouched);
+
+                    Features.ItemLabels.ItemLabelCache.OwnerSetValue(bare, 12);
+                    Features.ItemLabels.ItemLabelCache.OwnerSetValue(bare, 0);
+                    var none = Features.ItemLabels.ItemLabelCache.ValueInfo(bare);
+                    Features.ItemLabels.ItemLabelCache.ApplyValues(new Dictionary<string, long> { [bare] = 33 });
+                    var seeded = Features.ItemLabels.ItemLabelCache.ValueInfo(bare);
+                    bool ok = pinned && back == (50, false) && none == (0, false) && seeded == (33, false);
+                    return (ok, $"pinned={pinned} afterUnpin={back} unvouchedUnpin={none} reseeded={seeded}");
+                }
+                finally
+                {
+                    Features.ItemLabels.ItemLabelCache.OwnerSetValue(vouched, 0);
+                    Features.ItemLabels.ItemLabelCache.OwnerSetValue(bare, 0);
+                }
+            });
+
+            // A refund prices held gear from the pin, so a pin the file never took must not be live either.
+            Check("Catalog: a pin or unpin the catalog file could not take is reported as not saved and changes nothing", () =>
+            {
+                string def = "SelftestPin_" + Guid.NewGuid().ToString("N").Substring(0, 6);
+                IDisposable Failing() => Persistence.JsonFileStore.FailWritesForTest(
+                    p => p == Persistence.KmhDataPaths.ItemLabelsFile ? "injected: disk full" : null);
+                try
+                {
+                    Features.ItemLabels.ItemLabelCache.ApplyValues(new Dictionary<string, long> { [def] = 50 });
+                    bool pinSaved, unpinSaved;
+                    (long, bool) afterPin, afterUnpin;
+                    using (Failing()) { pinSaved = Features.ItemLabels.ItemLabelCache.OwnerSetValue(def, 9); afterPin = Features.ItemLabels.ItemLabelCache.ValueInfo(def); }
+                    bool pinned = Features.ItemLabels.ItemLabelCache.OwnerSetValue(def, 9);
+                    using (Failing()) { unpinSaved = Features.ItemLabels.ItemLabelCache.OwnerSetValue(def, 0); afterUnpin = Features.ItemLabels.ItemLabelCache.ValueInfo(def); }
+                    bool unpinned = Features.ItemLabels.ItemLabelCache.OwnerSetValue(def, 0) && Features.ItemLabels.ItemLabelCache.ValueInfo(def) == (50, false);
+                    bool ok = !pinSaved && afterPin == (50, false) && pinned && !unpinSaved && afterUnpin == (9, true) && unpinned;
+                    return (ok, $"failedPinReported={!pinSaved} live={afterPin}; pinned={pinned}; failedUnpinReported={!unpinSaved} live={afterUnpin}; laterUnpinBackToClient={unpinned}");
+                }
+                finally
+                {
+                    Features.ItemLabels.ItemLabelCache.OwnerSetValue(def, 0);
+                    Features.ItemLabels.ItemLabelCache.ForgetValueForTest(def);
+                }
+            });
+
             return r;
         }
 
@@ -214,15 +295,7 @@ namespace KMHServerAddon.Maintenance
             => WorldStore.CreateQuest(ServerQuestDto.KindCooperative, ServerQuestDto.ObjDeliver,
                 "Steel", "selftest deliver", "probe", goal, 0, 60);
 
-        private static int ItemCount(string who, string def)
-        {
-            var s = TreasuryStore.GetSnapshotFor(who);
-            if (s?.Items == null) return 0;
-            int n = 0;
-            foreach (KeyValuePair<string, int> kv in s.Items)
-                if (Util.ItemKey.Matches(kv.Key, def, "", 0)) n += kv.Value;
-            return n;
-        }
+        private static int ItemCount(string who, string def) => TreasuryStore.UnitsOfForTest(who, def);
 
         // One active pawn worker, so OutputFactor reads a real average rather than an empty site.
         private static SiteEntry ProbeSite(int baseSkill, double xp)

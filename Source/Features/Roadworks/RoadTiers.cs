@@ -13,7 +13,7 @@ namespace KMHServerAddon.Features.Roadworks
 
         public static readonly string[] All = { Trail, Road, Highway };
 
-        public static string Normalize(string tier) => Sites.KmhVocabulary.Canonical(tier, All, Trail);
+        public static string Normalize(string tier) => Util.KmhVocabulary.Canonical(tier, All, Trail);
 
         public static string DisplayName(string tier)
         {

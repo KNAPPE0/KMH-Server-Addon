@@ -23,11 +23,7 @@ namespace KMHServerAddon.Features.Roadworks
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             if (!SitesConfig.Current.AllowRoadworks)
             {
@@ -109,11 +105,16 @@ namespace KMHServerAddon.Features.Roadworks
                         bool reservesNothing = RoadworksStore.ReservedSilverFor(owner) == 0;
                         bool escrowSane = after != null && after.EscrowSilverSpent <= after.EscrowSilver;
 
-                        bool ok = reservedWhileBuilding && complete && reservesNothing && escrowSane;
-                        return (ok, ok ? "building reserves, complete reserves nothing, spend never exceeds escrow"
+                        // Handed out for export and serialised outside the lock, so it must be a copy, not the live project.
+                        if (after != null) after.EscrowSilverSpent = -1;
+                        bool copied = true;
+                        foreach (RoadProject q in RoadworksStore.ProjectsFor(owner)) if (q.Id == p.Id && q.EscrowSilverSpent == -1) copied = false;
+
+                        bool ok = reservedWhileBuilding && complete && reservesNothing && escrowSane && copied;
+                        return (ok, ok ? "building reserves, complete reserves nothing, spend never exceeds escrow, exports are copies"
                                       : $"reservedWhileBuilding={reservedWhileBuilding}, complete={complete} "
                                         + $"(state={after?.State}), reservesNothing={reservesNothing}, "
-                                        + $"spent={after?.EscrowSilverSpent}/{after?.EscrowSilver}");
+                                        + $"spent={after?.EscrowSilverSpent}/{after?.EscrowSilver}, copied={copied}");
                     }
                     finally { Cleanup(tile, owner); }
                 });
@@ -223,6 +224,36 @@ namespace KMHServerAddon.Features.Roadworks
                     return (ok, ok ? "a cancelled project lays nothing and reserves nothing"
                                   : $"laidAfterCancel={laid}, segments={RoadworksStore.SegmentCount} "
                                     + $"(was {segmentsAfterCancel}), reservesNothing={reservesNothing}");
+                }
+                finally { Cleanup(tile, owner); }
+            });
+
+            Check("Roadworks: a work cycle advances a site's projects oldest first, so the older one lays a shared stretch", () =>
+            {
+                // Removing a project frees its slot, and the next one started enumerates ahead of older ones.
+                RoadworksStore.ClearForNewSeason();
+                (int tile, string owner) = Site(RoadTiers.Road);
+                try
+                {
+                    int baseTile = tile + 9000;
+                    if (!RoadworksStore.TryStartProject(owner, tile, RoadTiers.Road, Route(baseTile + 20, 2), out RoadProject filler, out string wf))
+                        return (false, "start filler: " + wf);
+                    if (!RoadworksStore.TryStartProject(owner, tile, RoadTiers.Road, Route(baseTile, 3), out RoadProject older, out string wo))
+                        return (false, "start older: " + wo);
+                    RoadworksStore.RemoveForTest(filler.Id, new string[0]);
+                    if (!RoadworksStore.TryStartProject(owner, tile, RoadTiers.Road, Route(baseTile + 1, 3), out RoadProject newer, out string wn))
+                        return (false, "start newer: " + wn);
+                    bool applied = RoadworksStore.ApplyWorkOnce("selftest-order-" + Guid.NewGuid().ToString("N"), tile,
+                                                                RoadTiers.WorkPerSegment(RoadTiers.Road) * 40);
+                    int olderLaid = 0, newerLaid = 0;
+                    foreach (RoadSegment s in RoadworksStore.SegmentsForTest())
+                    {
+                        if (s.ProjectId == older.Id) olderLaid++;
+                        else if (s.ProjectId == newer.Id) newerLaid++;
+                    }
+                    bool ok = applied && older.Id < newer.Id && olderLaid == 2 && newerLaid == 1;
+                    return (ok, $"older #{older.Id} laid {olderLaid} segment(s) (2 expected, the shared one included), "
+                              + $"newer #{newer.Id} laid {newerLaid} (1 expected); applied={applied}");
                 }
                 finally { Cleanup(tile, owner); }
             });

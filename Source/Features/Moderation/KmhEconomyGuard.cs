@@ -102,7 +102,7 @@ namespace KMHServerAddon.Features.Moderation
 
         internal static long UnitValue(string defOrKey)
         {
-            string def = (defOrKey ?? "").Split('|')[0];
+            string def = Util.ItemKey.DefOf(defOrKey);
             long v = def.Length == 0 ? 0 : ItemLabels.ItemLabelCache.BaseValue(def);
             return v > 0 ? v : UnknownItemUnitValue;
         }
@@ -216,6 +216,16 @@ namespace KMHServerAddon.Features.Moderation
                 EconomyFreeze f = File_.Frozen.FirstOrDefault(x => x != null && Same(x.Username, user));
                 return f == null ? null : Copy(f);
             }
+        }
+
+        // The names FreezeOf matches on, trimmed as Same trims them.
+        public static HashSet<string> FrozenUsernames()
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            lock (_lock)
+                foreach (EconomyFreeze f in File_.Frozen)
+                    if (f != null && !string.IsNullOrEmpty(f.Username)) names.Add(f.Username.Trim());
+            return names;
         }
 
         public static List<EconomyFreeze> Frozen()

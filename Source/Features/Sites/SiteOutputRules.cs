@@ -81,6 +81,26 @@ namespace KMHServerAddon.Features.Sites
             "plasteel", "uranium", "gold", "jade", "componentindustrial", "medicineindustrial", "smokeleaf", "psychoid",
             "devilstrand", "synthread", "hyperweave",
         };
+        // A name-only guess, kept until the catalog classifies the item; the first matching row wins.
+        private static readonly (string Skill, string[] Words)[] NameSkills =
+        {
+            ("Mining",       new[] { "steel", "plasteel", "uranium", "jade", "blocks", "chunk", "gold", "silver" }),
+            ("Plants",       new[] { "raw", "corn", "rice", "berry", "hay", "smokeleaf", "psychoid", "cotton", "devilstrand", "wood" }),
+            ("Cooking",      new[] { "meal", "food", "kibble", "pemmican", "nutrient" }),
+            ("Medicine",     new[] { "medicine", "herbal", "glitter", "penox", "luci" }),
+            ("Animals",      new[] { "meat", "leather", "wool", "fur", "skin" }),
+            ("Intellectual", new[] { "component", "spacer", "archotech" }),
+            ("Construction", new[] { "brick", "concrete" }),
+        };
+
+        internal static string SkillByName(string defName)
+        {
+            string l = (defName ?? "").ToLowerInvariant();
+            foreach ((string skill, string[] words) in NameSkills)
+                foreach (string w in words) if (l.Contains(w)) return skill;
+            return "Crafting";
+        }
+
         // Force tier 4 unless an explicit allow already pinned the item.
         private static readonly string[] BlockedMarkers =
         {
@@ -105,7 +125,7 @@ namespace KMHServerAddon.Features.Sites
 
             SiteOutputClass r = new SiteOutputClass
             {
-                RelevantSkill = SiteStore.DetermineRelevantSkill(def),
+                RelevantSkill = SkillByName(def),
                 TierNumber = ClampTier(cfg.Output.DefaultUnknownTier),
             };
 
@@ -145,7 +165,8 @@ namespace KMHServerAddon.Features.Sites
                     r.TierNumber = 4; r.IsUnknownOrSuspicious = true;
                     return Finalize(r, cfg, allowedFlagFromTier: false, blockReason: hardReason);
                 }
-                Diagnostics.ServerLog.Warn($"Sites: COMPLEX output '{def}' ({lbl}) allowed by exact allowlist + Output.AllowExplicitComplex (tier {idx + 1}) - owner opted in.");
+                // Classified on every catalog pass and every cycle, so the owner hears it once per item, not per call.
+                Diagnostics.ServerLog.WarnOnce("site-complex:" + def, $"Sites: COMPLEX output '{def}' ({lbl}) allowed by exact allowlist + Output.AllowExplicitComplex (tier {idx + 1}) - owner opted in.");
                 r.TierNumber = idx + 1; r.IsExplicitlyAllowed = true;
                 return Finalize(r, cfg, allowedFlagFromTier: true, blockReason: null);
             }

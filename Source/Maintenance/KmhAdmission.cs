@@ -13,10 +13,13 @@ namespace KMHServerAddon.Maintenance
             refusal = null;
             switch (from)
             {
-                // Recovery and repair are how the freeze ends; gating them behind it deadlocks the system.
+                // Recovery and repair are how the freeze ends; gating them behind it deadlocks the system. Never on stores
+                // the start did not load, though: saving one writes its empty copy over the file.
                 case KmhIngress.Recovery:
                 case KmhIngress.Admin:
-                    return true;
+                    if (!KmhDataFlush.StoresLoading) return true;
+                    refusal = "Colony Nexus did not finish loading KMH-Data this start - restart it before changing anything.";
+                    return false;
             }
             // Before the stores are loaded there is nothing authoritative to mutate, only an empty copy of it.
             if (!KmhReadiness.IsReady)

@@ -12,7 +12,7 @@
                 cfg.PreferOriginalForAnimated
                 && !string.IsNullOrEmpty(original)
                 && ChatMediaUrl.IsGif(cfg, original)
-                && ChatImagePolicy.IsAllowedHost(HostOf(original), cfg.ImageHostAllowList);
+                && ChatImagePolicy.IsAllowedHost(ChatMediaUrl.HostOf(original), cfg.ImageHostAllowList);
 
             string first  = preferOriginal ? original : proxy;
             string second = preferOriginal ? proxy    : original;
@@ -36,11 +36,6 @@
             if (!string.IsNullOrEmpty(a) && ChatMediaUrl.IsRealMedia(cfg, a, discordSaysMedia: true)) return a;
             if (!string.IsNullOrEmpty(b) && ChatMediaUrl.IsRealMedia(cfg, b, discordSaysMedia: true)) return b;
             return "";
-        }
-
-        private static string HostOf(string url)
-        {
-            try { return new System.Uri(url).Host; } catch { return ""; }
         }
     }
 }

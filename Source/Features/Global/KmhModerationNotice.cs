@@ -68,7 +68,7 @@ namespace KMHServerAddon.Features.Global
         public static void OnHeartbeatResponse(JToken token)
         {
             KmhModerationNotice n = Parse(token);
-            string key = n == null ? "" : token.ToString(Newtonsoft.Json.Formatting.None);
+            string key = n == null ? "" : Util.KmhJsonText.Of(token);
             Current = n;
             if (key == _lastKey) return;
             _lastKey = key;

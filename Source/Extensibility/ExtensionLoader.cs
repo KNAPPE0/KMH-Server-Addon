@@ -19,16 +19,17 @@ namespace KMHServerAddon.Extensibility
         public static void DiscoverAndLoad()
         {
             string dir = Path.Combine(KmhDataPaths.AddonDir, "kmh-extensions");
-            if (!Directory.Exists(dir))
+            bool created = !Directory.Exists(dir);
+            // Refreshed on every boot, so an upgraded server never keeps an older guide.
+            try
             {
-                try
-                {
-                    Directory.CreateDirectory(dir);
-                    File.WriteAllText(
-                        Path.Combine(dir, "README.txt"),
-                        ExtensionsReadme.Content);
-                }
-                catch { /* lazy folder; not a fatal startup blocker */ }
+                Directory.CreateDirectory(dir);
+                string readme = Path.Combine(dir, "README.txt");
+                if (!File.Exists(readme) || File.ReadAllText(readme) != ExtensionsReadme.Content) File.WriteAllText(readme, ExtensionsReadme.Content);
+            }
+            catch { /* lazy folder; not a fatal startup blocker */ }
+            if (created)
+            {
                 ServerLog.Diag("Extensions: kmh-extensions/ folder created (empty).");
                 return;
             }
@@ -46,9 +47,10 @@ namespace KMHServerAddon.Extensibility
                 return;
             }
 
-            foreach (string dllPath in dlls)
+            foreach (string dllPath in LoadOrder(dir, dlls))
             {
-                TryLoadAssembly(dllPath);
+                try { TryLoadAssembly(dllPath); }
+                catch (Exception ex) { ServerLog.Warn($"Extensions: skipped '{Path.GetFileName(dllPath)}': {ex.Message}"); }
             }
             ServerLog.Info($"Extensions: {_loaded.Count} loaded.");
         }
@@ -57,12 +59,28 @@ namespace KMHServerAddon.Extensibility
         {
             foreach (LoadedExtension ext in _loaded)
             {
-                try { ext.Instance.Shutdown(); }
+                // Bounded like every other shutdown step: a hung extension must not hold the exit.
+                try
+                {
+                    if (!System.Threading.Tasks.Task.Run(() => ext.Instance.Shutdown()).Wait(TimeSpan.FromSeconds(5)))
+                        ServerLog.Warn($"Extension '{ext.Name}' Shutdown did not finish within 5 s - continuing.");
+                }
                 catch (Exception ex)
                 {
-                    ServerLog.Warn($"Extension '{ext.Name}' Shutdown threw: {ex.Message}");
+                    ServerLog.Warn($"Extension '{ext.Name}' Shutdown threw: {(ex as AggregateException)?.InnerException?.Message ?? ex.Message}");
                 }
             }
+        }
+
+        // Hook precedence ("first denial wins") follows this. Shallower first, then by name ignoring case: the order Windows
+        // listed them in under v1.3.1.1, now the same on every host.
+        internal static string[] LoadOrder(string dir, string[] dlls)
+        {
+            string root = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            int Depth(string p) => Path.GetRelativePath(root, Path.GetFullPath(p)).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Length;
+            var ordered = (string[])dlls.Clone();
+            Array.Sort(ordered, (a, b) => { int d = Depth(a).CompareTo(Depth(b)); return d != 0 ? d : StringComparer.OrdinalIgnoreCase.Compare(a, b); });
+            return ordered;
         }
 
         private static void TryLoadAssembly(string dllPath)
@@ -96,21 +114,25 @@ namespace KMHServerAddon.Extensibility
             }
         }
 
-        private static void TryInstantiate(Type type, string sourceDllPath)
+        internal static void TryInstantiate(Type type, string sourceDllPath)
         {
             IKmhServerExtension instance;
-            try { instance = (IKmhServerExtension)Activator.CreateInstance(type); }
+            string name, version;
+            int contract;
+            try
+            {
+                instance = (IKmhServerExtension)Activator.CreateInstance(type);
+                name     = string.IsNullOrWhiteSpace(instance.Name)    ? type.FullName : instance.Name;
+                version  = string.IsNullOrWhiteSpace(instance.Version) ? "0.0.0"       : instance.Version;
+                contract = instance is KMH.Sdk.Server.IKmhSdkTargeted targeted ? targeted.TargetSdkContract : KmhExtensionCompat.Baseline;
+            }
             catch (Exception ex)
             {
                 ServerLog.Warn($"Extensions: could not instantiate '{type.FullName}' from '{Path.GetFileName(sourceDllPath)}': {ex.Message}");
                 return;
             }
 
-            string name    = string.IsNullOrWhiteSpace(instance.Name)    ? type.FullName : instance.Name;
-            string version = string.IsNullOrWhiteSpace(instance.Version) ? "0.0.0"       : instance.Version;
-
             // Refused up front: an incompatible extension otherwise half-loads and fails later as a reflection error.
-            int contract = instance is KMH.Sdk.Server.IKmhSdkTargeted targeted ? targeted.TargetSdkContract : KmhExtensionCompat.Baseline;
             if (!KmhExtensionCompat.IsCompatible(contract))
             {
                 ServerLog.Warn($"Extensions: skipping '{name}' v{version} - {KmhExtensionCompat.Explain(contract)} " +
@@ -122,9 +144,11 @@ namespace KMHServerAddon.Extensibility
             try { instance.Register(host); }
             catch (Exception ex)
             {
+                host.AbandonRegistrations();
                 ServerLog.Error($"Extensions: '{name}' v{version} Register() threw - disabling", ex);
                 return;
             }
+            host.CommitRegistrations();
 
             _loaded.Add(new LoadedExtension
             {
@@ -133,7 +157,6 @@ namespace KMHServerAddon.Extensibility
                 SdkContract = contract,
                 SourceDll   = Path.GetFileName(sourceDllPath),
                 Instance    = instance,
-                Host        = host,
             });
             ServerLog.Info($"Extensions: loaded '{name}' v{version} (SDK contract {contract}, from {Path.GetFileName(sourceDllPath)})");
         }
@@ -146,6 +169,5 @@ namespace KMHServerAddon.Extensibility
         public int                   SdkContract { get; set; }
         public string                SourceDll   { get; set; }
         public IKmhServerExtension   Instance    { get; set; }
-        public KmhServerHost         Host        { get; set; }
     }
 }

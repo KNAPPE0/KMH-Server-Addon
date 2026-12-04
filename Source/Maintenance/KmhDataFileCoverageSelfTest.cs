@@ -19,6 +19,8 @@ namespace KMHServerAddon.Maintenance
             ["ForceMigrationFile"]    = "owner marker consumed by the migration that honours it",
             ["MigrationReportLatest"] = "plain text report, not JSON",
             ["ConfigReadmeFile"]      = "plain text guide to the config files, rewritten on regeneration",
+            ["TreasuryFile"]          = "the pre-vault-store treasury: verified and set aside by the store's own migration",
+            ["TreasuryJournalFile"]   = "the vault store's redo log, present only mid-commit and replayed by the store at boot",
         };
 
         public static List<(string Name, bool Ok, string Detail)> Run()

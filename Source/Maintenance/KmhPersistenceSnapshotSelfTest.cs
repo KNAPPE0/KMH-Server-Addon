@@ -30,7 +30,27 @@ namespace KMHServerAddon.Maintenance
             Generic(r);
             Sweep(r);
             Stress(r);
+            BootLoads(r);
             return r;
+        }
+
+        // The boot's LoadFromDisk list is hand-written: a store left off it starts empty and its first save overwrites the file.
+        private static void BootLoads(List<(string, bool, string)> r)
+        {
+            var loaded = new HashSet<Type>();
+            foreach (MethodBase c in KmhIlReader.Targets(typeof(Main_).GetMethod("RunKmhBoot", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)))
+                if (c.Name == "LoadFromDisk" && c.GetParameters().Length == 0 && c.DeclaringType != null) loaded.Add(c.DeclaringType);
+            var stores = new List<string>();
+            var missed = new List<string>();
+            foreach (Type t in typeof(KmhDeepCopy).Assembly.GetTypes())
+            {
+                if (t.Name.EndsWith("SelfTest", StringComparison.Ordinal)) continue;
+                if (t.GetMethod("LoadFromDisk", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, Type.EmptyTypes, null) == null) continue;
+                stores.Add(t.Name);
+                if (!loaded.Contains(t)) missed.Add(t.Name);
+            }
+            r.Add(("snapshot: every store with a LoadFromDisk is loaded by the boot", missed.Count == 0 && stores.Count >= 30,
+                   missed.Count == 0 ? $"{stores.Count} store(s)" : "NEVER LOADED: " + string.Join(", ", missed)));
         }
 
         private sealed class Leaf { public string Name = ""; public List<int> Numbers = new List<int>(); }
@@ -67,7 +87,8 @@ namespace KMHServerAddon.Maintenance
             Graph c = KmhDeepCopy.Of(g);
 
             r.Add(("snapshot: a deep copy serializes exactly like the original", Json(c) == before, ""));
-            c.ByName["alpha"].Numbers.Add(9); c.Seen.Add("gamma"); c.Array[0].Name = "changed"; c.Box.Inner.Name = "x";
+            if (c.ByName.TryGetValue("alpha", out Leaf alpha)) alpha.Numbers.Add(9);
+            c.Seen.Add("gamma"); c.Array[0].Name = "changed"; c.Box.Inner.Name = "x";
             c.Record.Tags.Add("u"); ((JArray)c.Extra["a"]).Add(3); c.Hidden.Add(4); c.SharedA.Numbers.Add(2);
             r.Add(("snapshot: changing the copy leaves the original untouched", Json(g) == before, ""));
             r.Add(("snapshot: a case-insensitive dictionary or set stays case-insensitive",

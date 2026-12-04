@@ -6,6 +6,7 @@ using KMHServerAddon.Diagnostics;
 using KMHServerAddon.Features.Global.Guilds;
 using KMHServerAddon.Features.Guilds;
 using Newtonsoft.Json.Linq;
+using static KMHServerAddon.Features.Global.GlobalReply;
 
 namespace KMHServerAddon.Features.Global.Federation
 {
@@ -46,16 +47,17 @@ namespace KMHServerAddon.Features.Global.Federation
         // Local benefits ride the last good view this long, so an outage pauses them rather than ending them.
         public static readonly TimeSpan BenefitGrace = TimeSpan.FromHours(72);
 
-        private static long NowUnix() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        private static string Nonce() => Guid.NewGuid().ToString("N");
-        private static int Generation() => GlobalConfig.Current.SigningGeneration;
-        private static string ServerId() => KmhServerIdentity.Id;
-
         private static Task<GlobalCallResult> SendAsync(string path, object body, CancellationToken ct)
             => KmhGlobalPost.SendAsync(path, body, ct);
 
-        // An older Global answers a federation route with a bare 404; remembered so the window can say so plainly.
-        private static volatile bool _unsupported;
+        // An older Global answers a federation route with a bare 404; remembered so the window can say so, but only
+        // for a while, since a proxy 404 or an upgraded Global must not pause federation until a restart.
+        private static long _unsupportedUntilTicks;
+        internal static readonly TimeSpan UnsupportedHint = TimeSpan.FromMinutes(15);
+        private static void MarkUnsupported() => Interlocked.Exchange(ref _unsupportedUntilTicks, DateTime.UtcNow.Add(UnsupportedHint).Ticks);
+        private static void ClearUnsupported() => Interlocked.Exchange(ref _unsupportedUntilTicks, 0);
+        internal static bool UnsupportedAt(long nowTicks) => nowTicks < Interlocked.Read(ref _unsupportedUntilTicks);
+        internal static long UnsupportedUntilForTest { get => Interlocked.Read(ref _unsupportedUntilTicks); set => Interlocked.Exchange(ref _unsupportedUntilTicks, value); }
         private static long _heartbeatRevision = -1;
         private static volatile bool _revisionMoved;
         private static readonly object _syncLock = new object();
@@ -72,7 +74,7 @@ namespace KMHServerAddon.Features.Global.Federation
             if (cfg == null || (!cfg.Enabled && !KmhGlobalBackend.Allowed)) return "global.off";
             if (!GlobalSetupState.Current_.IsRegistered || string.IsNullOrEmpty(ServerId())) return "global.setup";
             if (KmhGlobalRegistrar.IsRevoked) return "global.revoked";
-            if (_unsupported) return "global.unsupported";
+            if (UnsupportedAt(DateTime.UtcNow.Ticks)) return "global.unsupported";
             if (KmhGlobalRegistrar.State == GlobalLinkState.Unreachable) return "global.unreachable";
             return "";
         }
@@ -126,6 +128,38 @@ namespace KMHServerAddon.Features.Global.Federation
         }
 
 
+        // Global meters these per server IP in a bucket registration shares, so no guild or officer may drain it.
+        internal const int GuildCallsPerWindow = 5, GuildWindowSeconds = 600, ServerCallsPerMinute = 6;
+        private static readonly object _budgetLock = new object();
+        private static readonly Util.KmhRateWindow _guildCalls = new Util.KmhRateWindow(), _serverCalls = new Util.KmhRateWindow();
+
+        internal static bool MayCallGlobal(string guild, string actor, long nowTicks)
+        {
+            string g = "g|" + (guild ?? ""), a = "a|" + (actor ?? "");
+            lock (_budgetLock)
+            {
+                // All three checked before any is charged, so a refusal spends nobody's allowance.
+                if (!_guildCalls.WouldAllow(g, nowTicks, GuildCallsPerWindow, GuildWindowSeconds)
+                    || !_guildCalls.WouldAllow(a, nowTicks, GuildCallsPerWindow, GuildWindowSeconds)
+                    || !_serverCalls.WouldAllow("server", nowTicks, ServerCallsPerMinute, 60)) return false;
+                _guildCalls.Allow(g, nowTicks, GuildCallsPerWindow, GuildWindowSeconds);
+                _guildCalls.Allow(a, nowTicks, GuildCallsPerWindow, GuildWindowSeconds);
+                _serverCalls.Allow("server", nowTicks, ServerCallsPerMinute, 60);
+                return true;
+            }
+        }
+
+
+        // Global issues 12 characters from this alphabet; anything else is refused before it costs a call.
+        private const string InviteAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        internal static bool IsInviteShape(string invite)
+        {
+            string code = GuildInviteRevokeBody.NormalizeInvite(invite);
+            if (code.Length != 12) return false;
+            foreach (char ch in code) if (InviteAlphabet.IndexOf(ch) < 0) return false;
+            return true;
+        }
+
         public static async Task<FederationResult> CreateAsync(string actor, string officer, string name, string tag,
                                                                string description, string color, CancellationToken ct)
         {
@@ -135,6 +169,7 @@ namespace KMHServerAddon.Features.Global.Federation
             if (existing != null && existing.MayRead) return FederationResult.Fail("guild.linked");
             string problem = FederationRules.ProfileProblem(name, tag, description, color);
             if (problem != null) return FederationResult.Refuse(problem);
+            if (!MayCallGlobal(guild, actor, DateTime.UtcNow.Ticks)) return FederationResult.Fail("federation.busy");
 
             FederationCreateBody body = new FederationCreateBody
             {
@@ -148,7 +183,7 @@ namespace KMHServerAddon.Features.Global.Federation
 
             GlobalCallResult r = await SendAsync(CreatePath, body, ct).ConfigureAwait(false);
             if (r == null || !r.Ok) return Remote(r);
-            return AdoptNewLink(r, guild, officer, "created");
+            return AdoptNewLink(r, guild, officer, "created", body.Generation);
         }
 
         public static async Task<FederationResult> JoinAsync(string actor, string officer, string invite, CancellationToken ct)
@@ -157,7 +192,8 @@ namespace KMHServerAddon.Features.Global.Federation
             if (bad != null) return bad;
             FederatedGuildLink existing = LinkForGuild(guild);
             if (existing != null && existing.MayRead) return FederationResult.Fail("guild.linked");
-            if (GuildInviteRevokeBody.NormalizeInvite(invite).Length == 0) return FederationResult.Fail("KMH-GLD-966");
+            if (!IsInviteShape(invite)) return FederationResult.Fail("KMH-GLD-966");
+            if (!MayCallGlobal(guild, actor, DateTime.UtcNow.Ticks)) return FederationResult.Fail("federation.busy");
 
             FederationJoinBody body = new FederationJoinBody
             {
@@ -169,18 +205,21 @@ namespace KMHServerAddon.Features.Global.Federation
 
             GlobalCallResult r = await SendAsync(JoinPath, body, ct).ConfigureAwait(false);
             if (r == null || !r.Ok) return Remote(r);
-            return AdoptNewLink(r, guild, officer, "joined");
+            return AdoptNewLink(r, guild, officer, "joined", body.Generation);
         }
 
         // Persisted before it is reported: a membership unprovable after a restart is worse than one never made.
-        private static FederationResult AdoptNewLink(GlobalCallResult r, string guild, string officer, string verb)
+        private static FederationResult AdoptNewLink(GlobalCallResult r, string guild, string officer, string verb, int signedUnder)
         {
             FederationView view = ParseView(r.Body);
             string linkId = view?.Self?.LinkId ?? "";
             string fedId = view?.Federation?.Id ?? "";
             if (linkId.Length == 0 || fedId.Length == 0) return FederationResult.Fail("link.missing");
+            // Global returns any live link for the name, and a disbanded guild's leave may not have landed yet.
+            if (FederatedGuildStore.BelongsToEarlierGuild(linkId, Features.Guilds.GuildStore.IncarnationOf(guild)))
+                return FederationResult.Fail("link.previous");
 
-            FederatedGuildLink link = FederatedGuildStore.Remember(linkId, fedId, guild, officer, Generation());
+            FederatedGuildLink link = FederatedGuildStore.Remember(linkId, fedId, guild, officer, signedUnder);
             if (link == null) return FederationResult.Fail("persistence.refused");
             FederatedGuildStore.RememberView(linkId, view);
             ServerLog.Info($"Federation: '{guild}' {verb} [{view.Federation.Tag}] {view.Federation.Name} ({fedId}).");
@@ -196,6 +235,7 @@ namespace KMHServerAddon.Features.Global.Federation
             if (!link.AuthorityCurrent) return FederationResult.Fail("KMH-GLD-959");
             string target = (targetServerId ?? "").Trim().ToLowerInvariant().Replace("-", "").Replace(" ", "");
             if (!IsServerId(target) || target == ServerId()) return FederationResult.Fail("invite.target");
+            if (!MayCallGlobal(link.LocalGuild, actor, DateTime.UtcNow.Ticks)) return FederationResult.Fail("federation.busy");
 
             GuildInviteBody body = new GuildInviteBody
             {
@@ -305,6 +345,7 @@ namespace KMHServerAddon.Features.Global.Federation
             if (bad != null) return bad;
             string problem = FederationRules.ProfileProblem(name, tag, description, color);
             if (problem != null) return FederationResult.Refuse(problem);
+            if (!MayCallGlobal(link.LocalGuild, actor, DateTime.UtcNow.Ticks)) return FederationResult.Fail("federation.busy");
 
             FederationUpdateBody body = new FederationUpdateBody
             {
@@ -365,7 +406,7 @@ namespace KMHServerAddon.Features.Global.Federation
             if (r == null || !r.Ok) return Remote(r);
 
             // Records the generation it signed under, which is the one Global accepted.
-            if (FederatedGuildStore.Remember(link.LinkId, link.GuildId, link.LocalGuild, officer, Generation()) == null)
+            if (FederatedGuildStore.Remember(link.LinkId, link.GuildId, link.LocalGuild, officer, body.Generation) == null)
                 return FederationResult.Fail("persistence.refused");
             await RefreshViewAsync(link.LinkId, ct).ConfigureAwait(false);
             ServerLog.Info($"Federation: '{link.LocalGuild}' proved its federation link again ({actor}).");
@@ -399,12 +440,12 @@ namespace KMHServerAddon.Features.Global.Federation
             GlobalCallResult r = await SendAsync(ViewPath, body, ct).ConfigureAwait(false);
             if (r != null && r.Ok)
             {
-                _unsupported = false;
+                ClearUnsupported();
                 AdoptView(link.LinkId, r.Body);
                 return true;
             }
             if (r == null || r.Unreachable) return false;
-            if (r.Status == 404 && string.IsNullOrEmpty(r.ErrorCode)) { _unsupported = true; return false; }
+            if (r.Status == 404 && string.IsNullOrEmpty(r.ErrorCode)) { MarkUnsupported(); return false; }
             // Global owns link state, so a refusal it names is adopted, not argued with.
             if (r.ErrorCode == "KMH-GLD-959")
                 FederatedGuildStore.SetState(link.LinkId, FederatedLinkState.ReproofRequired, FederatedLinkDetail.ReproofRequired);
@@ -436,6 +477,8 @@ namespace KMHServerAddon.Features.Global.Federation
         public static void OnHeartbeatRevision(long revision)
         {
             if (revision < 0) return;
+            // A Global that reports a federation revision supports federation, whatever a stray 404 said.
+            ClearUnsupported();
             long was = Interlocked.Exchange(ref _heartbeatRevision, revision);
             if (was != revision) _revisionMoved = true;
         }
@@ -446,6 +489,7 @@ namespace KMHServerAddon.Features.Global.Federation
         public static void OnHeartbeatRevisions(IDictionary<string, long> revisions)
         {
             if (revisions == null) return;
+            ClearUnsupported();
             var moved = new List<string>();
             foreach (FederatedGuildLink link in FederatedGuildStore.All())
             {
@@ -636,13 +680,6 @@ namespace KMHServerAddon.Features.Global.Federation
             return !string.IsNullOrEmpty(guild) && Record(category, guild, id, amount);
         }
 
-        public static bool RecordGuildWork(string category, string username, int amount = 1)
-        {
-            if (string.IsNullOrEmpty(username) || amount <= 0) return false;
-            string guild = GuildStore.CurrentGuildOf(username);
-            return !string.IsNullOrEmpty(guild) && Record(category, guild, KmhKnownIdentities.IdFor(username), amount);
-        }
-
         // Not credited when the approver is the same Global identity: one person paying themselves through an alt.
         public static bool RecordQuestCompletion(string claimer, string poster)
         {
@@ -679,7 +716,7 @@ namespace KMHServerAddon.Features.Global.Federation
 
         private static FederationResult Remote(GlobalCallResult r)
         {
-            if (r != null && r.Status == 404 && string.IsNullOrEmpty(r.ErrorCode)) { _unsupported = true; return FederationResult.Fail("global.unsupported"); }
+            if (r != null && r.Status == 404 && string.IsNullOrEmpty(r.ErrorCode)) { MarkUnsupported(); return FederationResult.Fail("global.unsupported"); }
             if (r == null) return FederationResult.Fail("global.unreachable");
             if (r.Unreachable) return FederationResult.Fail("global.unreachable");
             return FederationResult.Fail(string.IsNullOrEmpty(r.ErrorCode) ? $"http.{r.Status}" : r.ErrorCode);
@@ -692,23 +729,11 @@ namespace KMHServerAddon.Features.Global.Federation
             return true;
         }
 
-        private static string ValueOf(JObject body, string key)
-        {
-            JToken t = body?[key];
-            return t == null || t.Type == JTokenType.Null ? "" : t.ToString();
-        }
-
-        private static long LongOf(JObject body, string key)
-        {
-            JToken t = body?[key];
-            if (t == null || t.Type == JTokenType.Null) return 0;
-            try { return (long)t; } catch { return 0; }
-        }
-
         internal static void ResetForTest()
         {
-            _unsupported = false; _heartbeatRevision = -1; _revisionMoved = false;
+            ClearUnsupported(); _heartbeatRevision = -1; _revisionMoved = false;
             lock (_movedLock) _movedLinks.Clear();
+            lock (_budgetLock) { _guildCalls.Clear(); _serverCalls.Clear(); }
         }
     }
 }

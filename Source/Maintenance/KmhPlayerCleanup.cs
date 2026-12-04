@@ -16,7 +16,7 @@ namespace KMHServerAddon.Maintenance
             OwnershipWork(user, commit, reply, wholePlayer: false);
             EconomyWork(user, commit, reply);
             Close(user, commit);
-            return Finish(user, commit, reply, RepushEconomy);
+            return Finish(user, commit, reply, KmhRepush.All);
         }
 
         public static void WipePlayer(string user, bool commit, Action<string> reply)
@@ -29,7 +29,7 @@ namespace KMHServerAddon.Maintenance
             EconomyWork(user, commit, reply);
             NonEconomyWork(user, commit, reply);
             Close(user, commit);
-            Finish(user, commit, reply, RepushAll);
+            Finish(user, commit, reply, KmhRepush.All);
         }
 
         // Intent on disk first, barrier held, generation advanced: nothing is lost and no pre-wipe op can apply.
@@ -57,7 +57,7 @@ namespace KMHServerAddon.Maintenance
             EconomyWork(user, commit, reply);
             Close(user, commit);
             if (commit) { Features.PlayerStats.PlayerStatsStore.LoadFromDisk(); Features.PlayerStats.PlayerStatsHandler.BroadcastSnapshot(); reply("  standings rebuilt."); }
-            Finish(user, commit, reply, RepushAll);
+            Finish(user, commit, reply, KmhRepush.All);
         }
 
         public static void PurgeSites(string user, bool commit, Action<string> reply)
@@ -110,8 +110,8 @@ namespace KMHServerAddon.Maintenance
 
         public static void RepushAll(Action<string> reply)
         {
-            RepushAll();
-            reply("Re-pushed Marketplace/Auction/Want/Sites/Standings/Reputation/World/LinkedAccounts snapshots. (Treasury is per-user - refreshes on the player's next action.)");
+            KmhRepush.All();
+            reply("Re-pushed every board (market, auctions, wants, quests, sites, roads, standings, reputation, world, linked accounts, season) and each connected player's treasury.");
         }
 
         private static void EconomyWork(string user, bool commit, Action<string> reply)
@@ -129,15 +129,7 @@ namespace KMHServerAddon.Maintenance
                 if (w != null && Eq(w.BuyerUsername, user)) { want++; if (commit) Features.WantBoard.WantStore.AdminCancel(w.Id); }
             reply($"  want posts: {want}{(commit ? " cancelled (escrow refunded)" : "")}");
 
-            // Recovery records are single-owner (the intended recipient), so clearing the target's is not third-party value.
-            System.Collections.Generic.List<Features.Recovery.Dto.RecoveryRecord> recs = Features.Recovery.RecoveryStore.ForUser(user);
-            reply($"  recovery records: {recs.Count}{(commit ? " cleared:" : "")}");
-            if (commit)
-            {
-                int shown = 0;
-                foreach (Features.Recovery.Dto.RecoveryRecord r in recs) { if (shown++ >= 10) { reply($"    ... +{recs.Count - 10} more"); break; } reply("    - " + Features.Recovery.RecoveryStore.Describe(r)); }
-                Features.Recovery.RecoveryStore.ClearUser(user);
-            }
+            ClearRecovery(user, commit, reply);
 
             // Escrow sits outside the treasury, so a wipe that skipped it could be recovered by cancelling afterwards.
             if (commit)
@@ -240,6 +232,20 @@ namespace KMHServerAddon.Maintenance
             return true;
         }
 
+        // The target's own records go; sale tax filed under a seller is the pool's or a guild's, so it is paid there or kept.
+        internal static void ClearRecovery(string user, bool commit, Action<string> reply)
+        {
+            System.Collections.Generic.List<Features.Recovery.Dto.RecoveryRecord> recs = Features.Recovery.RecoveryStore.ForUser(user);
+            reply($"  recovery records: {recs.Count}{(commit ? " cleared:" : "")}");
+            if (!commit) return;
+            foreach (Features.Recovery.Dto.RecoveryRecord r in recs)
+                if (Features.Recovery.RecoveryStore.IsSaleTax(r) && Features.Recovery.RecoveryPrune.IsHeld(r))
+                { Features.Recovery.RecoveryStore.Retry(r.Id, out string poolMsg); reply("    " + poolMsg); }
+            int shown = 0;
+            foreach (Features.Recovery.Dto.RecoveryRecord r in recs) { if (shown++ >= 10) { reply($"    ... +{recs.Count - 10} more"); break; } reply("    - " + Features.Recovery.RecoveryStore.Describe(r)); }
+            Features.Recovery.RecoveryStore.ClearUser(user, keepSaleTax: true);
+        }
+
         internal static bool FinishForTest(string user, Action<string> reply) => Finish(user, true, reply, () => { });
 
         private static void Tail(bool commit, Action<string> reply)
@@ -272,24 +278,6 @@ namespace KMHServerAddon.Maintenance
             if (posted + claimed + gq + bids == 0) return;
             reply($"  still referenced (multi-party, NOT auto-wiped): quests posted {posted}/claimed {claimed}, global-quest contributions {gq}, auction high-bids {bids}.");
             reply("    handle specific ones with 'kmh cancel quest|auction <id>' (refunds all parties correctly).");
-        }
-
-        private static void RepushEconomy()
-        {
-            Features.Marketplace.MarketplaceHandler.BroadcastSnapshot();
-            Features.Auctions.AuctionHandler.BroadcastSnapshot();
-            Features.WantBoard.WantHandler.BroadcastSnapshot();
-        }
-
-        private static void RepushAll()
-        {
-            RepushEconomy();
-            Features.Sites.SiteHandler.BroadcastSnapshot();
-            Features.Quests.QuestHandler.BroadcastSnapshot();
-            Features.PlayerStats.PlayerStatsHandler.BroadcastSnapshot();
-            Features.Reputation.ReputationHandler.BroadcastSnapshot();
-            Features.World.WorldHandler.BroadcastSnapshot();
-            Features.LinkedAccounts.LinkedAccountsHandler.BroadcastSnapshot();
         }
 
         private static bool Eq(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);

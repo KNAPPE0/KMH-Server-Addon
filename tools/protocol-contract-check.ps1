@@ -25,7 +25,8 @@ $ErrorActionPreference = 'Stop'
 $fail = $false
 function Section($t) { Write-Host ''; Write-Host "=== $t ===" -ForegroundColor Cyan }
 function Bad($t)     { Write-Host "  FAIL: $t" -ForegroundColor Red;    $script:fail = $true }
-function Warn($t)    { Write-Host "  warn: $t" -ForegroundColor Yellow }
+# A file or shape a section could not find means it checked nothing, which fails the run instead of passing it.
+function Warn($t)    { if ($t -match 'not found|could not locate|found no |no values parsed|no SaveToDisk found') { Bad "$t (this section checked nothing)"; return }; Write-Host "  warn: $t" -ForegroundColor Yellow }
 function Good($t)    { Write-Host "  ok:   $t" -ForegroundColor Green }
 function Note($t)    { Write-Host "  note: $t" -ForegroundColor DarkGray }
 # A check that needs KMH-Global and cannot find it did not run, which only -WithoutGlobal makes acceptable.
@@ -34,10 +35,14 @@ function NoGlobal($t) {
     else { Bad "KMH-Global is not beside this repo, so $t (pass -WithoutGlobal on a public checkout)" }
 }
 
-# Use for every pattern check: a scan that matches comments flags the file documenting a rule as breaking it.
+# Every read of source goes through here: a scan that matches comments flags the file documenting a rule as breaking it.
+# String and char literals are kept whole, so a URL in code is not a comment; only .cs files are stripped.
+$script:CommentRx = [regex]'(?s)(@"(?:""|[^"])*"|"(?:\\.|[^"\\\r\n])*"|''(?:\\.|[^''\\\r\n])'')|/\*.*?\*/|//[^\r\n]*'
 function Code($path) {
-    if (-not (Test-Path $path)) { return '' }
-    return ([System.IO.File]::ReadAllText($path) -replace '(?s)/\*.*?\*/', '' -replace '(?m)//.*$', '')
+    if (-not $path -or -not (Test-Path -LiteralPath $path)) { return '' }
+    $text = [System.IO.File]::ReadAllText($path)
+    if (-not "$path".EndsWith('.cs', [StringComparison]::OrdinalIgnoreCase)) { return $text }
+    return $script:CommentRx.Replace($text, [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups[1].Value })
 }
 
 $serverSrc = Join-Path $ServerRoot 'Source'
@@ -80,6 +85,8 @@ function Grep-Kinds($root, $pattern) {
 }
 $srvHandlers = Grep-Kinds $serverSrc 'KmhRouter\.RegisterHandler\(\s*KmhProtocol\.Kind\.(\w+)'
 $cliHandlers = Grep-Kinds $clientSrc 'KmhDispatcher\.RegisterHandler\(\s*KmhProtocol\.Kind\.(\w+)'
+# Turned back into the reply it names where the envelope is first whole, so it never reaches a registered handler.
+$cliHandlers = @($cliHandlers) + @(Grep-Kinds $clientSrc 'if \(env\.Kind == KmhProtocol\.Kind\.(\w+)\)\s*return Replay\(')
 $srvRefs     = Grep-Kinds $serverSrc 'KmhProtocol\.Kind\.(\w+)'
 $cliRefs     = Grep-Kinds $clientSrc 'KmhProtocol\.Kind\.(\w+)'
 
@@ -273,14 +280,77 @@ $mirrored = @(
     @{ A = (Join-Path $serverSrc 'Features\Roadworks\RoadTiers.cs'); B = (Join-Path $clientSrc 'Features\Roadworks\KmhRoadDefs.cs')
        Sig = 'public static bool TierRankAllowed(int tierRank, int siteTier)'
        Why = 'the client would offer a road tier the server then refuses' }
+    # The three-argument Compose and four-argument Split above only forward here, so these carry the real rule.
+    @{ A = (Join-Path $serverSrc 'Util\ItemKey.cs');            B = (Join-Path $clientSrc 'UI\ItemKeys.cs')
+       Sig = 'public static string Compose(string defName, string stuffDefName, int qualityIndex, string innerDefName)'
+       Why = 'an item key with a building inside would be composed differently on each side' }
+    @{ A = (Join-Path $serverSrc 'Util\ItemKey.cs');            B = (Join-Path $clientSrc 'UI\ItemKeys.cs')
+       Sig = 'public static void Split(string key, out string defName, out string stuffDefName, out int qualityIndex,'
+       Why = 'item keys would decode differently on each side' }
+    @{ A = (Join-Path $serverSrc 'Items\KmhItemSafety.cs');      B = (Join-Path $clientSrc 'Items\KmhThingCapture.cs')
+       Sig = 'public static string GetStateFingerprint(KmhThingPayload p)'; SigB = 'public static string Fingerprint(KmhThingPayload p)'
+       Why = 'a withdrawal by fingerprint would find no vault row (the reference vectors pin each side''s Hash)' }
+    # The server splits its merge rule so a deposit record, which keeps no blob, can still find its stack.
+    @{ A = (Join-Path $serverSrc 'Items\KmhItemSafety.cs');      B = (Join-Path $clientSrc 'Items\KmhThingCapture.cs')
+       Sig = 'public static bool SameFungibleKind(KmhThingPayload a, KmhThingPayload b)'; SigB = 'internal static bool CanMergeFungible(KmhThingPayload a, KmhThingPayload b)'
+       TailB = ' && SameMergeState(a.ScribeXml, b.ScribeXml)'
+       Why = 'the client would show stacks merged that the vault keeps apart, or the reverse' }
+    @{ A = (Join-Path $serverSrc 'Items\KmhItemSafety.cs');      B = (Join-Path $clientSrc 'Items\KmhThingCapture.cs')
+       Sig = 'private static readonly System.Text.RegularExpressions.Regex PerStackElement'
+       Why = 'one side would fold food with different ingredients that the other keeps apart' }
+    @{ A = (Join-Path $serverSrc 'Items\KmhItemSafety.cs');      B = (Join-Path $clientSrc 'Items\KmhThingCapture.cs')
+       Sig = 'private static long WeightedAvg(long a, long ca, long b, long cb)'
+       Why = 'a merged stack''s wear would differ between the board and the vault' }
+    @{ A = (Join-Path $serverSrc 'Features\Transport\KmhApiServer.cs'); B = (Join-Path $clientSrc 'SubProtocol\KmhApiClient.cs')
+       Sig = 'private static async Task<byte[]> ReadExactly(System.IO.Stream stream, int count, CancellationToken ct)'
+       SigB = 'private static async Task<byte[]> ReadExactly(NetworkStream stream, int count, CancellationToken ct)'
+       Why = 'the API link would desynchronise on a short read' }
+    @{ A = (Join-Path $serverSrc 'Features\Transport\KmhApiServer.cs'); B = (Join-Path $clientSrc 'SubProtocol\KmhApiClient.cs')
+       Sig = 'private static async Task WriteFrame(NetworkStream stream, string kind, object data, CancellationToken ct)'
+       Why = 'the two ends of the API link would frame differently' }
+    @{ A = (Join-Path $serverSrc 'SubProtocol\KmhRouter.cs');   B = (Join-Path $clientSrc 'SubProtocol\KmhDispatcher.cs')
+       Sig = 'internal static bool IsTransportControlKind(string kind)'
+       Why = 'a transport control message would be dispatched as a feature message on one side' }
+    @{ A = (Join-Path $serverSrc 'Features\Enforcement\EnforcementAdmission.cs'); B = (Join-Path $clientSrc 'Features\Enforcement\EnforcementAdmission.cs')
+       Sig = 'internal static bool IsControl(string kind)'
+       Why = 'the admission hold would drop a message the client needs to get admitted' }
+    @{ A = (Join-Path $serverSrc 'Features\Sites\SiteWorkerKey.cs'); B = (Join-Path $clientSrc 'Features\Sites\SiteWorkerKey.cs')
+       Sig = 'public static string AccountOf(string key)'
+       Why = 'a worker would be credited to a different account on each side' }
+    @{ A = (Join-Path $serverSrc 'SubProtocol\KmhEnvelope.cs'); B = (Join-Path $clientSrc 'SubProtocol\KmhEnvelope.cs')
+       Sig = 'public int[] GetIntArray(string key)'
+       Why = 'a tile or layer list would parse differently on each side' }
+    @{ A = (Join-Path $serverSrc 'Features\Chat\ChatDiscordMedia.cs'); B = (Join-Path $clientSrc 'Features\Chat\ChatSignedLink.cs')
+       Sig = 'private static string QueryValue(string url, string key)'
+       Why = 'a signed media link would be read differently on each side' }
+    @{ A = (Join-Path $serverSrc 'Features\Chat\ChatDiscordMedia.cs'); B = (Join-Path $clientSrc 'Features\Chat\ChatSignedLink.cs')
+       Sig = 'internal static DateTime? SignedExpiryUtc(string url)'; SigB = 'internal static DateTime? ExpiryUtc(string url)'
+       Why = 'one side would treat a media link as expired while the other still serves it' }
+    @{ A = (Join-Path $serverSrc 'Features\Guilds\GuildPermissions.cs'); B = (Join-Path $clientSrc 'Features\Guilds\Dialog_KMHGuildHall.cs')
+       Sig = 'public static int RankOrder(string rank)'; SigB = 'private static int RankOrder(string rank)'
+       Why = 'the guild hall would order ranks differently from the permissions the server enforces' }
 )
 $mirrorBad = $false
 foreach ($m in $mirrored) {
+    $sigB = if ($m.SigB) { $m.SigB } else { $m.Sig }
     $ba = Get-MethodBody $m.A $m.Sig
-    $bb = Get-MethodBody $m.B $m.Sig
-    $short = ($m.Sig -replace '^public static \S+ ', '') -replace '\(.*', ''
-    if ($null -eq $ba -or $null -eq $bb) { Warn "could not locate $short on one side - verify that mirror by hand"; continue }
+    $bb = Get-MethodBody $m.B $sigB
+    $short = ($m.Sig -replace '^(public|internal|private) static (async )?\S+ ', '') -replace '\(.*', ''
+    if ($null -eq $ba -or $null -eq $bb) { Warn "could not locate $short on one side - verify that mirror by hand"; $mirrorBad = $true; continue }
+    # Named or typed differently per side: only what follows the signature is compared.
+    if ($m.SigB) { $ba = $ba.Substring($ba.IndexOf($m.Sig) + $m.Sig.Length); $bb = $bb.Substring($bb.IndexOf($sigB) + $sigB.Length) }
+    # The server's handler fuzz records which fields a handler reads; the call parses nothing.
+    $ba = $ba -replace '\s*ReadForTest\?\.Invoke\(key\);', ''; $bb = $bb -replace '\s*ReadForTest\?\.Invoke\(key\);', ''
+    if ($m.TailB) {
+        $at = $bb.LastIndexOf($m.TailB + ';', [StringComparison]::Ordinal)
+        if ($at -lt 0) { Bad "$short (client) no longer ends with '$($m.TailB.Trim())' - $($m.Why)"; $mirrorBad = $true; continue }
+        $bb = $bb.Remove($at, $m.TailB.Length)
+    }
     if ($ba -cne $bb) { Bad "$short differs between repos - $($m.Why)"; $mirrorBad = $true }
+}
+$srvMerge = Get-MethodBody (Join-Path $serverSrc 'Items\KmhItemSafety.cs') 'public static bool CanMergeFungible(KmhThingPayload a, KmhThingPayload b)'
+if ($srvMerge -cnotmatch '=> SameFungibleKind\(a, b\) && SameMergeState\(a\.ScribeXml, b\.ScribeXml\);$') {
+    Bad "CanMergeFungible (server) is no longer SameFungibleKind && SameMergeState - the vault would merge stacks the client keeps apart"; $mirrorBad = $true
 }
 if (-not $mirrorBad) { Good "$($mirrored.Count) id/key-producing mirror(s) byte-identical across repos" }
 
@@ -368,8 +438,9 @@ if (-not (Test-Path $clearAllFile)) {
 } else {
     $clearAllText = Get-Content $clearAllFile -Raw
     $cacheBad = $false
+    # Static only: a cache is a static facade, and the shared KmhSnapshotCache instance it wraps is not one itself.
     $cacheFiles = Get-ChildItem $clientSrc -Recurse -File -Filter *.cs |
-                  Where-Object { $_.FullName -notmatch '\\(obj|bin)\\' -and (Select-String -Path $_.FullName -Pattern 'event\s+Action\s+Updated' -Quiet) }
+                  Where-Object { $_.FullName -notmatch '\\(obj|bin)\\' -and (Select-String -Path $_.FullName -Pattern 'static\s+event\s+Action\s+Updated' -Quiet) }
     foreach ($cf in $cacheFiles) {
         $name = $cf.BaseName
         if ($clearAllText -match [regex]::Escape("$name.Clear()")) { continue }
@@ -413,7 +484,7 @@ if (-not (Test-Path $busFile)) {
     $busText = Get-Content $busFile -Raw
     $busBad = $false
     $busCaches = Get-ChildItem $clientSrc -Recurse -File -Filter *.cs |
-                 Where-Object { $_.FullName -notmatch '\\(obj|bin)\\' -and (Select-String -Path $_.FullName -Pattern 'event\s+Action\s+Updated' -Quiet) }
+                 Where-Object { $_.FullName -notmatch '\\(obj|bin)\\' -and (Select-String -Path $_.FullName -Pattern 'static\s+event\s+Action\s+Updated' -Quiet) }
     foreach ($bc in $busCaches) {
         $name = $bc.BaseName
         if ($busText -match [regex]::Escape("$name.Updated")) { continue }
@@ -519,10 +590,10 @@ $ledgerFile   = Join-Path $wealthDir 'KmhWealthLedger.cs'
 if (-not (Test-Path $ledgerFile)) {
     Warn 'KmhWealthLedger.cs not found - verify wealth-source coverage by hand'
 } else {
-    $ledgerText = [System.IO.File]::ReadAllText($ledgerFile)
+    $ledgerText = (Code ($ledgerFile))
     $declared = @()
     Get-ChildItem -Path $wealthDir -Recurse -Filter *.cs -File | ForEach-Object {
-        foreach ($m in [regex]::Matches([System.IO.File]::ReadAllText($_.FullName), 'class\s+(\w+)\s*:\s*IKmhWealthSource')) {
+        foreach ($m in [regex]::Matches((Code ($_.FullName)), 'class\s+(\w+)\s*:\s*IKmhWealthSource')) {
             $declared += $m.Groups[1].Value
         }
     }
@@ -550,22 +621,26 @@ if ($rawAdds) {
     Good 'no raw += on a silver balance or item count (all saturate)'
 }
 
-# The offline runner finds suites by reflection; kmh smoketest/selftest run a hand list in KmhSmokeTest.cs.
+# The offline runner and kmh selftest both find suites by reflection; a suite of another shape is named in KmhSmokeTest.cs.
 Section '14. Self-test suites are wired into kmh smoketest / kmh selftest'
 
 $smokeFile = Join-Path $serverSrc 'Maintenance\KmhSmokeTest.cs'
 if (-not (Test-Path $smokeFile)) {
     Warn 'KmhSmokeTest.cs not found - verify suite wiring by hand'
 } else {
-    $smokeText = [System.IO.File]::ReadAllText($smokeFile)
-    $suites = Get-ChildItem -Path $serverSrc -Recurse -Filter *.cs -File |
+    $smokeText = (Code ($smokeFile))
+    $discovers = $smokeText -match 'EndsWith\("SelfTest"' -and $smokeText -match 'c\.Suite\(t\.Name,'
+    if (-not $discovers) { Bad 'KmhSmokeTest.RunRegression no longer discovers the *SelfTest suites' }
+    $suiteFiles = @{}
+    Get-ChildItem -Path $serverSrc -Recurse -Filter *.cs -File |
         Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' } |
-        ForEach-Object { [regex]::Matches([System.IO.File]::ReadAllText($_.FullName), 'class\s+(\w*SelfTest)\b') } |
-        ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+        ForEach-Object { $text = (Code ($_.FullName)); foreach ($m in [regex]::Matches($text, 'class\s+(\w*SelfTest)\b')) { $suiteFiles[$m.Groups[1].Value] = $text } }
+    $suites = $suiteFiles.Keys | Sort-Object
     $unwired = @()
     foreach ($s in $suites) {
-        # `X.Run(` not `X.Run()`: the discovery suite takes (log, out summary).
-        if ($smokeText -notmatch ([regex]::Escape($s) + '\.Run\(')) { $unwired += $s }
+        # Discovered: a parameterless Run returning the result list. Anything else (the discovery suite takes log, out) is named.
+        $discovered = $discovers -and $suiteFiles[$s] -match 'static\s+(List|IEnumerable)<\([^)]*\)>\s+Run\(\s*\)'
+        if (-not $discovered -and $smokeText -notmatch ([regex]::Escape($s) + '\.Run\(')) { $unwired += $s }
     }
     foreach ($s in $unwired) { Bad "$s is never run by kmh smoketest or kmh selftest - it passes offline and is absent in-game" }
     if ($suites.Count -eq 0) { Warn 'no SelfTest suites found - check the scan pattern' }
@@ -680,7 +755,7 @@ Section '18. Escrow detection and escrow burning name the same stores'
 $purgeFile = Join-Path $serverSrc 'Features\Economy\KmhEscrowPurge.cs'
 if (-not (Test-Path -LiteralPath $purgeFile)) { Bad 'KmhEscrowPurge.cs not found - the shared escrow list is gone' }
 else {
-    $src = [System.IO.File]::ReadAllText($purgeFile)
+    $src = (Code ($purgeFile))
     # Strip comments: a store named only in prose is not wired.
     $code = [regex]::Replace($src, '//[^\r\n]*', '')
     $stores = { param($body) ,@([regex]::Matches($body, '(\w+Store)\.') |
@@ -713,7 +788,7 @@ if (-not (Test-Path -LiteralPath $capSrv) -or -not (Test-Path -LiteralPath $capC
 } else {
     function Get-CapTokens([string]$path) {
         $map = @{}
-        foreach ($m in [regex]::Matches([System.IO.File]::ReadAllText($path), 'const\s+string\s+(\w+)\s*=\s*"([^"]*)"')) {
+        foreach ($m in [regex]::Matches((Code ($path)), 'const\s+string\s+(\w+)\s*=\s*"([^"]*)"')) {
             $map[$m.Groups[1].Value] = $m.Groups[2].Value
         }
         return $map
@@ -730,12 +805,14 @@ if (-not (Test-Path -LiteralPath $capSrv) -or -not (Test-Path -LiteralPath $capC
         if (-not $sTok.ContainsKey($k)) { Bad "capability $k is gated on by the client but no server advertises it - that feature is permanently off"; $capBad = $true }
     }
     # Only tokens in the manifest list reach the wire; a declared-but-unlisted one never arrives.
-    $manifest = [System.IO.File]::ReadAllText($capSrv)
+    $manifest = (Code ($capSrv))
     $listBlock = [regex]::Match($manifest, '_all\s*=\s*new\s+List<string>\s*\{(.*?)\}', 'Singleline')
     if (-not $listBlock.Success) { Bad 'could not read the capability manifest list - check 19 cannot verify what is advertised'; $capBad = $true }
     else {
+        # A token the Manifest getter appends (advertised only while its feature is on) also reaches the wire.
+        $getter = [regex]::Match($manifest, 'string\s+Manifest\s*=>(.*?);', 'Singleline').Groups[1].Value
         foreach ($k in $sTok.Keys) {
-            if ($listBlock.Groups[1].Value -notmatch ('\b' + [regex]::Escape($k) + '\b')) {
+            if ($listBlock.Groups[1].Value -notmatch ('\b' + [regex]::Escape($k) + '\b') -and $getter -notmatch ('\b' + [regex]::Escape($k) + '\b')) {
                 Bad "capability $k is declared but missing from the manifest list - it is never advertised, so clients gate it off"; $capBad = $true
             }
         }
@@ -743,7 +820,7 @@ if (-not (Test-Path -LiteralPath $capSrv) -or -not (Test-Path -LiteralPath $capC
     # Roadworks sends funnel through one gated helper; a second Send reaches servers with no roadworks handler.
     $rwHandler = Join-Path $clientSrc 'Features\Roadworks\RoadworksHandler.cs'
     if (Test-Path -LiteralPath $rwHandler) {
-        $sends = ([regex]::Matches([System.IO.File]::ReadAllText($rwHandler), 'KmhDispatcher\.Send\s*\(')).Count
+        $sends = ([regex]::Matches((Code ($rwHandler)), 'KmhDispatcher\.Send\s*\(')).Count
         if ($sends -ne 1) {
             Bad "RoadworksHandler makes $sends direct Send call(s) - all of them must funnel through the capability-gated helper (expected exactly 1)"
             $capBad = $true
@@ -763,7 +840,7 @@ foreach ($sf in (Get-ChildItem (Join-Path $serverSrc 'Features') -Recurse -File 
     if (-not (Test-Path -LiteralPath $cf)) { continue }
     function Get-Consts([string]$p) {
         $m = @{}
-        foreach ($x in [regex]::Matches([System.IO.File]::ReadAllText($p), 'const\s+string\s+(\w+)\s*=\s*"([^"]*)"')) { $m[$x.Groups[1].Value] = $x.Groups[2].Value }
+        foreach ($x in [regex]::Matches((Code ($p)), 'const\s+string\s+(\w+)\s*=\s*"([^"]*)"')) { $m[$x.Groups[1].Value] = $x.Groups[2].Value }
         return $m
     }
     $sc = Get-Consts $sf.FullName
@@ -844,7 +921,7 @@ $loopBad = @()
 Get-ChildItem $serverSrc -Recurse -File -Filter *.cs |
     Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' -and $_.Name -ne 'KmhScheduler.cs' -and -not $loopExempt.ContainsKey($_.Name) } |
     ForEach-Object {
-        $text = [System.IO.File]::ReadAllText($_.FullName)
+        $text = (Code ($_.FullName))
         # A periodic loop: a delay inside a while. Awaiting once (a timeout, a handshake) is not a loop.
         if ($text -match 'while\s*\([^)]*\)\s*\{(?:[^{}]|\{[^{}]*\})*Task\.Delay') { $loopBad += $_.Name }
     }
@@ -854,7 +931,7 @@ foreach ($b in $loopBad) {
 foreach ($k in $loopExempt.Keys) {
     $f = Get-ChildItem $serverSrc -Recurse -File -Filter $k | Select-Object -First 1
     if (-not $f) { Bad "scheduler exemption '$k' names a file that no longer exists"; continue }
-    $t = [System.IO.File]::ReadAllText($f.FullName)
+    $t = (Code ($f.FullName))
     if ($t -notmatch 'while\s*\([^)]*\)\s*\{(?:[^{}]|\{[^{}]*\})*Task\.Delay') {
         Bad "scheduler exemption '$k' is stale - it no longer runs its own loop at all"
     }
@@ -868,12 +945,12 @@ $dispatcher = Join-Path $serverSrc 'Features\Frontier\KmhOperationConsequence.cs
 if (-not (Test-Path -LiteralPath $engine) -or -not (Test-Path -LiteralPath $dispatcher)) {
     Warn 'world engine or consequence dispatcher not found - verify operation dispatch by hand'
 } else {
-    $engineText = [System.IO.File]::ReadAllText($engine)
+    $engineText = (Code ($engine))
     if ($engineText -notmatch 'KmhOperationConsequence\.Apply') {
         Bad 'the quest completion path never calls KmhOperationConsequence.Apply - operations would pay out and change nothing'
     }
     # The dispatcher must refuse a consequence it cannot apply rather than ignoring it.
-    $dispText = [System.IO.File]::ReadAllText($dispatcher)
+    $dispText = (Code ($dispatcher))
     if ($dispText -notmatch 'IsDispatchable') {
         Bad 'the consequence dispatcher does not check IsDispatchable - an unimplemented consequence would resolve into silence'
     }
@@ -923,7 +1000,7 @@ if (-not (Test-Path -LiteralPath $directorFile)) {
         $dirBad = $true
     }
     # The persisted cooldown map only grows; an unwired prune helper leaves it growing with every test still green.
-    $dirText = [System.IO.File]::ReadAllText($directorFile)
+    $dirText = (Code ($directorFile))
     $pruneCalls = ([regex]::Matches($dirText, 'PruneExpiredCooldowns\s*\(')).Count
     if ($pruneCalls -lt 3) {   # the definition, the place that adds one, and the load path
         Bad "KmhWorldDirector calls PruneExpiredCooldowns $pruneCalls time(s) - the persisted cooldown map is no longer pruned where it grows"
@@ -945,7 +1022,7 @@ if (-not (Test-Path -LiteralPath $siteStoreFile) -or -not (Test-Path -LiteralPat
         Bad 'SiteStore has no ExpireClaimWindows - an unclaimed outpost would hold its slot forever'
         $expBad = $true
     }
-    $dirText27 = [System.IO.File]::ReadAllText($dirFile27)
+    $dirText27 = (Code ($dirFile27))
     if ($dirText27 -notmatch 'ExpireClaimWindows') {
         Bad 'the director never expires claim windows - its outpost cap fills with unclaimable locations'
         $expBad = $true
@@ -956,7 +1033,7 @@ if (-not (Test-Path -LiteralPath $siteStoreFile) -or -not (Test-Path -LiteralPat
         $expBad = $true
     }
     # An expiry has no operation; stamping the origin unconditionally would erase which operation created the place.
-    if ([System.IO.File]::ReadAllText($siteStoreFile) -notmatch 'if\s*\(\s*operationId\s*>\s*0\s*\)\s*s\.OriginOperationId\s*=') {
+    if ((Code ($siteStoreFile)) -notmatch 'if\s*\(\s*operationId\s*>\s*0\s*\)\s*s\.OriginOperationId\s*=') {
         Bad 'TryAdvanceOutpost stamps OriginOperationId unconditionally - a claim-window expiry would erase the origin'
         $expBad = $true
     }
@@ -972,9 +1049,9 @@ if (-not (Test-Path -LiteralPath $siteStore28) -or -not (Test-Path -LiteralPath 
     Warn 'SiteStore or RoadworksStore not found - verify Roadworks progression by hand'
 } else {
     $rwBad = $false
-    $siteText28 = [System.IO.File]::ReadAllText($siteStore28)
+    $siteText28 = (Code ($siteStore28))
     # The cycle's work is owed with its timers and laid by ApplyWorkOnce, which advances the same projects.
-    $roadText28 = [System.IO.File]::ReadAllText($roadStore28)
+    $roadText28 = (Code ($roadStore28))
     if ($siteText28 -notmatch 'ApplyWorkOnce\s*\(' -or $roadText28 -notmatch 'ApplyWorkOnce[\s\S]{0,1600}?AdvanceLocked\s*\(') {
         Bad 'the site work cycle never reaches project progress - Roadworks projects would take escrow and never build'
         $rwBad = $true
@@ -1004,8 +1081,8 @@ $siteFile29 = Join-Path $serverSrc 'Features\Sites\SiteStore.cs'
 if (-not (Test-Path -LiteralPath $statsFile) -or -not (Test-Path -LiteralPath $siteFile29)) {
     Warn 'PlayerStatsStore or SiteStore not found - verify the Standings writers by hand'
 } else {
-    $statsText = [System.IO.File]::ReadAllText($statsFile)
-    $siteText29 = [System.IO.File]::ReadAllText($siteFile29)
+    $statsText = (Code ($statsFile))
+    $siteText29 = (Code ($siteFile29))
     $stBad = $false
 
     if ($statsText -notmatch 'BumpSitesBuilt') {
@@ -1027,36 +1104,25 @@ if (-not (Test-Path -LiteralPath $statsFile) -or -not (Test-Path -LiteralPath $s
     if (-not $stBad) { Good 'SitesBuilt increments where sites are built; SitesOwned and WorkerXp derive from the right identity' }
 }
 
-# Item donations must be recorded like silver, and only into guild vaults: a personal deposit is no contribution.
-Section '30. Guild item contributions are recorded'
+# Guild shares are weighted by contributions, so a ledger writer outside the donation paths inflates someone's share.
+# Members contribute by donating silver; a staff clawback records a return. Players cannot donate items (none ever could).
+Section '30. Guild contributions are recorded only by a donation or a clawback'
 
-$treas30 = Join-Path $serverSrc 'Features\Treasury\TreasuryStore.cs'
-if (-not (Test-Path -LiteralPath $treas30)) {
-    Warn 'TreasuryStore not found - verify guild item contributions by hand'
-} else {
-    $t30 = [System.IO.File]::ReadAllText($treas30)
-    $giBad = $false
-    $depositBody = [regex]::Match($t30, 'public static bool DepositItem[\s\S]*?\r?\n        \}')
-    if (-not $depositBody.Success) {
-        Bad 'DepositItem not found in the expected shape - verify guild item contributions by hand'; $giBad = $true
-    }
-    else {
-        if ($depositBody.Value -notmatch 'RecordItem\s*\(') {
-            Bad 'an item deposit into a guild vault never reaches RecordItem - item contribution history stays empty'
-            $giBad = $true
-        }
-        if ($depositBody.Value -notmatch 'AddItemsContributed\s*\(') {
-            Bad 'ItemsContributed is never incremented - the member summary silver keeps would stay zero for items'
-            $giBad = $true
-        }
-        # Scoped to guild vaults only, and recorded after the deposit has been persisted.
-        if ($depositBody.Value -notmatch '_personal:[\s\S]{0,400}?RecordItem') {
-            Bad 'guild item contribution recording is not scoped to guild vaults - a personal deposit would count'
-            $giBad = $true
-        }
-    }
-    if (-not $giBad) { Good 'a guild item deposit records a contribution, and a personal deposit does not' }
+$allowed30 = @{
+    'Features\Guilds\GuildStore.cs'                  = 'RecordSilver'
+    'Features\Moderation\KmhEconomyGuardCommands.cs' = 'RecordReturn'
 }
+$bad30 = @(); $seen30 = @{}
+foreach ($f30 in Get-ChildItem $serverSrc -Recurse -Filter *.cs | Where-Object { $_.FullName -notmatch '\\(obj|bin)\\' -and $_.Name -notmatch 'SelfTest' }) {
+    $rel30 = $f30.FullName.Substring($serverSrc.Length + 1)
+    foreach ($m30 in [regex]::Matches((Code $f30.FullName), 'KmhGuildContributionLedger\.(Record\w*)\s*\(')) {
+        if ($allowed30[$rel30] -eq $m30.Groups[1].Value) { $seen30[$rel30] = $true }
+        else { $bad30 += "$rel30 calls $($m30.Groups[1].Value)" }
+    }
+}
+foreach ($k30 in $allowed30.Keys) { if (-not $seen30[$k30]) { $bad30 += "$k30 no longer calls $($allowed30[$k30]) - the scan did not run or the donation path moved" } }
+if ($bad30.Count) { foreach ($b30 in $bad30) { Bad "30: $b30" } }
+else { Good '30: only a silver donation and a staff clawback write the guild contribution ledger' }
 
 # A capture cannot be rebuilt later (ownership changes, KmhHistory is pruned), so count it in the committed claim only.
 Section '31. Frontier captures are recorded on commit'
@@ -1067,10 +1133,10 @@ if (-not (Test-Path -LiteralPath $siteFile31) -or -not (Test-Path -LiteralPath $
     Warn 'SiteStore or PlayerStatsStore not found - verify Frontier capture records by hand'
 } else {
     $fcBad = $false
-    if ([System.IO.File]::ReadAllText($statsFile31) -notmatch 'BumpFrontierCaptures') {
+    if ((Code ($statsFile31)) -notmatch 'BumpFrontierCaptures') {
         Bad 'PlayerStatsStore has no BumpFrontierCaptures - captures would leave no historical record'; $fcBad = $true
     }
-    $claimBody = [regex]::Match([System.IO.File]::ReadAllText($siteFile31),
+    $claimBody = [regex]::Match((Code ($siteFile31)),
                                 'public static \(bool ok, string reason\) ClaimOutpost[\s\S]*?\r?\n        \}')
     if (-not $claimBody.Success) {
         Bad 'ClaimOutpost not found in the expected shape - verify the capture record by hand'; $fcBad = $true
@@ -1095,7 +1161,7 @@ $aucFile32 = Join-Path $serverSrc 'Features\Auctions\AuctionStore.cs'
 if (-not (Test-Path -LiteralPath $aucFile32)) {
     Warn 'AuctionStore not found - verify the seller-less auction guard by hand'
 } else {
-    $aucText32 = [System.IO.File]::ReadAllText($aucFile32)
+    $aucText32 = (Code ($aucFile32))
     $auBad = $false
 
     $settleBody32 = [regex]::Match($aucText32, 'public static SettleOutcome SettleNow[\s\S]*?\r?\n        \}')
@@ -1128,7 +1194,7 @@ if (-not (Test-Path -LiteralPath $aucFile32)) {
     if (-not (Test-Path -LiteralPath $escrowFile32)) {
         Warn 'KmhPayloadEscrow not found - verify the shared silver delivery by hand'
     } else {
-        $deliver32 = [regex]::Match([System.IO.File]::ReadAllText($escrowFile32),
+        $deliver32 = [regex]::Match((Code ($escrowFile32)),
                                     'public static bool DeliverSilver[\s\S]*?\r?\n        \}')
         if (-not $deliver32.Success) {
             Bad 'DeliverSilver is missing - silver has no credit-or-hold sibling to Deliver/DeliverCompact'; $auBad = $true
@@ -1150,16 +1216,23 @@ $jsonFile33  = Join-Path $serverSrc 'Persistence\JsonFileStore.cs'
 if (-not (Test-Path -LiteralPath $treasFile33) -or -not (Test-Path -LiteralPath $jsonFile33)) {
     Warn 'TreasuryStore or JsonFileStore not found - verify the reload/seal invariants by hand'
 } else {
-    $t33 = [System.IO.File]::ReadAllText($treasFile33)
-    $j33 = [System.IO.File]::ReadAllText($jsonFile33)
+    $t33 = (Code ($treasFile33))
+    $j33 = (Code ($jsonFile33))
     $bad33 = $false
 
     $load33 = [regex]::Match($t33, 'public static void LoadFromDisk[\s\S]*?\r?\n        \}')
     if (-not $load33.Success) {
         Bad 'TreasuryStore.LoadFromDisk not found in the expected shape - verify the item-key comparer by hand'; $bad33 = $true
     }
-    elseif ($load33.Value -notmatch 'NormalizeItemKeys') {
-        Bad 'a reloaded vault keeps the ordinal item map JSON produced - live lookups and the snapshot copy disagree'; $bad33 = $true
+    else {
+        $adopt33 = [regex]::Match($t33, 'private static void AdoptLocked\(TreasurySnapshot v\)[\s\S]*?\r?\n        \}')
+        $store33 = [regex]::Match($t33, 'private static void LoadStoreLocked\(\)[\s\S]*?\r?\n        \}')
+        $legacy33 = [regex]::Match($t33, 'private static bool MigrateFromLegacyLocked\(\)[\s\S]*?\r?\n        \}')
+        $ok33 = $adopt33.Success -and $adopt33.Value -match 'NormalizeItemKeys' -and $store33.Success -and $store33.Value -match 'AdoptLocked\(' -and
+                $legacy33.Success -and $legacy33.Value -match 'AdoptLocked\(' -and $load33.Value -match 'LoadStoreLocked\(\)' -and $load33.Value -match 'MigrateFromLegacyLocked\(\)'
+        if (-not $ok33) {
+            Bad 'a reloaded vault keeps the ordinal item map JSON produced - live lookups and the snapshot copy disagree'; $bad33 = $true
+        }
     }
 
     $create33 = [regex]::Match($t33, 'private static TreasurySnapshot GetOrCreateLocked[\s\S]*?\r?\n        \}')
@@ -1177,19 +1250,29 @@ if (-not (Test-Path -LiteralPath $treasFile33) -or -not (Test-Path -LiteralPath 
         Bad 'JsonFileStore.Save not found in the expected shape - verify the corrupt-file seal by hand'; $bad33 = $true
     }
     else {
-        if ($save33.Value -notmatch 'Unquarantined') {
+        # Accepted through the shared guard only when the guard itself refuses while the file exists and can clear.
+        $guard33 = [regex]::Match($j33, 'private static bool GuardsOnlyCopy\(string path, string healthKey\)[\s\S]*?\r?\n        \}')
+        $sealed33 = $guard33.Success -and $guard33.Value -match 'Unquarantined\.ContainsKey' -and $guard33.Value -match 'if \(File\.Exists\(path\)\)' -and $guard33.Value -match 'return true;'
+        $clears33 = $guard33.Success -and $guard33.Value -match 'Unquarantined\.TryRemove'
+        $viaGuard33 = $save33.Value -match 'if \(GuardsOnlyCopy\(path, null\)\) return false;'
+        if (-not (($viaGuard33 -and $sealed33) -or $save33.Value -match 'Unquarantined')) {
             Bad 'Save ignores the unquarantined set - a corrupt file that could not be moved aside gets overwritten'; $bad33 = $true
         }
         # The seal must be able to end: RetryUnwritableStores lifts the freeze only if a later save can pass.
-        elseif ($save33.Value -notmatch 'TryRemove') {
+        elseif (-not (($viaGuard33 -and $clears33) -or $save33.Value -match 'TryRemove')) {
             Bad 'the seal never clears - the persistence freeze would outlive the corrupt file it protects'; $bad33 = $true
+        }
+        # SaveText writes the same files for callers that compare with disk first, so it must refuse the same way.
+        $text33 = [regex]::Match($j33, 'public static bool SaveText\([\s\S]*?\r?\n        \}')
+        if (-not $text33.Success -or -not (($text33.Value -match 'if \(GuardsOnlyCopy\(path, healthKey\)\) return false;' -and $sealed33) -or $text33.Value -match 'Unquarantined')) {
+            Bad 'SaveText ignores the unquarantined set - a corrupt file that could not be moved aside gets overwritten'; $bad33 = $true
         }
     }
 
     # SiteStore keeps the same guarantee itself: a reloaded site whose workers stop matching reads as empty and pauses.
     $siteFile33 = Join-Path $serverSrc 'Features\Sites\SiteStore.cs'
     if (Test-Path -LiteralPath $siteFile33) {
-        $s33 = [System.IO.File]::ReadAllText($siteFile33)
+        $s33 = (Code ($siteFile33))
         $sload33 = [regex]::Match($s33, 'public static void LoadFromDisk\(\)[\s\S]*?\r?\n        \}')
         if (-not $sload33.Success) {
             Warn 'SiteStore.LoadFromDisk not found in the expected shape - verify the reloaded comparers by hand'
@@ -1211,9 +1294,9 @@ $dlgFile34   = Join-Path $clientSrc 'Features\Standings\Dialog_KMHStandings.cs'
 if (-not (Test-Path -LiteralPath $statsFile34) -or -not (Test-Path -LiteralPath $standFile34)) {
     Warn 'PlayerStatsStore or StandingsData not found - verify the economy score by hand'
 } else {
-    $s34 = [System.IO.File]::ReadAllText($statsFile34)
-    $c34 = [System.IO.File]::ReadAllText($standFile34)
-    $d34 = if (Test-Path -LiteralPath $dlgFile34) { [System.IO.File]::ReadAllText($dlgFile34) } else { '' }
+    $s34 = (Code ($statsFile34))
+    $c34 = (Code ($standFile34))
+    $d34 = if (Test-Path -LiteralPath $dlgFile34) { (Code ($dlgFile34)) } else { '' }
     $bad34 = $false
 
     $snap34 = [regex]::Match($s34, 'public static PlayerStatsSnapshot BuildSnapshot\(\)[\s\S]*?\r?\n        \}')
@@ -1245,7 +1328,7 @@ $mailFile35 = Join-Path $serverSrc 'Features\Mail\MailStore.cs'
 if (-not (Test-Path -LiteralPath $mailFile35)) {
     Warn 'MailStore not found - verify the mail escrow release by hand'
 } else {
-    $m35 = [System.IO.File]::ReadAllText($mailFile35)
+    $m35 = (Code ($mailFile35))
     $bad35 = $false
 
     $room35 = [regex]::Match($m35, 'private static bool MakeRoomLocked\([\s\S]*?\r?\n        \}')
@@ -1295,8 +1378,8 @@ $worldFile37  = Join-Path $serverSrc 'Features\World\WorldEngine.cs'
 if (-not (Test-Path -LiteralPath $conseqFile37) -or -not (Test-Path -LiteralPath $worldFile37)) {
     Warn 'KmhOperationConsequence or WorldEngine not found - verify the operation slot release by hand'
 } else {
-    $c37 = [System.IO.File]::ReadAllText($conseqFile37)
-    $w37 = [System.IO.File]::ReadAllText($worldFile37)
+    $c37 = (Code ($conseqFile37))
+    $w37 = (Code ($worldFile37))
     $bad37 = $false
 
     if ($c37 -notmatch 'public static void Abandon\(') {
@@ -1320,7 +1403,7 @@ if (-not (Test-Path -LiteralPath $conseqFile37) -or -not (Test-Path -LiteralPath
     # An unfunded outpost has no quest to finish or expire and holds its slot for good, so funding is decided first.
     $dirFile37 = Join-Path $serverSrc 'Features\Frontier\KmhWorldDirector.cs'
     if (Test-Path -LiteralPath $dirFile37) {
-        $d37 = [System.IO.File]::ReadAllText($dirFile37)
+        $d37 = (Code ($dirFile37))
         $est37 = [regex]::Match($d37, 'internal static bool TryEstablishAt\([\s\S]*?\r?\n        \}')
         if (-not $est37.Success) {
             Warn 'TryEstablishAt not found in the expected shape - verify the funding order by hand'
@@ -1349,8 +1432,8 @@ $cliBld38 = Join-Path $clientSrc 'Features\Sites\Dialog_KMHSiteBuildings.cs'
 if (-not (Test-Path -LiteralPath $srvBld38) -or -not (Test-Path -LiteralPath $cliBld38)) {
     Warn 'SiteBuildings or the client buildings dialog not found - verify the slot/storage mirror by hand'
 } else {
-    $s38 = [System.IO.File]::ReadAllText($srvBld38)
-    $c38 = [System.IO.File]::ReadAllText($cliBld38)
+    $s38 = (Code ($srvBld38))
+    $c38 = (Code ($cliBld38))
     $bad38 = $false
 
     # The client may read the figures the server sends (preferred) or restate the same literals; its own numbers fail.
@@ -1363,7 +1446,7 @@ if (-not (Test-Path -LiteralPath $srvBld38) -or -not (Test-Path -LiteralPath $cl
     elseif ($cliStorage.Value -match 'StoragePerBuilding' -and $cliStorage.Value -match 'MaxStorageUnits') {
         # Read from the snapshot, so the server must fill those fields from its own constants.
         $srvSnap38 = Join-Path $serverSrc 'Features\Sites\SiteStore.cs'
-        $snapTxt38 = if (Test-Path -LiteralPath $srvSnap38) { [System.IO.File]::ReadAllText($srvSnap38) } else { '' }
+        $snapTxt38 = if (Test-Path -LiteralPath $srvSnap38) { (Code ($srvSnap38)) } else { '' }
         if ($snapTxt38 -notmatch 'StoragePerBuilding\s*=\s*SiteBuildings\.UnitsPerStorage' -or
             $snapTxt38 -notmatch 'MaxStorageUnits\s*=\s*SiteBuildings\.MaxStorageUnits') {
             Bad 'the client reads the storage figures from the snapshot, but the server does not fill them from SiteBuildings'; $bad38 = $true
@@ -1399,13 +1482,13 @@ if (-not (Test-Path -LiteralPath $srvBld38) -or -not (Test-Path -LiteralPath $cl
     $srvPerk38 = Join-Path $serverSrc 'Features\Guilds\Dto\GuildSnapshot.cs'
     $cliHall38 = Join-Path $clientSrc 'Features\Guilds\Dialog_KMHGuildHall.cs'
     if ((Test-Path -LiteralPath $srvPerk38) -and (Test-Path -LiteralPath $cliHall38)) {
-        $p38 = [regex]::Match([System.IO.File]::ReadAllText($srvPerk38),
+        $p38 = [regex]::Match((Code ($srvPerk38)),
                               'public double WorkerXpMultiplier[\s\S]*?\r?\n        \}')
         if (-not $p38.Success) {
             Warn 'WorkerXpMultiplier not found in the expected shape - verify the perk ladder by hand'
         }
         else {
-            $h38 = [System.IO.File]::ReadAllText($cliHall38)
+            $h38 = (Code ($cliHall38))
             foreach ($m in [regex]::Matches($p38.Value, 'return ([0-9.]+);')) {
                 $v = $m.Groups[1].Value
                 # The client renders them as display strings ("1.25"), so compare on the number itself.
@@ -1449,8 +1532,8 @@ $adpFile39 = Join-Path $clientSrc 'Extensibility\CacheAdapters.cs'
 if (-not (Test-Path -LiteralPath $recFile39) -or -not (Test-Path -LiteralPath $adpFile39)) {
     Warn 'SDK records or CacheAdapters not found - verify record population by hand'
 } else {
-    $r39 = [System.IO.File]::ReadAllText($recFile39)
-    $a39 = [System.IO.File]::ReadAllText($adpFile39)
+    $r39 = (Code ($recFile39))
+    $a39 = (Code ($adpFile39))
     $missing39 = New-Object System.Collections.Generic.List[string]
     $checked39 = 0
 
@@ -1506,8 +1589,8 @@ if (-not (Test-Path -LiteralPath $wantStore41) -or -not (Test-Path -LiteralPath 
     Warn 'WantStore or TreasuryStore not found - verify want requirement wiring by hand'
 } else {
     $bad41 = $false
-    $wantText41 = [System.IO.File]::ReadAllText($wantStore41)
-    $treaText41 = [System.IO.File]::ReadAllText($treasury41)
+    $wantText41 = (Code ($wantStore41))
+    $treaText41 = (Code ($treasury41))
 
     # The compact plan must carry the want's own values, not literals; the take then withdraws exactly that plan.
     $call41 = [regex]::Match($wantText41, 'PlanMatching\(\s*seller,[\s\S]{0,240}?\);')
@@ -1523,7 +1606,7 @@ if (-not (Test-Path -LiteralPath $wantStore41) -or -not (Test-Path -LiteralPath 
     }
 
     if ($treaText41 -notmatch 'ItemKey\.Matches\(') {
-        Bad 'TryWithdrawMatching no longer uses ItemKey.Matches - the compact matcher and its self-test would drift'
+        Bad 'PlanMatching no longer uses ItemKey.Matches - the compact matcher and its self-test would drift'
         $bad41 = $true
     }
 
@@ -1547,11 +1630,11 @@ if (-not (Test-Path -LiteralPath $chatStore42) -or -not (Test-Path -LiteralPath 
     Warn 'ChatStore, KmhDataFlush or Main.cs not found - verify chat persistence by hand'
 } else {
     $bad42 = $false
-    $chatText42  = [System.IO.File]::ReadAllText($chatStore42)
-    $flushText42 = [System.IO.File]::ReadAllText($flush42)
-    $mainText42  = [System.IO.File]::ReadAllText($main42)
+    $chatText42  = (Code ($chatStore42))
+    $flushText42 = (Code ($flush42))
+    $mainText42  = (Code ($main42))
 
-    if ($chatText42 -notmatch 'public static void SaveToDisk') {
+    if ($chatText42 -notmatch 'public static (?:void|bool) SaveToDisk') {
         Bad 'ChatStore has no SaveToDisk - chat history would die with the process'; $bad42 = $true
     }
     if ($chatText42 -notmatch 'public static void LoadFromDisk') {
@@ -1582,7 +1665,7 @@ if (-not (Test-Path -LiteralPath $chatStore42) -or -not (Test-Path -LiteralPath 
     # No periodic FlushAll exists, so chat (highest churn) needs its own drain or a crash loses every message since boot.
     $sweeper42 = Join-Path $serverSrc 'Maintenance\ExpirySweeper.cs'
     if (Test-Path -LiteralPath $sweeper42) {
-        $sweepText42 = [System.IO.File]::ReadAllText($sweeper42)
+        $sweepText42 = (Code ($sweeper42))
         if ($sweepText42 -notmatch 'ChatStore\.SaveIfDirty') {
             Bad 'no periodic chat drain is scheduled - a crash or force-kill would lose every message since boot'; $bad42 = $true
         }
@@ -1621,7 +1704,7 @@ if (-not (Test-Path -LiteralPath $defDir43)) {
     }
 
     foreach ($def43 in Get-ChildItem -LiteralPath $defDir43 -Filter *.xml) {
-        $x43 = [System.IO.File]::ReadAllText($def43.FullName)
+        $x43 = (Code ($def43.FullName))
         $tex43  = [regex]::Match($x43, '<texture>([^<]+)</texture>')
         $exp43  = [regex]::Match($x43, '<expandingIconTexture>([^<]+)</expandingIconTexture>')
         if (-not $tex43.Success -or -not $exp43.Success) { continue }
@@ -1656,7 +1739,7 @@ if (-not (Test-Path -LiteralPath $defDir43)) {
     }
 
     if (Test-Path -LiteralPath $markerArt43) {
-        $art43 = [System.IO.File]::ReadAllText($markerArt43)
+        $art43 = (Code ($markerArt43))
         # UI icons are coloured and authored for GUI buttons; using one as a marker kills the state tint.
         if ($art43 -match 'UI\.KMHTextures\.') {
             Bad 'KmhMarkerArt returns a KMHPatch/UI button icon - coloured art cannot carry the hostile/claimable tint'; $bad43 = $true
@@ -1877,7 +1960,7 @@ Section '47. Server-accepted values are reachable from the client UI'
 $bad47 = $false
 $cliUiText = ''
 foreach ($f47 in Get-ChildItem $clientSrc -Recurse -Filter 'Dialog_*.cs') {
-    $cliUiText += [System.IO.File]::ReadAllText($f47.FullName) + "`n"
+    $cliUiText += (Code ($f47.FullName)) + "`n"
 }
 
 # Parsed from the server's normalizer, so a new value joins the check for free.
@@ -1894,7 +1977,7 @@ $vocab47 = @(
 
 foreach ($v47 in $vocab47) {
     if (-not (Test-Path -LiteralPath $v47.File)) { Warn "$($v47.Name): source not found - verify by hand"; continue }
-    $txt47 = [System.IO.File]::ReadAllText($v47.File)
+    $txt47 = (Code ($v47.File))
     $fn47  = [regex]::Match($txt47, [regex]::Escape($v47.Fn) + '[\s\S]*?\r?\n        \}')
     if (-not $fn47.Success) { Warn "$($v47.Name): normalizer not found in the expected shape - verify by hand"; continue }
 
@@ -1934,7 +2017,7 @@ $voidSavers = @()
 foreach ($rel in $valueStores) {
     $p = Join-Path $serverSrc $rel
     if (-not (Test-Path $p)) { Warn "$rel not found - verify its persistence by hand"; continue }
-    $t = [System.IO.File]::ReadAllText($p)
+    $t = (Code ($p))
     if ($t -match '(public|internal)\s+static\s+void\s+SaveToDisk\s*\(') { $voidSavers += (Split-Path $rel -Leaf) }
     elseif ($t -notmatch '(public|internal)\s+static\s+bool\s+SaveToDisk\s*\(') { Warn "$(Split-Path $rel -Leaf): no SaveToDisk found - was it renamed?" }
 }
@@ -1945,7 +2028,7 @@ if ($voidSavers.Count -gt 0) {
 $treasuryFile = Join-Path $serverSrc 'Features\Treasury\TreasuryStore.cs'
 if (-not (Test-Path $treasuryFile)) { Warn 'TreasuryStore.cs not found - verify durability by hand' }
 else {
-    $tText  = [System.IO.File]::ReadAllText($treasuryFile)
+    $tText  = (Code ($treasuryFile))
     $tLines = [System.IO.File]::ReadAllLines($treasuryFile)
 
     if ($tText -notmatch 'public\s+static\s+bool\s+SaveToDisk\s*\(') {
@@ -1961,7 +2044,7 @@ else {
     $valuePaths = @(
         'DepositSilver', 'WithdrawSilver', 'DepositItem', 'WithdrawItem',
         'DepositGuildSilver', 'WithdrawGuildSilver', 'DepositGuildItem',
-        'DepositPayload', 'WithdrawPayloads', 'TryWithdrawMatchingPayloads', 'TryWithdrawMatching',
+        'DepositPayload', 'WithdrawPayloads', 'TryWithdrawMatchingPayloads',
         'BeginPendingDeposit', 'BeginPendingGuildDonation', 'ConfirmDeposits', 'ReconcileDeposits')
     $uncommitted = @()
     foreach ($m in $valuePaths) {
@@ -1993,7 +2076,7 @@ foreach ($f in Get-ChildItem -Path $serverSrc -Recurse -Filter *.cs -File |
                 Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' -and
                                $_.Name -ne 'KmhApiServer.cs' -and $_.Name -ne 'KmhMediaFetch.cs' -and
                                $_.Name -ne 'KmhVideoRelay.cs' }) {
-    $txt = [System.IO.File]::ReadAllText($f.FullName)
+    $txt = (Code ($f.FullName))
     if ($txt -match '\.Listener[\?\.]*\s*\.\s*(Tcp|Stream)\b' -or $txt -match 'client\s*\.\s*Tcp\b') {
         $directWrites += $f.FullName.Substring($serverSrc.Length + 1)
     }
@@ -2004,7 +2087,7 @@ if ($directWrites.Count -gt 0) {
     $enq = 0
     foreach ($f in Get-ChildItem -Path $serverSrc -Recurse -Filter *.cs -File |
                     Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' }) {
-        $enq += ([regex]::Matches([System.IO.File]::ReadAllText($f.FullName), 'EnqueuePacket\(')).Count
+        $enq += ([regex]::Matches((Code ($f.FullName)), 'EnqueuePacket\(')).Count
     }
     Good "all $enq KMH write(s) onto RWT transport go through EnqueuePacket, which RWT serializes on one thread"
 }
@@ -2020,10 +2103,10 @@ $workerDtoF   = Join-Path $serverSrc 'Features\Sites\Dto\SiteSnapshot.cs'
 
 if (-not (Test-Path $engineFile) -or -not (Test-Path $siteStoreF)) { Warn 'World/Site source not found - verify the trust boundary by hand' }
 else {
-    $engine = [System.IO.File]::ReadAllText($engineFile)
-    $store  = [System.IO.File]::ReadAllText($siteStoreF)
-    $safety = [System.IO.File]::ReadAllText($safetyFile)
-    $wdto   = [System.IO.File]::ReadAllText($workerDtoF)
+    $engine = (Code ($engineFile))
+    $store  = (Code ($siteStoreF))
+    $safety = (Code ($safetyFile))
+    $wdto   = (Code ($workerDtoF))
 
     if ($engine -match 'ComputeAutoReward[\s\S]{0,600}?TotalReportedWealth') {
         Bad 'ComputeAutoReward reads client-reported colony wealth - one client can pin every generated reward at the cap'
@@ -2046,13 +2129,13 @@ else {
     # The router pauses value moves only for client packets during maintenance; extensions reach the stores directly.
     $apisFile = Join-Path $serverSrc 'Extensibility\Apis.cs'
     if (Test-Path $apisFile) {
-        $apis = [System.IO.File]::ReadAllText($apisFile)
+        $apis = (Code ($apisFile))
         $ungated = @()
         # Counted, not just asked: a reset or backup waits for an extension's move only if KmhValueOps counts it.
         foreach ($m in @('DepositSilver','WithdrawSilver','DepositItem','WithdrawItem',
                          'DepositGuildSilver','WithdrawGuildSilver',
                          'CreateGuild','AddMember','SetMotd')) {
-            if ($apis -notmatch ("public bool $m[\s\S]{0,260}?KmhSdkGate\.(Run|Begin)")) { $ungated += $m }
+            if ($apis -notmatch ("public bool $m[\s\S]{0,400}?KmhSdkGate\.(Run|Begin)")) { $ungated += $m }
         }
         # A quest post escrows the poster's vault; ungated, one landing during a wipe survives it as a refundable bounty.
         foreach ($m in @('PostDeliverItem','PostBounty')) {
@@ -2105,7 +2188,7 @@ foreach ($rf in $revFeatures) {
     if (-not (Test-Path $ss) -or -not (Test-Path $cc)) { Warn "$($rf.N): source not found - verify its revision by hand"; continue }
 
     # Roadworks predates the shared helper and carries its own counter.
-    if ((Test-Path $sd) -and ([System.IO.File]::ReadAllText($sd) -notmatch 'JsonProperty\("revision"\)') -and $rf.N -ne 'Mail') {
+    if ((Test-Path $sd) -and ((Code ($sd)) -notmatch 'JsonProperty\("revision"\)') -and $rf.N -ne 'Mail') {
         $revBad += "$($rf.N): the server snapshot carries no revision"
     }
 
@@ -2124,9 +2207,13 @@ foreach ($rf in $revFeatures) {
     }
     if (-not $inLock -and $rf.N -ne 'Roadworks') { $revBad += "$($rf.N): the revision is stamped outside the store lock, so it proves nothing about ordering" }
 
-    $cTxt = [System.IO.File]::ReadAllText($cc)
+    $cTxt = (Code ($cc))
     $held = if ($rf.H) { [regex]::Escape($rf.H) } else { 'applied' }
-    if ($cTxt -notmatch "Revision\s*<\s*$held(\.Revision)?") {
+    # Compared in the cache itself, or handed to the shared holder with the snapshot's own revision.
+    $shared = Join-Path $clientSrc 'KmhSnapshotCache.cs'
+    $sharedDrops = (Test-Path $shared) -and ((Code ($shared)) -match '_revision\(snapshot\)\s*<\s*_revision\(current\)\)\s*return false')
+    $viaShared = $sharedDrops -and ($cTxt -match 'new KmhSnapshotCache<\w+>\("[^"]+",\s*(\w+)\s*=>\s*\1\.Revision\b')
+    if ($cTxt -notmatch "Revision\s*<\s*$held(\.Revision)?" -and -not $viaShared) {
         $revBad += "$($rf.N): the client cache applies a snapshot without comparing its revision"
     }
 }
@@ -2135,11 +2222,11 @@ $fedSrv51 = Join-Path $serverSrc 'Features\Global\Federation\FederationHandler.c
 $fedCli51 = Join-Path $clientSrc 'Features\Federation\FederationCache.cs'
 if (-not (Test-Path $fedSrv51) -or -not (Test-Path $fedCli51)) { $revBad += 'Federation: snapshot source not found' }
 else {
-    $fb51 = [regex]::Match([System.IO.File]::ReadAllText($fedSrv51), 'object BuildPayload\([^)]*\)\s*\{([\s\S]*?)\n        \}')
+    $fb51 = [regex]::Match((Code ($fedSrv51)), 'object BuildPayload\([^)]*\)\s*\{([\s\S]*?)\n        \}')
     $firstStmt = if ($fb51.Success) { ($fb51.Groups[1].Value -split ';')[0] } else { '' }
     if ($firstStmt -notmatch 'KmhSnapshotRevision\.Next\(\)') { $revBad += 'Federation: the snapshot revision is not stamped before the first read' }
     if ($fb51.Success -and $fb51.Groups[1].Value -notmatch '\brevision,') { $revBad += 'Federation: the stamped revision is not the one sent' }
-    if ([System.IO.File]::ReadAllText($fedCli51) -notmatch 'Revision\s*<\s*Snapshot\.Revision') { $revBad += 'Federation: the client cache applies a snapshot without comparing its revision' }
+    if ((Code ($fedCli51)) -notmatch 'Revision\s*<\s*Snapshot\.Revision') { $revBad += 'Federation: the client cache applies a snapshot without comparing its revision' }
 }
 
 if ($revBad.Count -gt 0) { foreach ($b in $revBad) { Bad $b } }
@@ -2192,10 +2279,13 @@ foreach ($og in $opGuarded) {
     $sp = Join-Path $serverSrc $og.S
     $cp = Join-Path $clientSrc $og.C
     if (-not (Test-Path $sp) -or -not (Test-Path $cp)) { Warn "$($og.Scope): source not found - verify its op id by hand"; continue }
-    $sTxt = [System.IO.File]::ReadAllText($sp)
-    $cTxt = [System.IO.File]::ReadAllText($cp)
+    $sTxt = (Code ($sp))
+    $cTxt = (Code ($cp))
     $q = [regex]::Escape($og.Scope)
-    if ($sTxt -notmatch "KmhOpClaim\(`"$q`"") { $opBad += "$($og.Scope): the server acts on this without claiming the op id" }
+    # A handler factory may claim on the scope it is given, but only one that builds the claim from it and releases it.
+    $factory = [regex]::Match($sTxt, 'private static Action<ServerClient, KmhEnvelope> Claimed\(string scope,[\s\S]*?\n        \}')
+    $viaFactory = $factory.Success -and $factory.Value -match 'new Security\.KmhOpClaim\(scope, ' -and $factory.Value -match 'op\.Release\(\)' -and $sTxt -match "Claimed\(`"$q`""
+    if ($sTxt -notmatch "KmhOpClaim\(`"$q`"" -and -not $viaFactory) { $opBad += "$($og.Scope): the server acts on this without claiming the op id" }
     # Two conditions, not one adjacency: a call site may hold its action key in a local instead of repeating the literal.
     if ($cTxt -notmatch 'KmhOpId\.For\(') { $opBad += "$($og.Scope): the client file mints no op id" }
     $wantKey = if ($og.NoArgs) { "`"$q`"" } else { "`"$q\|" }
@@ -2205,7 +2295,7 @@ foreach ($og in $opGuarded) {
 # Every claim in the server must be in the table above, or the table stops describing what is guarded.
 $claimScopes = @()
 foreach ($f in (Get-ChildItem $serverSrc -Recurse -Filter *.cs -File | Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' })) {
-    foreach ($m in [regex]::Matches([System.IO.File]::ReadAllText($f.FullName), 'KmhOpClaim\("([^"]+)"')) {
+    foreach ($m in [regex]::Matches((Code ($f.FullName)), '(?:KmhOpClaim|Claimed)\("([^"]+)"')) {
         $claimScopes += $m.Groups[1].Value
     }
 }
@@ -2217,7 +2307,7 @@ foreach ($s in ($claimScopes | Sort-Object -Unique)) {
 foreach ($sf in ($opGuarded.S | Sort-Object -Unique)) {
     $p = Join-Path $serverSrc $sf
     if (-not (Test-Path $p)) { continue }
-    $t = [System.IO.File]::ReadAllText($p)
+    $t = (Code ($p))
     $claims   = ([regex]::Matches($t, 'KmhOpClaim\(')).Count
     $releases = ([regex]::Matches($t, '\.Release\(\)')).Count
     if ($releases -lt $claims) { $opBad += "$sf : $claims claim(s) but only $releases release(s) - a refusal would burn the id" }
@@ -2227,7 +2317,7 @@ foreach ($sf in ($opGuarded.S | Sort-Object -Unique)) {
 foreach ($pair in @(@{ R='server'; P=(Join-Path $serverSrc 'SubProtocol\KmhEnvelope.cs') },
                     @{ R='client'; P=(Join-Path $clientSrc 'SubProtocol\KmhEnvelope.cs') })) {
     if (-not (Test-Path $pair.P)) { $opBad += "$($pair.R): KmhEnvelope.cs not found"; continue }
-    $t = [System.IO.File]::ReadAllText($pair.P)
+    $t = (Code ($pair.P))
     if ($t -notmatch 'JsonProperty\("op"') { $opBad += "$($pair.R): the envelope carries no op id" }
     if ($t -notmatch 'Wire[\s\S]*JsonProperty\("op"') { $opBad += "$($pair.R): the outbound wire shape drops the op id" }
 }
@@ -2239,13 +2329,13 @@ else { Good "all $($opGuarded.Count) duplicable value move(s) claim an op id on 
 $opShape = @()
 $wePath = Join-Path $serverSrc 'Features\World\WorldEngine.cs'
 if (Test-Path $wePath) {
-    if ([System.IO.File]::ReadAllText($wePath) -notmatch 'ApplyContribution\(string user, long questId, int cumulative\)') {
+    if ((Code ($wePath)) -notmatch 'ApplyContribution\(string user, long questId, int cumulative\)') {
         $opShape += "world.contribute no longer takes a cumulative total, so repeating it now adds twice"
     }
 } else { Warn 'WorldEngine.cs not found - verify the contribution shape by hand' }
 $abPath = Join-Path $serverSrc 'Features\Auctions\AuctionStore.cs'
 if (Test-Path $abPath) {
-    if ([System.IO.File]::ReadAllText($abPath) -notmatch 'CurrentBid\s*\+\s*pa\.MinIncrement[\s\S]{0,200}amount\s*<\s*need') {
+    if ((Code ($abPath)) -notmatch 'CurrentBid\s*\+\s*pa\.MinIncrement[\s\S]{0,200}amount\s*<\s*need') {
         $opShape += "auction.bid no longer requires an increment over the standing bid, so a repeated bid can re-escrow"
     }
 } else { Warn 'AuctionStore.cs not found - verify the bid guard by hand' }
@@ -2259,7 +2349,7 @@ $valueCall = 'MarketplaceStore\.(Buy|Post|Cancel)\(|AuctionStore\.(Post|Bid)\(|W
 $admBad = @()
 $admScanned = 0
 foreach ($f in (Get-ChildItem (Join-Path $serverSrc 'Features\Discord') -Recurse -Filter *.cs -File)) {
-    $t = [System.IO.File]::ReadAllText($f.FullName)
+    $t = (Code ($f.FullName))
     if ($t -notmatch $valueCall) { continue }
     $admScanned++
     # Counted at the move, not only asked before it: a reset or backup that began in between must wait for it.
@@ -2270,7 +2360,7 @@ foreach ($f in (Get-ChildItem (Join-Path $serverSrc 'Features\Discord') -Recurse
 # The scheduler starts value transitions on a timer rather than on a request, so it needs the same question.
 $sweep = Join-Path $serverSrc 'Maintenance\ExpirySweeper.cs'
 if (Test-Path $sweep) {
-    $st = [System.IO.File]::ReadAllText($sweep)
+    $st = (Code ($sweep))
     $admScanned++
     if ($st -notmatch 'KmhValueOps\.Begin\(KmhIngress\.Scheduler') { $admBad += "ExpirySweeper: settles value without a counted KmhValueOps admission" }
     # ...but the retry that ends a persistence freeze must stay outside that check or the freeze outlives its cause.
@@ -2292,7 +2382,7 @@ $splitBad = @()
 foreach ($sf in $splitExpected.Keys) {
     $p = Join-Path $serverSrc $sf
     if (-not (Test-Path $p)) { Warn "$sf not found - verify the split by hand"; continue }
-    $calls = ([regex]::Matches([System.IO.File]::ReadAllText($p), 'SaleSplit\.Compute\(')).Count
+    $calls = ([regex]::Matches((Code ($p)), 'SaleSplit\.Compute\(')).Count
     if ($calls -ne $splitExpected[$sf])
         { $splitBad += "$sf computes the sale split $calls time(s), expected $($splitExpected[$sf]) - each extra call debits the boom boost again" }
 }
@@ -2303,7 +2393,7 @@ else { Good "each settlement path computes its sale split once" }
 $sp = Join-Path $serverSrc 'Features\Economy\SaleSplit.cs'
 if (-not (Test-Path $sp)) { Warn 'SaleSplit.cs not found - verify Compute purity by hand' }
 else {
-    $spText = [System.IO.File]::ReadAllText($sp)
+    $spText = (Code ($sp))
     $computeBody = ''
     $ci = $spText.IndexOf('public static SaleSplit Compute(')
     if ($ci -ge 0) {
@@ -2320,19 +2410,20 @@ Section '55. A failed boot is reported without calling into the host'
 $readyFile = Join-Path $serverSrc 'Maintenance\KmhReadiness.cs'
 if (-not (Test-Path $readyFile)) { Warn 'KmhReadiness.cs not found - verify the failure path by hand' }
 else {
-    $rt = [System.IO.File]::ReadAllText($readyFile)
+    $rt = (Code ($readyFile))
     $fi = $rt.IndexOf('public static void Failed(')
     $failedBody = ''
     if ($fi -ge 0) {
         $fe = $rt.IndexOf('internal static void ResetForTest', $fi)
         $failedBody = if ($fe -gt $fi) { $rt.Substring($fi, $fe - $fi) } else { $rt.Substring($fi) }
     }
-    if ($failedBody -match 'ServerLog\.')
+    if ($fi -lt 0) { Warn 'KmhReadiness.Failed not found - verify the failure path by hand' }
+    elseif ($failedBody -match 'ServerLog\.')
         { Bad 'KmhReadiness.Failed reports through ServerLog - a host whose Printer differs turns the report into a crash' }
     else { Good 'KmhReadiness.Failed writes to the KMH sink and stderr only' }
 
     $mainFile = Join-Path $serverSrc 'Main.cs'
-    $mt = if (Test-Path $mainFile) { [System.IO.File]::ReadAllText($mainFile) } else { '' }
+    $mt = if (Test-Path $mainFile) { (Code ($mainFile)) } else { '' }
     if ($mt -match 'try \{ Maintenance\.KmhReadiness\.Failed\([\s\S]{0,120}?\} catch \{ \}')
         { Good 'the boot catch cannot itself throw out of the handler' }
     else { Bad 'the boot failure handler is not exception-proof - a throw there aborts RWT' }
@@ -2345,7 +2436,7 @@ Section '56. A payload take is owned by the vault or by a row, never by neither 
 
 $takeFail = $false
 $vaultFile56 = Join-Path $serverSrc 'Features\Treasury\TreasuryStore.cs'
-$v56 = if (Test-Path $vaultFile56) { [System.IO.File]::ReadAllText($vaultFile56) } else { '' }
+$v56 = if (Test-Path $vaultFile56) { (Code ($vaultFile56)) } else { '' }
 
 # Recorded in the SAME commit that removes them, or the gap it exists to cover is still open.
 if ($v56 -notmatch 'v\.PendingTakes\.Add\(new Dto\.PendingTake') {
@@ -2355,20 +2446,31 @@ if ($v56 -notmatch 'v\.PendingTakes\.Add\(new Dto\.PendingTake[\s\S]{0,800}?Comm
     Bad 'the pending take is not written in the same commit as the removal it describes'; $takeFail = $true
 }
 
+# Both full-state posts take through one helper, so the helper carries the take rules and each post must use it.
+$h56 = Code (Join-Path $serverSrc 'Items\KmhPayloadEscrow.cs')
+$take56 = [regex]::Match($h56, 'public static List<KmhThingPayload> TakeForPost\([\s\S]*?\r?\n        \}')
+if (-not $take56.Success) {
+    Bad 'KmhPayloadEscrow.TakeForPost not found in the expected shape - verify the full-state post take by hand'; $takeFail = $true
+} else {
+    if ($take56.Value -notmatch 'refundMarker:\s*post\.RefundMarker') {
+        Bad 'the full-state post take withdraws payloads without naming the key its return is deduplicated on'; $takeFail = $true
+    }
+    # The settled row is prunable, and a claim that outlives it is handed back while the listing still holds the goods.
+    # The clear stays cleared when its save fails (checked below), so this branch is left for a missing owner or marker.
+    if ($take56.Value -notmatch 'if \(!(Features\.)?Treasury\.TreasuryStore\.ClearPendingTake\(') {
+        Bad 'the full-state post take does not act on ClearPendingTake failing - the vault''s claim would outlive its row'; $takeFail = $true
+    }
+}
+
 foreach ($pair56 in @(
     @{ File = 'Features\Marketplace\MarketplaceStore.cs'; What = 'marketplace post' },
     @{ File = 'Features\Auctions\AuctionStore.cs';        What = 'auction post'     }
 )) {
     $p56 = Join-Path $serverSrc $pair56.File
-    $t56 = if (Test-Path $p56) { [System.IO.File]::ReadAllText($p56) } else { '' }
+    $t56 = if (Test-Path $p56) { (Code ($p56)) } else { '' }
 
-    if ($t56 -notmatch 'refundMarker:\s*post\.RefundMarker') {
-        Bad "$($pair56.What) takes payloads without naming the key its return is deduplicated on"; $takeFail = $true
-    }
-    # The settled row is prunable, and a claim that outlives it is handed back while the listing still holds the goods.
-    # The clear stays cleared when its save fails (checked below), so this branch is left for a missing owner or marker.
-    if ($t56 -notmatch 'if \(!Treasury\.TreasuryStore\.ClearPendingTake\(') {
-        Bad "$($pair56.What) does not act on ClearPendingTake failing - the vault's claim would outlive its row"; $takeFail = $true
+    if ($t56 -notmatch 'KmhPayloadEscrow\.TakeForPost\(') {
+        Bad "$($pair56.What) takes payloads outside the shared full-state take"; $takeFail = $true
     }
     # Returning post escrow must be deduplicated, or the inline refund and boot recovery both pay it. Seller-only:
     # settlement hands escrow to a winner under op ids instead (section 52).
@@ -2390,21 +2492,21 @@ elseif ($clear56.Value -match 'CommitLocked|RollbackPointLocked') {
 $rec56 = Join-Path $serverSrc 'Transactions\KmhPayloadTakeRecovery.cs'
 if (-not (Test-Path $rec56)) { Bad 'no boot recovery for pending payload takes'; $takeFail = $true }
 else {
-    $r56 = [System.IO.File]::ReadAllText($rec56)
+    $r56 = (Code ($rec56))
     if ($r56 -notmatch 'named\.Contains\(p\.TakeMarker\)') {
         Bad 'take recovery does not check whether a row already names the take - that is how one crash becomes two copies'; $takeFail = $true
     }
 }
 
 $boot56 = Join-Path $serverSrc 'Main.cs'
-$b56 = if (Test-Path $boot56) { [System.IO.File]::ReadAllText($boot56) } else { '' }
+$b56 = if (Test-Path $boot56) { (Code ($boot56)) } else { '' }
 # A restore runs before EconomyReset.json is read. Bumping the generation inside the restore would write 1 over the
 # value it just restored, and every pre-restore action would then read as current instead of stale.
 if ($b56 -notmatch 'RestoredThisBoot[\s\S]{0,400}?BumpDataGeneration') {
     Bad 'a restored KMH-Data does not advance the data generation after the generation store is loaded'; $takeFail = $true
 }
 $bk56 = Join-Path $serverSrc 'Persistence\KmhDataBackup.cs'
-$k56 = if (Test-Path $bk56) { [System.IO.File]::ReadAllText($bk56) } else { '' }
+$k56 = if (Test-Path $bk56) { (Code ($bk56)) } else { '' }
 if ($k56 -match 'BumpDataGeneration') {
     Bad 'KmhDataBackup bumps the data generation itself - at boot that clobbers the value it just restored'; $takeFail = $true
 }
@@ -2430,7 +2532,7 @@ $bad57 = $false
 if (-not (Test-Path -LiteralPath $shim57)) {
     Bad 'VersionShim.cs is missing - the RWT compatibility shims live there'; $bad57 = $true
 } else {
-    $s57 = [System.IO.File]::ReadAllText($shim57)
+    $s57 = (Code ($shim57))
     if ($s57 -notmatch 'AccessTools\.Property\(typeof\(CommonValues\)') {
         Bad 'RwtCompat.ExecutableVersion does not resolve the property by reflection'; $bad57 = $true
     }
@@ -2445,7 +2547,7 @@ if (-not (Test-Path -LiteralPath $shim57)) {
 # No feature code may name either member directly - that is what re-introduces the JIT-time binding.
 foreach ($f57 in Get-ChildItem $clientSrc -Recurse -Filter *.cs | Where-Object { $_.FullName -notmatch '\\(obj|bin)\\' }) {
     if ($f57.Name -eq 'VersionShim.cs') { continue }
-    $t57 = [System.IO.File]::ReadAllText($f57.FullName)
+    $t57 = (Code ($f57.FullName))
     $rel57 = $f57.FullName.Substring($clientSrc.Length).TrimStart('\','/')
     if ($t57 -match 'CommonValues\.ExecutableVersion') {
         Bad "$rel57 reads CommonValues.ExecutableVersion directly - use RwtCompat.ExecutableVersion"; $bad57 = $true
@@ -2459,7 +2561,7 @@ foreach ($f57 in Get-ChildItem $clientSrc -Recurse -Filter *.cs | Where-Object {
 $srvShim57 = Join-Path $serverSrc 'VersionShim.cs'
 if (-not (Test-Path -LiteralPath $srvShim57)) { Bad 'the server VersionShim.cs is missing'; $bad57 = $true }
 else {
-    $ss57 = [System.IO.File]::ReadAllText($srvShim57)
+    $ss57 = (Code ($srvShim57))
     if ($ss57 -notmatch 'GetProperty\("ExecutableVersion"' -or $ss57 -notmatch 'GetField\("ExecutableVersion"') {
         Bad 'the server RwtCompat.ExecutableVersion does not resolve BOTH the property and the field shape'
         $bad57 = $true
@@ -2468,7 +2570,7 @@ else {
 foreach ($f57s in Get-ChildItem $serverSrc -Recurse -Filter *.cs | Where-Object { $_.FullName -notmatch '\\(obj|bin)\\' }) {
     if ($f57s.Name -eq 'VersionShim.cs') { continue }
     $rel57s = $f57s.FullName.Substring($serverSrc.Length).TrimStart('\','/')
-    if ([System.IO.File]::ReadAllText($f57s.FullName) -match 'CommonValues\.ExecutableVersion') {
+    if ((Code ($f57s.FullName)) -match 'CommonValues\.ExecutableVersion') {
         Bad "$rel57s reads CommonValues.ExecutableVersion directly - use RwtCompat.ExecutableVersion"; $bad57 = $true
     }
 }
@@ -2477,7 +2579,7 @@ foreach ($f57s in Get-ChildItem $serverSrc -Recurse -Filter *.cs | Where-Object 
 $boot57 = Join-Path $serverSrc 'Bootstrap.cs'
 if (-not (Test-Path $boot57)) { Bad 'Bootstrap.cs is missing'; $bad57 = $true }
 else {
-    $b57 = [System.IO.File]::ReadAllText($boot57)
+    $b57 = (Code ($boot57))
     $old57 = [regex]::Match($b57, 'case "old":[\s\S]{0,400}?RunAndStartServer')
     if (-not $old57.Success) { Bad 'the old-generation branch could not be read out of Bootstrap'; $bad57 = $true }
     elseif ($old57.Value -notmatch 'OldGenerationIsSupported') {
@@ -2500,9 +2602,9 @@ foreach ($p58 in @($srv58, $cli58)) {
     if (-not (Test-Path -LiteralPath $p58)) { Bad "kmh.site_meta: missing $p58"; $bad58 = $true }
 }
 if (-not $bad58) {
-    $sf58 = @([regex]::Matches([System.IO.File]::ReadAllText($srv58), '\[JsonProperty\(\s*"([^"]+)"') |
+    $sf58 = @([regex]::Matches((Code ($srv58)), '\[JsonProperty\(\s*"([^"]+)"') |
              ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
-    $cf58 = @([regex]::Matches([System.IO.File]::ReadAllText($cli58), '\[JsonProperty\(\s*"([^"]+)"') |
+    $cf58 = @([regex]::Matches((Code ($cli58)), '\[JsonProperty\(\s*"([^"]+)"') |
              ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
     $only58 = @(Compare-Object $sf58 $cf58 | ForEach-Object { "$($_.InputObject) ($(if ($_.SideIndicator -eq '<=') { 'server' } else { 'client' }) only)" })
     if ($only58.Count -gt 0) {
@@ -2520,7 +2622,7 @@ $hs59 = Join-Path $serverSrc 'SubProtocol\KmhHandshakeHandler.cs'
 $bad59 = $false
 if (-not (Test-Path -LiteralPath $hs59)) { Bad 'KmhHandshakeHandler.cs not found'; $bad59 = $true }
 else {
-    $t59 = [System.IO.File]::ReadAllText($hs59)
+    $t59 = (Code ($hs59))
     if ($t59 -notmatch 'bool\s+apiOn\s*=[^;]*KmhApiServer\.Running') {
         Bad 'the hello decides api_enabled from config alone - a failed bind would still advertise the transport'; $bad59 = $true
     }
@@ -2533,7 +2635,7 @@ else {
 }
 $api59 = Join-Path $serverSrc 'Features\Transport\KmhApiServer.cs'
 if (Test-Path -LiteralPath $api59) {
-    $a59 = [System.IO.File]::ReadAllText($api59)
+    $a59 = (Code ($api59))
     if ($a59 -notmatch 'Port\s*=>\s*_running\s*\?\s*_boundPort\s*:\s*0') {
         Bad 'KmhApiServer.Port can report a port while nothing is listening'; $bad59 = $true
     }
@@ -2549,7 +2651,7 @@ $hs60 = Join-Path $clientSrc 'SubProtocol\KmhHandshakeHandler.cs'
 $bad60 = $false
 if (-not (Test-Path -LiteralPath $hs60)) { Bad 'client KmhHandshakeHandler.cs not found'; $bad60 = $true }
 else {
-    $t60 = [System.IO.File]::ReadAllText($hs60)
+    $t60 = (Code ($hs60))
     if ($t60 -notmatch 'env\.GetInt\("api_port"') {
         Bad 'the client does not take its port from the hello'; $bad60 = $true
     }
@@ -2574,7 +2676,7 @@ foreach ($leak60 in @('KmhApiPort', 'KmhApiHostOverride')) {
 }
 # The seen-servers list is branding for the browser; reading it to pick a transport would be the second authority.
 $seen60 = Join-Path $clientSrc 'Features\Servers\SeenServersStore.cs'
-if ((Test-Path -LiteralPath $seen60) -and ([System.IO.File]::ReadAllText($seen60) -match 'ApiPort|api_port|TransportPort')) {
+if ((Test-Path -LiteralPath $seen60) -and ((Code ($seen60)) -match 'ApiPort|api_port|TransportPort')) {
     Bad 'SeenServersStore carries transport endpoint data - the browser must not become a second endpoint source'; $bad60 = $true
 }
 if (-not $bad60) { Good 'the hello decides the endpoint; nothing discovered is persisted or replayed from the browser' }
@@ -2616,7 +2718,7 @@ foreach ($f62 in Get-ChildItem -Path $serverSrc -Recurse -Filter *.cs -File) {
     if ($f62.Name -match 'SelfTest|Test\.cs$') { continue }   # tests bind loopback to prove a guard
     $lines62 = [System.IO.File]::ReadAllLines($f62.FullName)
     for ($i62 = 0; $i62 -lt $lines62.Count; $i62++) {
-        if ($lines62[$i62] -match 'new\s+TcpListener\s*\(' -or $lines62[$i62] -match 'new\s+HttpListener\s*\(') {
+        if ($lines62[$i62] -match 'new\s+(?:[\w.]+\.)?(?:Tcp|Http)Listener\s*\(') {
             $binds62 += "$($f62.Name):$($i62 + 1)"
         }
     }
@@ -2627,7 +2729,7 @@ if ($binds62.Count -ne 1 -or $binds62[0] -notmatch '^KmhApiServer\.cs:') {
 }
 foreach ($f62b in Get-ChildItem -Path $serverSrc -Recurse -Filter *Config.cs -File) {
     if ($f62b.FullName -match '\\(obj|bin)\\') { continue }
-    $t62 = [System.IO.File]::ReadAllText($f62b.FullName)
+    $t62 = (Code ($f62b.FullName))
     if ($t62 -match '(VideoServerPort|RelayPort|SecondaryPort|MediaPort)\s*\{\s*get') {
         Bad "$($f62b.Name) exposes a second listening port as a setting"; $bad62 = $true
     }
@@ -2642,7 +2744,7 @@ if (-not (Test-Path $renderPath63)) {
     Bad 'KmhMarkerRender.cs is gone - the close-zoom markers are back on vanilla orientation'
     $bad63 = $true
 } else {
-    $render63 = [System.IO.File]::ReadAllText($renderPath63)
+    $render63 = (Code ($renderPath63))
     if ($render63 -notmatch 'DrawQuadTangentialToPlanet\([^)]*angle') {
         Bad 'KmhMarkerRender does not pass a rotation angle to DrawQuadTangentialToPlanet'; $bad63 = $true
     }
@@ -2666,7 +2768,7 @@ if (-not (Test-Path $renderPath63)) {
 foreach ($marker63 in @('Features\Sites\KMHSiteWorldObject.cs', 'Features\Guilds\KMHGuildHallWorldObject.cs')) {
     $p63 = Join-Path $clientSrc $marker63
     if (-not (Test-Path $p63)) { Bad "$marker63 is missing"; $bad63 = $true; continue }
-    $t63 = [System.IO.File]::ReadAllText($p63)
+    $t63 = (Code ($p63))
     if ($t63 -notmatch 'override\s+void\s+Draw\s*\(') {
         Bad "$marker63 does not override Draw - its close-zoom art keeps vanilla's east-west orientation"
         $bad63 = $true
@@ -2700,12 +2802,12 @@ $sinks64 = @{
 foreach ($name64 in $sinks64.Keys) {
     $p64 = $sinks64[$name64]
     if (-not (Test-Path $p64)) { Bad "$name64 sink is missing ($p64)"; $bad64 = $true; continue }
-    if ([System.IO.File]::ReadAllText($p64) -notmatch 'OneLine\(') {
+    if ((Code ($p64)) -notmatch 'OneLine\(') {
         Bad "$name64 writes records without collapsing them to one line"; $bad64 = $true
     }
 }
 $clean64 = Join-Path $clientSrc 'Diagnostics\KmhLog.cs'
-if ((Test-Path $clean64) -and ([System.IO.File]::ReadAllText($clean64) -notmatch "c < ' '")) {
+if ((Test-Path $clean64) -and ((Code ($clean64)) -notmatch "c < ' '")) {
     Bad 'the client log cleaner does not drop C0 control characters - a NUL run reaches the file and the uplink'
     $bad64 = $true
 }
@@ -2717,7 +2819,7 @@ $bad65 = $false
 $store65 = Join-Path $serverSrc 'Features\Chat\ChatStore.cs'
 if (-not (Test-Path $store65)) { Bad 'ChatStore.cs is missing'; $bad65 = $true }
 else {
-    $t65 = [System.IO.File]::ReadAllText($store65)
+    $t65 = (Code ($store65))
     $setImage65 = [regex]::Match($t65, 'bool\s+SetImage\s*\([\s\S]{0,2000}?\r?\n        \}')
     if (-not $setImage65.Success) { Bad 'SetImage could not be read out of ChatStore'; $bad65 = $true }
     elseif ($setImage65.Value -notmatch 'MediaId\s*=') {
@@ -2732,7 +2834,7 @@ else {
 $policy65 = Join-Path $serverSrc 'Features\Chat\ChatImagePolicy.cs'
 if (-not (Test-Path $policy65)) { Bad 'ChatImagePolicy.cs is missing'; $bad65 = $true }
 else {
-    $p65 = [System.IO.File]::ReadAllText($policy65)
+    $p65 = (Code ($policy65))
     if ($p65 -notmatch 'ClientCanDecode\(') {
         Bad 'a transcode is asked for without checking the client could already decode the source'; $bad65 = $true
     }
@@ -2744,7 +2846,7 @@ else {
 $cache65 = Join-Path $clientSrc 'Features\Chat\ChatImageCache.cs'
 if (-not (Test-Path $cache65)) { Bad 'ChatImageCache.cs is missing'; $bad65 = $true }
 else {
-    $c65 = [System.IO.File]::ReadAllText($cache65)
+    $c65 = (Code ($cache65))
     $request65 = [regex]::Match($c65, 'static\s+void\s+Request\s*\([\s\S]{0,2000}?\r?\n        \}')
     if (-not $request65.Success) { Bad 'Request could not be read out of ChatImageCache'; $bad65 = $true }
     elseif ($request65.Value -match 'State\s*=\s*State\.None\s*;\s*\w*\.?Error') {
@@ -2755,7 +2857,7 @@ else {
     }
 }
 $panel65 = Join-Path $clientSrc 'Features\Chat\ChatPanel.cs'
-if ((Test-Path $panel65) -and ([System.IO.File]::ReadAllText($panel65) -notmatch 'ChatImageCache\.Retry\(')) {
+if ((Test-Path $panel65) -and ((Code ($panel65)) -notmatch 'ChatImageCache\.Retry\(')) {
     Bad 'the failed-image row does not call Retry - it either loops or offers a button that does nothing'
     $bad65 = $true
 }
@@ -2767,7 +2869,7 @@ $bad66 = $false
 $router66 = Join-Path $serverSrc 'SubProtocol\KmhRouter.cs'
 if (-not (Test-Path $router66)) { Bad 'KmhRouter.cs is missing'; $bad66 = $true }
 else {
-    $t66 = [System.IO.File]::ReadAllText($router66)
+    $t66 = (Code ($router66))
     $loop66 = [regex]::Match($t66, 'BroadcastToInterested\(string kind, Func<string, string> shareKey[\s\S]{0,2400}?\r?\n        \}')
     if (-not $loop66.Success) { Bad 'the broadcast loop could not be read out of KmhRouter'; $bad66 = $true }
     elseif ($loop66.Value -match '\.Serialize\(\)|KmhApiServer\.Encode\(') {
@@ -2778,12 +2880,12 @@ else {
     }
 }
 $api66 = Join-Path $serverSrc 'Features\Transport\KmhApiServer.cs'
-if ((Test-Path $api66) -and ([System.IO.File]::ReadAllText($api66) -notmatch 'Framed\s+Encode\(')) {
+if ((Test-Path $api66) -and ((Code ($api66)) -notmatch 'Framed\s+Encode\(')) {
     Bad 'the API transport offers no encode-once path, so a broadcast must re-serialize per peer'; $bad66 = $true
 }
 $roads66 = Join-Path $serverSrc 'Features\Roadworks\RoadworksStore.cs'
 if ((Test-Path $roads66)) {
-    $r66 = [System.IO.File]::ReadAllText($roads66)
+    $r66 = (Code ($roads66))
     if ($r66 -notmatch '_sharedSegmentsRevision') {
         Bad 'the world road list is rebuilt per recipient - it is the same planet for all of them'; $bad66 = $true
     }
@@ -2796,7 +2898,7 @@ if ((Test-Path $roads66)) {
 $cache66 = Join-Path $clientSrc 'Features\Chat\ChatCache.cs'
 if (-not (Test-Path $cache66)) { Bad 'ChatCache.cs is missing'; $bad66 = $true }
 else {
-    $c66 = [System.IO.File]::ReadAllText($cache66)
+    $c66 = (Code ($cache66))
     if ($c66 -notmatch 'long Generation') {
         Bad 'ChatCache exposes no generation, so a reader cannot tell "nothing changed" without copying the log'
         $bad66 = $true
@@ -2814,7 +2916,7 @@ else {
 }
 $panel66 = Join-Path $clientSrc 'Features\Chat\ChatPanel.cs'
 if ((Test-Path $panel66)) {
-    $p66 = [System.IO.File]::ReadAllText($panel66)
+    $p66 = (Code ($panel66))
     $draw66 = [regex]::Match($p66, 'void DrawLog\(Rect box\)[\s\S]{0,6000}?\r?\n        \}')
     if (-not $draw66.Success) { Bad 'DrawLog could not be read out of ChatPanel'; $bad66 = $true }
     elseif ($draw66.Value -notmatch 'ChatCache\.Generation') {
@@ -2829,13 +2931,13 @@ Section "67. Per-frame work cannot take the frame down with it"
 $bad67 = $false
 $frameHelper67 = Join-Path $clientSrc 'Diagnostics\KmhFrameSteps.cs'
 if (-not (Test-Path $frameHelper67)) { Bad 'KmhFrameSteps.cs is missing - nothing guards the per-frame steps'; $bad67 = $true }
-elseif ([System.IO.File]::ReadAllText($frameHelper67) -notmatch 'catch \(Exception') {
+elseif ((Code ($frameHelper67)) -notmatch 'catch \(Exception') {
     Bad 'KmhFrameSteps does not catch, so one step still takes the rest of the frame with it'; $bad67 = $true
 }
 $updatePatches67 = @(Get-ChildItem (Join-Path $clientSrc 'Patches') -Filter 'Patch_Root_Update_*.cs' -ErrorAction SilentlyContinue)
 if ($updatePatches67.Count -eq 0) { Bad 'no Root.Update patch found where one is expected'; $bad67 = $true }
 foreach ($p67 in $updatePatches67) {
-    $t67 = [System.IO.File]::ReadAllText($p67.FullName)
+    $t67 = (Code ($p67.FullName))
     $body67 = [regex]::Match($t67, 'static void Postfix\([\s\S]{0,900}?\r?\n        \}')
     if ($body67.Success) { $line67 = $body67.Value }
     else { $line67 = [regex]::Match($t67, 'static void Postfix\(\)[^\r\n]*').Value }
@@ -2852,7 +2954,7 @@ $bad68 = $false
 $goods68 = Join-Path $clientSrc 'UI\ColonyGoods.cs'
 if (-not (Test-Path $goods68)) { Bad 'ColonyGoods.cs is missing'; $bad68 = $true }
 else {
-    $g68 = [System.IO.File]::ReadAllText($goods68)
+    $g68 = (Code ($goods68))
     foreach ($helper68 in @('DeliveryMap', 'DepositMap')) {
         $body68 = [regex]::Match($g68, "Map $helper68\(\)[\s\S]{0,700}?\r?\n        \}")
         if (-not $body68.Success) { Bad "$helper68 could not be read out of ColonyGoods"; $bad68 = $true; continue }
@@ -2872,25 +2974,33 @@ else {
         $bad68 = $true
     }
 }
-# Arguments evaluate left to right, so Decide(Deliver(...), CanDeliverNow()) BUILDS the goods before asking whether
-# there is anywhere to put them - and a map appearing between the two reads as Undeliverable, which never retries.
+# Asked first, or a map appearing between building the goods and asking reads as undeliverable, which never retries.
 $handler68 = Join-Path $clientSrc 'Features\Treasury\TreasuryHandler.cs'
-$g68b = if (Test-Path $handler68) { [System.IO.File]::ReadAllText($handler68) } else { '' }
-$decide68 = @([regex]::Matches($g68b, 'Decide\(\s*(?!canDeliver\s*&&)'))
-if ($decide68.Count -gt 0) {
-    Bad "$($decide68.Count) grant decision(s) attempt delivery before asking whether it can be delivered"
-    $bad68 = $true
+$g68b = if (Test-Path $handler68) { (Code ($handler68)) } else { '' }
+$grant68 = [regex]::Match($g68b, 'static void OnGrant\(KmhEnvelope env\)[\s\S]*?\n        \}').Value
+$build68 = @([regex]::Matches($grant68, 'ColonyGoods\.(LandKey|LandSilver|DeliverPayloads)\('))
+if ($build68.Count -lt 3) { Bad "expected the three grant landings in TreasuryHandler, found $($build68.Count)"; $bad68 = $true }
+foreach ($m68 in $build68) {
+    $before68 = $grant68.Substring(0, $m68.Index)
+    $ask68 = $before68.LastIndexOf('if (!ColonyGoods.CanDeliverNow())')
+    if ($ask68 -lt 0 -or ($before68.Substring($ask68) -split "`n").Count -gt 3) {
+        Bad "a grant builds goods ($($m68.Value)) without asking right before whether they can be delivered"; $bad68 = $true
+    }
 }
 $receipts68 = Join-Path $clientSrc 'Features\Delivery\GameComponent_KMHDeliveryReceipts.cs'
-if ((Test-Path $receipts68) -and ([System.IO.File]::ReadAllText($receipts68) -notmatch 'RecordDelivered')) {
+if ((Test-Path $receipts68) -and ((Code ($receipts68)) -notmatch 'RecordDelivered')) {
     Bad 'no delivered-only record path - acking on arrival discharges goods that never landed'; $bad68 = $true
 }
 # The held copy must carry the id, or a grant that lands late can never be acknowledged and the server replays for ever.
 $pending68 = Join-Path $clientSrc 'Features\Delivery\KmhPendingDelivery.cs'
 if ((Test-Path $pending68)) {
-    $p68b = [System.IO.File]::ReadAllText($pending68)
+    $p68b = (Code ($pending68))
     if ($p68b -notmatch 'DeliveryId') { Bad 'a held delivery carries no id, so landing late can never be acked'; $bad68 = $true }
-    if ($p68b -notmatch 'RecordDelivered') { Bad 'the held-delivery pump never records what it landed'; $bad68 = $true }
+    # Through the one landing rule, which records a receipt for whatever was placed.
+    $decision68 = Join-Path $clientSrc 'Features\Delivery\KmhGrantDecision.cs'
+    $d68 = if (Test-Path $decision68) { (Code ($decision68)) } else { '' }
+    if ($p68b -notmatch 'KmhGrantDecision\.Report\(' -or $d68 -notmatch 'if \(RecordsReceipt\(landed\)\) GameComponent_KMHDeliveryReceipts\.RecordDelivered\(')
+    { Bad 'the held-delivery pump never records what it landed'; $bad68 = $true }
 }
 if (-not $bad68) {
     Good 'delivery map lookups are guarded, so a replay during a load is held instead of throwing'
@@ -2920,7 +3030,7 @@ foreach ($m69 in $declared69) {
 # The first boot has nothing to have lost, so the scan must not read its own empty folder back as damage.
 $integrity69 = Join-Path $serverSrc 'Persistence\KmhDataIntegrity.cs'
 if (Test-Path $integrity69) {
-    $i69 = [System.IO.File]::ReadAllText($integrity69)
+    $i69 = (Code ($integrity69))
     if ($i69 -notmatch 'KmhDataMeta\.IsFreshInstall') {
         Bad 'the boot integrity report does not special-case a fresh install - a new owner is told files are missing'
         $bad69 = $true
@@ -3198,6 +3308,7 @@ if (-not (Test-Path $srvBody73)) {
     }
     # The same normalization under each repo's own name; their bodies are held equal below.
     $aliases73 = @{ 'guildinvites.normalize(' = 'normalizeinvite(' }
+    $srvAliases73 = @{ 'guildinviterevokebody.normalizeinvite(' = 'normalizeinvite(' }
     # A domain only Global signs today, with the reason it has no addon builder.
     $globalOnly73 = @{
         # Older servers still send these; this addon creates, joins and leaves under the federation domains.
@@ -3208,6 +3319,7 @@ if (-not (Test-Path $srvBody73)) {
     $srvCanon73 = & $canon73 $serverSrc
     $gblCanon73 = & $canon73 (Join-Path $globalRoot73 'src')
     foreach ($k in @($gblCanon73.Keys)) { foreach ($a in $aliases73.Keys) { $gblCanon73[$k] = $gblCanon73[$k].Replace($a, $aliases73[$a]) } }
+    foreach ($k in @($srvCanon73.Keys)) { foreach ($a in $srvAliases73.Keys) { $srvCanon73[$k] = $srvCanon73[$k].Replace($a, $srvAliases73[$a]) } }
     $diff73 = @()
     foreach ($dom in (@($srvCanon73.Keys) + @($gblCanon73.Keys) | Sort-Object -Unique)) {
         $s = $srvCanon73[$dom]; $g = $gblCanon73[$dom]
@@ -3315,11 +3427,11 @@ $recoverSvc  = Join-Path $ServerRoot 'Source\Features\Global\Treasury\ConnectedT
 if (-not (Test-Path $recoverBeat) -or -not (Test-Path $recoverSvc)) {
     Bad 'could not find the heartbeat loop or the federated treasury service'
 } else {
-    $beatTxt = [System.IO.File]::ReadAllText($recoverBeat)
+    $beatTxt = (Code ($recoverBeat))
     $callers  = @()
     foreach ($f in (Get-ChildItem (Join-Path $ServerRoot 'Source') -Recurse -Filter *.cs -File |
                     Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' -and $_.Name -notmatch 'SelfTest' })) {
-        $t = [System.IO.File]::ReadAllText($f.FullName)
+        $t = (Code ($f.FullName))
         if ($t -match 'ConnectedTreasuryService\.ReconcileAsync\(') { $callers += $f.Name }
     }
     if ($callers.Count -eq 0) {
@@ -3331,7 +3443,7 @@ if (-not (Test-Path $recoverBeat) -or -not (Test-Path $recoverSvc)) {
     }
 
     # Guild operations must resume through that one reconciler, or a crashed guild operation has no driver.
-    $svcTxt = [System.IO.File]::ReadAllText($recoverSvc)
+    $svcTxt = (Code ($recoverSvc))
     if ($svcTxt -notmatch 'ConnectedGuildService\.ResumeAsync\(') {
         Bad 'the shared reconciler does not drive guild operations, so a guild deposit interrupted by a crash never resumes'
     } else {
@@ -3341,7 +3453,7 @@ if (-not (Test-Path $recoverBeat) -or -not (Test-Path $recoverSvc)) {
     # A restored server signs under an old generation; without the re-proof sweep links read Active while Global refuses them.
     $regTxt = ''
     $regPath = Join-Path $ServerRoot 'Source\Features\Global\KmhGlobalRegistration.cs'
-    if (Test-Path $regPath) { $regTxt = [System.IO.File]::ReadAllText($regPath) }
+    if (Test-Path $regPath) { $regTxt = (Code ($regPath)) }
     if ($regTxt -notmatch 'FederatedGuildStore\.InvalidateForGeneration\(') {
         Bad 'nothing sweeps guild links when this server adopts a new signing generation'
     } else {
@@ -3352,7 +3464,7 @@ if (-not (Test-Path $recoverBeat) -or -not (Test-Path $recoverSvc)) {
     $keyCallers = @()
     foreach ($f in (Get-ChildItem (Join-Path $ServerRoot 'Source') -Recurse -Filter *.cs -File |
                     Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' -and $_.Name -notmatch 'SelfTest' })) {
-        $t = [System.IO.File]::ReadAllText($f.FullName)
+        $t = (Code ($f.FullName))
         if ($t -match 'KmhDirectoryKey\.EnsureAsync\(') { $keyCallers += $f.Name }
     }
     if ($keyCallers.Count -eq 0) {
@@ -3371,7 +3483,7 @@ $tools     = Join-Path $ClientRoot 'Source\Dialogs\Dialog_KMHAdvancedTools.cs'
 if (-not (Test-Path $handshake) -or -not (Test-Path $suite) -or -not (Test-Path $tools)) {
     Bad 'could not find the client handshake, self-test or tools dialog'
 } else {
-    $hs = [System.IO.File]::ReadAllText($handshake)
+    $hs = (Code ($handshake))
     if ($hs -match 'KmhSelfTest\s*\.\s*Run') {
         Bad 'the handshake calls into KmhSelfTest - admission would wait on diagnostics again'
     } else {
@@ -3380,7 +3492,7 @@ if (-not (Test-Path $handshake) -or -not (Test-Path $suite) -or -not (Test-Path 
 
     $onPath = @()
     foreach ($f in (Get-ChildItem (Join-Path $ClientRoot 'Source\SubProtocol') -Recurse -Filter *.cs -File)) {
-        $t = [System.IO.File]::ReadAllText($f.FullName)
+        $t = (Code ($f.FullName))
         if ($t -match 'KmhSelfTest\s*\.\s*Run') { $onPath += $f.Name }
     }
     if ($onPath.Count -gt 0) {
@@ -3389,7 +3501,7 @@ if (-not (Test-Path $handshake) -or -not (Test-Path $suite) -or -not (Test-Path 
         Good 'no file under SubProtocol runs the self-test'
     }
 
-    $st = [System.IO.File]::ReadAllText($suite)
+    $st = (Code ($suite))
     # DebugLogging may still decide what is LOGGED; it must not decide what is RUN.
     if ($st -match 'RunOnceIfDebug') {
         Bad 'RunOnceIfDebug still exists - DebugLogging must not imply running the suite'
@@ -3405,7 +3517,7 @@ if (-not (Test-Path $handshake) -or -not (Test-Path $suite) -or -not (Test-Path 
         Good 'the suite has an explicit RunOnRequest entry point'
     }
 
-    $tl = [System.IO.File]::ReadAllText($tools)
+    $tl = (Code ($tools))
     if ($tl -notmatch 'KmhSelfTest\.RunOnRequest\(') {
         Bad 'nothing in Advanced & tools can run the self-test, so it is unreachable for a developer'
     } else {
@@ -3430,7 +3542,7 @@ if (-not (Test-Path $presence)) {
     foreach ($f in (Get-ChildItem $clientSrc -Recurse -Filter *.cs -File |
                     Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' })) {
         # Comments stripped: matching prose blames the file documenting the rule. Fix the scanner, never the comment.
-        $t = [System.IO.File]::ReadAllText($f.FullName) -replace '(?s)/\*.*?\*/', '' -replace '(?m)//.*$', ''
+        $t = (Code ($f.FullName)) -replace '(?s)/\*.*?\*/', '' -replace '(?m)//.*$', ''
         # The shapes that would matter: a stored bot token, a client secret field, or a bot Authorization header.
         if ($t -match '(?i)(discord[A-Za-z]{0,12}(bot)?token\s*=\s*"|client[_]?[Ss]ecret\s*=\s*"|"Bot\s+[A-Za-z0-9_\.\-]{40,}")') {
             $offenders += $f.Name
@@ -3443,21 +3555,21 @@ if (-not (Test-Path $presence)) {
     }
 
     $settings = Join-Path $ClientRoot 'Source\Loader\KMHPatchSettings.cs'
-    $st = [System.IO.File]::ReadAllText($settings)
+    $st = (Code ($settings))
     if ($st -notmatch '1459619253010563327') {
         Bad 'the client default application id is not the KMH Multiplayer Suite application'
     } else {
         Good 'the default application id is the KMH Multiplayer Suite one'
     }
 
-    $rp = [System.IO.File]::ReadAllText((Join-Path $presence 'KmhRichPresence.cs'))
+    $rp = (Code ((Join-Path $presence 'KmhRichPresence.cs')))
     if ($rp -notmatch 'kmh_logo_v1' -or $rp -notmatch 'kmh_official_server_v1') {
         Bad 'the uploaded Rich Presence asset keys are not the ones the code asks for'
     } else {
         Good 'presence asks for the uploaded asset keys by name'
     }
     # The badge is applied in one place, and only under a test that the listed card says official.
-    $fmt = [System.IO.File]::ReadAllText((Join-Path $presence 'KmhPresenceFormat.cs'))
+    $fmt = (Code ((Join-Path $presence 'KmhPresenceFormat.cs')))
     $uses = [regex]::Matches($fmt, 'OfficialAsset')
     $gated = [regex]::Matches($fmt, 'if \(session\.Card != null && session\.Card\.Official[^)]*\)\s*\{\s*p\.SmallImageKey = KmhRichPresence\.OfficialAsset;')
     if ($uses.Count -ne 1 -or $gated.Count -ne 1) {
@@ -3806,7 +3918,7 @@ foreach ($k in [regex]::Matches($mutationCode, 'KmhProtocol\.Kind\.(\w+)')) { [v
 # FeatureForKind maps by wire PREFIX, not by constant, so the inventory counts the kinds each prefix covers.
 $featureCode = Code $featuresFile
 $featurePrefixes = @()
-foreach ($m in [regex]::Matches($featureCode, 'StartsWith\("([^"]+)"\)')) { $featurePrefixes += $m.Groups[1].Value }
+foreach ($m in [regex]::Matches($featureCode, 'StartsWith\("([^"]+)"\s*(?:,\s*[\w.]+\s*)?\)')) { $featurePrefixes += $m.Groups[1].Value }
 $featureGated = New-Object System.Collections.Generic.HashSet[string]
 foreach ($n in $srvKinds.Keys) {
     foreach ($pfx in $featurePrefixes) { if ($srvKinds[$n].Value.StartsWith($pfx)) { [void]$featureGated.Add($n); break } }
@@ -3921,7 +4033,7 @@ else {
     $drift = @(); $checked = 0; $probe = 0
     foreach ($f in (Get-ChildItem -Path $clientSrc -Recurse -Filter *.cs -File |
                     Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' })) {
-        $src = [System.IO.File]::ReadAllText($f.FullName)
+        $src = (Code ($f.FullName))
         foreach ($m in $call.Matches($src)) {
             $key = $m.Groups[1].Value
             $at  = $m.Index + $m.Length
@@ -3978,7 +4090,7 @@ $configFiles = Get-ChildItem -Path $serverSrc -Recurse -File |
 $allCode = @{}
 foreach ($f in (Get-ChildItem -Path $serverSrc, $clientSrc -Recurse -Filter *.cs -File |
                 Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' })) {
-    $allCode[$f.FullName] = [System.IO.File]::ReadAllText($f.FullName)
+    $allCode[$f.FullName] = (Code ($f.FullName))
 }
 
 # Read only by reflection or by name from a file, with the reason each one is excused.
@@ -4212,10 +4324,11 @@ if ($mail90 -notmatch '_pendingPayouts' -or $mail90 -notmatch 'class PendingPayo
     Bad '90: the mail payout record is not persisted, so it dies with the process that wrote it'
 } else { Good 'a mail payout is written down in the same file as the attachment it closes' }
 
-# Every recorded payout must have a settler, or the record is written and never acted on.
-$rec90 = ([regex]::Matches($mail90, 'RecordPayoutLocked\(')).Count
-$set90 = ([regex]::Matches($mail90, 'SettlePayout\(')).Count
-if ($rec90 -lt 6) { Bad "90: only $rec90 mail payout site(s) record evidence - the paths that close an attachment are 7" }
+# Every recorded payout must have a settler, or the record is written and never acted on. Close paths record directly
+# or through PayoutLocked and settle directly or through Settle, so both spellings count.
+$rec90 = ([regex]::Matches($mail90, '(?<![\w.])(Record)?PayoutLocked\(')).Count
+$set90 = ([regex]::Matches($mail90, '(?<![\w.])Settle(Payout)?\(')).Count
+if ($rec90 -lt 6) { Bad "90: only $rec90 mail payout site(s) record evidence - the paths that close an attachment are 8" }
 elseif ($set90 -lt $rec90 - 1) { Bad "90: $rec90 mail payout(s) are recorded but only $set90 settle site(s) exist" }
 else { Good "$rec90 mail payout site(s) record evidence and $($set90 - 1) settle it" }
 
@@ -4351,12 +4464,12 @@ $model92 = (Get-ChildItem -Path $serverSrc -Recurse -Filter *.cs -File |
 $docs92 = [ordered]@{}
 foreach ($rel in 'SETUP.txt', 'Templates\kmh-data\README.txt') {
     $p = Join-Path $ServerRoot $rel
-    if (Test-Path $p) { $docs92[$rel] = [System.IO.File]::ReadAllText($p) }
+    if (Test-Path $p) { $docs92[$rel] = (Code ($p)) }
 }
 $regen92 = Join-Path $serverSrc 'Maintenance\KmhConfigRegeneration.cs'
 if (Test-Path $regen92) {
     # Only the README writer and its descriptions are owner text; the rest of the file is log lines and code.
-    $readme92 = [regex]::Match([System.IO.File]::ReadAllText($regen92), '(?s)void WriteReadme\(\).*').Value
+    $readme92 = [regex]::Match((Code ($regen92)), '(?s)void WriteReadme\(\).*').Value
     $docs92['Config/README.txt'] = (([regex]::Matches($readme92, '"((?:[^"\\]|\\.)*)"') |
         ForEach-Object { $_.Groups[1].Value }) -join "`n")
 }
@@ -4369,6 +4482,10 @@ $forms92 = @(
     """($key92)""\s*:",                                                      # "Key": in a JSON example
     "(?<![\w.$/\\-])([A-Z][a-z][A-Za-z0-9]*(?:\[\d+\])?(?:\.[A-Z][a-z][A-Za-z0-9]*(?:\[\d+\])?)+)(?![\w(])"   # Dotted.Path
 )
+# Keys a release retired on purpose (the validator tells owners to delete them) may still be named.
+$retired92 = @([regex]::Matches([regex]::Match((Code (Join-Path $serverSrc 'Maintenance\KmhConfigValidator.cs')),
+    'RetiredEconomyKeys\s*=\s*\{([^}]*)\}').Groups[1].Value, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+function Test-RetiredKey92([string]$k) { foreach ($r in $retired92) { if ($k -eq $r -or $k.EndsWith(".$r")) { return $true } }; return $false }
 # Economy mode names stand left of '=' in "Balanced=1/1" without being keys.
 $notKeys92 = @('Balanced', 'Hardcore', 'Localized', 'Standard', 'Custom')
 $named92 = 0
@@ -4378,7 +4495,7 @@ foreach ($doc92 in $docs92.Keys) {
     foreach ($rx92 in $forms92) { foreach ($m in [regex]::Matches($docs92[$doc92], $rx92)) { [void]$found92.Add($m.Groups[1].Value) } }
     foreach ($k92 in $found92) {
         # Shouted prose ("WORKERS = SPEED") is emphasis, not a key; every KMH setting is PascalCase.
-        if ($notKeys92 -contains $k92 -or $k92 -cmatch '^[A-Z0-9_]+$') { continue }
+        if ($notKeys92 -contains $k92 -or $k92 -cmatch '^[A-Z0-9_]+$' -or (Test-RetiredKey92 $k92)) { continue }
         $named92++
         $missing92 = @(($k92 -replace '\[\d+\]', '') -split '\.' | Where-Object {
             $model92 -notmatch ("(?m)public\s+[A-Za-z0-9_<>\[\],\?]+\s+" + [regex]::Escape($_) + "\s*\{\s*get") })
@@ -4404,8 +4521,8 @@ $forms93 = @(
     "\\""($key93)\\""\s*:",                                                  # \"Key\": in a JSON example
     "(?<![\w.$/\\-])([A-Z][a-z][A-Za-z0-9]*(?:\[\d+\])?(?:\.[A-Z][a-z][A-Za-z0-9]*(?:\[\d+\])?)+)(?![\w(])"   # Dotted.Path
 )
-# "Disabled = accrues but not withdrawable" explains an access mode; "Restart=" is the systemd unit's policy.
-$notKeys93 = @('Disabled', 'Restart')
+# "Disabled = accrues but not withdrawable" explains an access mode; "Restart=" and the others are systemd unit directives.
+$notKeys93 = @('Disabled', 'Restart', 'After', 'KillSignal', 'StandardOutput')
 $named93 = 0
 $stale93 = @()
 foreach ($f93 in @(Get-ChildItem -Path $serverSrc, $clientSrc -Recurse -Filter *.cs -File |
@@ -4418,7 +4535,7 @@ foreach ($f93 in @(Get-ChildItem -Path $serverSrc, $clientSrc -Recurse -Filter *
         for ($i93 = 0; $i93 -lt $forms93.Count; $i93++) {
             foreach ($m93 in [regex]::Matches($s93, $forms93[$i93])) {
                 $k93 = $m93.Groups[1].Value
-                if ($notKeys93 -contains $k93 -or $k93 -cmatch '^[A-Z0-9_]+$') { continue }
+                if ($notKeys93 -contains $k93 -or $k93 -cmatch '^[A-Z0-9_]+$' -or (Test-RetiredKey92 $k93)) { continue }
                 $parts93 = @(($k93 -replace '\[\d+\]', '') -split '\.')
                 # Features.Sites.Dto is a namespace; the Features.json file has no nested settings.
                 if ($parts93[0] -eq 'Features' -and $parts93.Count -gt 2) { continue }
@@ -4447,6 +4564,7 @@ $clients94 = [ordered]@{
     'Features\Global\KmhGlobalClient.cs'              = 'the Global client; its one send checks the self-test isolation rule'
     'Features\Media\KmhMediaFetch.cs'                 = 'chat images from players'' HTTPS hosts, private ranges refused; never Global'
     'Features\Discord\Core\DiscordCoordinatorLink.cs' = 'the Discord fleet coordinator, only with Discord on in coordinator mode; not Global'
+    'Setup\SetupRwt.cs'                               = 'the setup wizard downloads pinned RimWorld Together releases from GitHub and checks their SHA-256; never Global'
 }
 $net94 = 'new\s+HttpClient\b|new\s+SocketsHttpHandler\b|new\s+HttpClientHandler\b|new\s+ClientWebSocket\b|WebRequest\.Create|' +
          'new\s+WebClient\b|new\s+TcpClient\b|new\s+UdpClient\b|new\s+Socket\s*\('
@@ -4500,7 +4618,10 @@ if ($gs95 -notmatch 'if \(SaveToDisk\(\)\) \{ _authorityGeneration\+\+; PublishI
 $assign95 = [regex]::Matches($ss95, 'OwnerKind\s*=\s*SiteEntry\.OwnerGuildKind[^\r\n]*')
 if ($assign95.Count -lt 1) { $bad95 += 'no guild-site assignment found - the scan did not run' }
 foreach ($a in $assign95) { if ($a.Value -notmatch '_guildOwner\[\s*tile\s*\]\s*=\s*identity') { $bad95 += "a site becomes guild-owned without a binding: $($a.Value.Trim())" } }
-if ($ss95 -notmatch 'if \(SiteOwnership\.IsGuildOwned\(s\) && !GuildBindingIsLive\(s\)\) continue;') { $bad95 += 'the reward cycle no longer skips orphaned guild sites' }
+# Spelled out, or through the ownership authority (section 22) whose helper must still mean exactly that.
+$orphan95 = $so95 -match 'public static bool IsOrphanedGuildSite\(SiteEntry s\) => IsGuildOwned\(s\) && !SiteStore\.GuildBindingIsLive\(s\);'
+if ($ss95 -notmatch 'if \(SiteOwnership\.IsGuildOwned\(s\) && !GuildBindingIsLive\(s\)\) continue;' -and
+    -not ($orphan95 -and $ss95 -match 'if \(SiteOwnership\.IsOrphanedGuildSite\(s\)\) continue;')) { $bad95 += 'the reward cycle no longer skips orphaned guild sites' }
 if ($ss95 -notmatch 'GuildIdentity\s*=\s*d\.GuildIdentity') { $bad95 += 'guild site production is owed without the site''s bound identity' }
 if ($so95 -notmatch 'SiteStore\.GuildBindingIsLive\(s\);') { $bad95 += 'CanManage no longer requires the bound incarnation' }
 if ($bad95.Count) { foreach ($b in $bad95) { Bad "95: $b" } }
@@ -4555,7 +4676,7 @@ if (-not (Test-Path $tokPath97)) {
     if ($env:KMH_BRAND_TOKENS) { Bad "97: KMH_BRAND_TOKENS names $tokPath97, which does not exist" }
     else { NoGlobal 'the brand tokens (KMH-Planning, private like it) were not compared' }
 } else {
-    $t97 = [System.IO.File]::ReadAllText($tokPath97) | ConvertFrom-Json
+    $t97 = (Code ($tokPath97)) | ConvertFrom-Json
     $inv97 = [System.Globalization.CultureInfo]::InvariantCulture
     $bad97 = @(); $n97 = 0; $g97 = 0; $noGlobal97 = $false; $code97 = @{}
     function Tok97($path) {
@@ -4728,10 +4849,15 @@ else {
     # Ordinal: a PowerShell hashtable would count the key 'economy' and the group 'Economy' as one.
     $cases98 = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
     foreach ($m in [regex]::Matches($cli98, '\bcase\s+"([^"]+)"\s*:')) { $c = $m.Groups[1].Value; if ($cases98.ContainsKey($c)) { $cases98[$c]++ } else { $cases98[$c] = 1 } }
-    $n98 = { param($c) if ($cases98.ContainsKey($c)) { $cases98[$c] } else { 0 } }
+    # A board row in the table carries both words: a title Get and a description Get.
+    $get98 = { param($kind) '\(\)\s*=>\s*KmhText\.Get\(\s*"KMH_Lb' + $kind + '_\w+"\s*,\s*"(?:[^"\\]|\\.)+"\s*\)' }
+    foreach ($m in [regex]::Matches($cli98, '\["([a-z][a-z0-9-]*)"\]\s*=\s*\(\s*' + (& $get98 'T') + '\s*,\s*' + (& $get98 'D') + '\s*\)')) {
+        $c = $m.Groups[1].Value; if ($cases98.ContainsKey($c)) { $cases98[$c] += 2 } else { $cases98[$c] = 2 }
+    }
+    $n98 ={ param($c) if ($cases98.ContainsKey($c)) { $cases98[$c] } else { 0 } }
     $bad98 = @()
     if ($keys98.Count -lt 20) { $bad98 += "only $($keys98.Count) board key(s) read from LeaderboardCatalog.cs - the parse no longer matches the catalog" }
-    foreach ($k in $keys98) { $n = & $n98 $k; if ($n -ne 2) { $bad98 += "board '$k' has $n case(s) in LeaderboardText.cs; it needs a title and a description" } }
+    foreach ($k in $keys98) { $n = & $n98 $k; if ($n -ne 2) { $bad98 += "board '$k' has $n word(s) in LeaderboardText.cs; it needs one title and one description" } }
     foreach ($g in $groups98) { $n = & $n98 $g; if ($n -ne 1) { $bad98 += "group '$g' has $n case(s) in LeaderboardText.cs" } }
     foreach ($c in $cases98.Keys) { if (-not $keys98.Contains($c) -and -not $groups98.Contains($c)) { $bad98 += "LeaderboardText.cs names '$c', which the server does not rank" } }
     if ($bad98.Count) { foreach ($b in $bad98) { Bad "98: $b" } }
@@ -4767,6 +4893,57 @@ $s101 = [regex]::Match($srv101, 'CostUpTo\(long milli, long units\)\s*=>[^;]*\(m
 $c101 = [regex]::Match($cli101, 'EscrowFor\(int milli, int qty\)\s*=>[^;]*\(\(long\)milli \* qty \+ 999\) / 1000\s*;')
 if (-not $s101.Success -or -not $c101.Success) { Bad '101: the server''s CostUpTo and the client''s EscrowFor no longer both round milli * qty up to whole silver' }
 else { Good '101: server and client both escrow milli * qty rounded up to whole silver' }
+
+# A client release raised on one side only tells every current player to update, or tells no outdated one.
+Section '102. The client release a server asks for is the client this checkout builds'
+$srv102 = [regex]::Match((Code (Join-Path $serverSrc 'KmhVersion.cs')), 'const\s+string\s+Client\s*=\s*"([^"]*)"')
+$cli102 = [regex]::Match((Code (Join-Path $clientSrc 'SubProtocol/KmhProtocol.cs')), 'const\s+string\s+DisplayVersion\s*=\s*"([^"]*)"')
+$old102 = [regex]::Match((Code (Join-Path $serverSrc 'SubProtocol/KmhHandshakeHandler.cs')), 'const\s+string\s+LastUnreportedClient\s*=\s*"([^"]*)"')
+if (-not $srv102.Success -or -not $cli102.Success -or -not $old102.Success) { Bad '102: KmhVersion.Client, KmhProtocol.DisplayVersion or LastUnreportedClient not found' }
+elseif ($srv102.Groups[1].Value -ne $cli102.Groups[1].Value) { Bad "102: servers ask for client v$($srv102.Groups[1].Value) but this client is v$($cli102.Groups[1].Value) - set KmhVersion.Client to the client release" }
+elseif ([version]$srv102.Groups[1].Value -lt [version]$old102.Groups[1].Value) { Bad "102: KmhVersion.Client v$($srv102.Groups[1].Value) is older than LastUnreportedClient v$($old102.Groups[1].Value)" }
+else { Good "102: servers ask for client v$($srv102.Groups[1].Value), the release this client is" }
+
+# A withdrawal the client cannot build in one delivery is debited, owed and never lands.
+Section '103. One silver withdrawal never owes more than one client delivery builds'
+$srv103 = [regex]::Match((Code (Join-Path $serverSrc 'Features/Treasury/TreasuryHandler.cs')), 'const\s+int\s+MaxSilverPerWithdrawal\s*=\s*([\d_]+)\s*;')
+$cli103 = [regex]::Match((Code (Join-Path $clientSrc 'Features/Treasury/TreasuryHandler.cs')), 'const\s+int\s+MaxSilverPerWithdrawal\s*=\s*([\d_]+)\s*;')
+$stk103 = [regex]::Match((Code (Join-Path $clientSrc 'UI/ColonyGoods.cs')), 'const\s+int\s+MaxStacksPerDelivery\s*=\s*([\d_]+)\s*;')
+$gate103 = (Code (Join-Path $serverSrc 'Features/Treasury/TreasuryHandler.cs')) -match 'if\s*\(\s*amount\s*>\s*MaxSilverPerWithdrawal\s*\)\s*return\s+WithdrawOutcome\.TooLarge'
+if (-not $srv103.Success -or -not $cli103.Success -or -not $stk103.Success) { Bad '103: MaxSilverPerWithdrawal (server or client) or MaxStacksPerDelivery not found' }
+else {
+    $s103 = [long]($srv103.Groups[1].Value -replace '_', ''); $c103 = [long]($cli103.Groups[1].Value -replace '_', ''); $k103 = [long]($stk103.Groups[1].Value -replace '_', '')
+    if ($s103 -ne $c103) { Bad "103: the server refuses silver withdrawals over $s103 but the client offers up to $c103" }
+    elseif ($s103 -gt $k103 * 500) { Bad "103: $s103 silver is more than $k103 stacks of 500 - the client would refuse to build it" }
+    elseif (-not $gate103) { Bad '103: WithdrawSilverToColony no longer refuses an amount over MaxSilverPerWithdrawal before the debit' }
+    else { Good "103: both sides stop silver withdrawals at $s103, within $k103 stacks of 500" }
+}
+
+# KmhText.Get(key, english, args) falls back to English when a translation lost a placeholder; string.Format on its result does not.
+Section '104. Translated client text is filled in by KmhText, never by string.Format'
+$hits104 = @()
+foreach ($f104 in Get-ChildItem $clientSrc -Recurse -Filter '*.cs' | Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' }) {
+    if ((Code $f104.FullName) -match 'string\.Format\(\s*(UI\.)?KmhText\.Get\(') { $hits104 += $f104.FullName.Substring($clientSrc.Length + 1) }
+}
+if ($hits104.Count -gt 0) { Bad "104: string.Format on translated text in $($hits104 -join ', ') - pass the arguments to KmhText.Get" }
+else { Good '104: every translated line with arguments goes through KmhText.Get' }
+
+# systemd reads the start limit only from [Unit]; elsewhere it is ignored and a crash loop restarts forever.
+Section '105. A systemd unit sets its start limit in [Unit]'
+$units105 = @(); $bad105 = @()
+foreach ($f105 in Get-ChildItem $ServerRoot -Recurse -File -Include '*.service', '*.socket', '*.timer', '*.sh', '*.ps1', '*.txt', '*.md' |
+                  Where-Object { $_.FullName -notmatch '\\(bin|obj|\.git|\.vs)\\' }) {
+    $lines105 = [System.IO.File]::ReadAllLines($f105.FullName)
+    if (-not ($lines105 | Where-Object { $_ -match '^\s*\[(Service|Unit)\]\s*$' })) { continue }
+    $units105 += $f105.Name; $sect105 = ''
+    for ($i105 = 0; $i105 -lt $lines105.Count; $i105++) {
+        if ($lines105[$i105] -match '^\s*\[(\w+)\]\s*$') { $sect105 = $Matches[1]; continue }
+        if ($lines105[$i105] -match '^\s*(StartLimit\w*)\s*=' -and $sect105 -ne 'Unit') { $bad105 += "$($f105.Name):$($i105 + 1) $($Matches[1]) in [$sect105]" }
+    }
+}
+if ($units105.Count -eq 0) { Warn '105: found no systemd unit under the server repo' }
+elseif ($bad105.Count -gt 0) { Bad "105: $($bad105 -join ', ') - systemd takes start limits from [Unit] (StartLimitIntervalSec is ignored anywhere else); move it there" }
+else { Good "105: $($units105 -join ', ') set every start limit in [Unit]" }
 
 
 Section 'RESULT'

@@ -13,11 +13,7 @@ namespace KMHServerAddon.Maintenance
         public static List<(string, bool, string)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             // Encoding once for every peer is only safe if those bytes match the per-client path: body, 4-byte header, order.
             Check("Transport: a payload framed once is byte-identical to framing it per client", () =>
@@ -61,7 +57,14 @@ namespace KMHServerAddon.Maintenance
                 int more = 0;
                 while (more < 40 && Read(budget) != null) more++;
                 bool capped = more < 40;
-                return (preAuthRefused && afterAuthRead && capped, $"preAuthRefused={preAuthRefused} afterAuth={afterAuthRead} framesBeforeCap={more + 1}");
+                var session = new ServerClient(null, null, createListener: false);
+                var first = Features.Transport.KmhApiServer.InflateBudgetFor(session);
+                while (Read(first) != null) { }
+                bool inherited = ReferenceEquals(Features.Transport.KmhApiServer.InflateBudgetFor(session), first)
+                              && Read(Features.Transport.KmhApiServer.InflateBudgetFor(session)) == null
+                              && !ReferenceEquals(Features.Transport.KmhApiServer.InflateBudgetFor(new ServerClient(null, null, createListener: false)), first);
+                return (preAuthRefused && afterAuthRead && capped && inherited,
+                        $"preAuthRefused={preAuthRefused} afterAuth={afterAuthRead} framesBeforeCap={more + 1} reconnectInheritsBudget={inherited}");
             });
 
             // Public-by-default is allowed only because every safety system defaults on.
@@ -243,89 +246,57 @@ namespace KMHServerAddon.Maintenance
             return r;
         }
 
-        // Driven through the relay's real admission calls and restored after, so the live server keeps its caps.
+        // Throwaway limiters only: `kmh transport-test` runs this on a live server, whose relay limiter must stay as it is.
         private static void RunRelayChecks(Action<string, Func<(bool, string)>> Check)
         {
-            Features.Media.MediaConfig live = Features.Media.MediaConfig.Current;
-            try
+            Check("Video relay: stalled connections cannot exceed the global cap", () =>
             {
-                Check("Video relay: stalled connections cannot exceed the global cap", () =>
-                {
-                    Features.Media.KmhVideoRelay.ConfigureLimits(maxTotal: 3, maxPerIp: 3);
-                    int admitted = 0;
-                    for (int i = 0; i < 10; i++)
-                        if (Features.Media.KmhVideoRelay.TryAdmit($"10.0.0.{i}")) admitted++;
-                    int active = Features.Media.KmhVideoRelay.ActiveConnections;
-                    for (int i = 0; i < admitted; i++) Features.Media.KmhVideoRelay.ReleaseAdmit($"10.0.0.{i}");
-                    return (admitted == 3 && active == 3, $"{admitted} admitted of 10 against a cap of 3");
-                });
+                var lim = new Features.Transport.ConnectionLimiter(3, 3);
+                int admitted = 0;
+                for (int i = 0; i < 10; i++) if (lim.TryAdmit($"10.0.0.{i}")) admitted++;
+                return (admitted == 3 && lim.Total == 3, $"{admitted} admitted of 10 against a cap of 3");
+            });
 
-                Check("Video relay: one IP cannot exceed the per-IP cap", () =>
-                {
-                    Features.Media.KmhVideoRelay.ConfigureLimits(maxTotal: 50, maxPerIp: 2);
-                    int mine = 0;
-                    for (int i = 0; i < 8; i++) if (Features.Media.KmhVideoRelay.TryAdmit("10.1.1.1")) mine++;
-                    bool otherStillFits = Features.Media.KmhVideoRelay.TryAdmit("10.1.1.2");
-                    for (int i = 0; i < mine; i++) Features.Media.KmhVideoRelay.ReleaseAdmit("10.1.1.1");
-                    if (otherStillFits) Features.Media.KmhVideoRelay.ReleaseAdmit("10.1.1.2");
-                    return (mine == 2 && otherStillFits, $"one IP got {mine} of 8; a second IP was unaffected");
-                });
-
-                Check("Video relay: a finished or timed-out request returns its permit", () =>
-                {
-                    Features.Media.KmhVideoRelay.ConfigureLimits(maxTotal: 2, maxPerIp: 2);
-                    Features.Media.KmhVideoRelay.TryAdmit("10.2.2.2");
-                    Features.Media.KmhVideoRelay.TryAdmit("10.2.2.2");
-                    bool fullNow = !Features.Media.KmhVideoRelay.TryAdmit("10.2.2.2");
-                    Features.Media.KmhVideoRelay.ReleaseAdmit("10.2.2.2");
-                    bool freedAfterRelease = Features.Media.KmhVideoRelay.TryAdmit("10.2.2.2");
-                    Features.Media.KmhVideoRelay.ReleaseAdmit("10.2.2.2");
-                    Features.Media.KmhVideoRelay.ReleaseAdmit("10.2.2.2");
-                    return (fullNow && freedAfterRelease
-                            && Features.Media.KmhVideoRelay.ActiveFor("10.2.2.2") == 0,
-                            "full at the cap, admits again once a permit comes back, and settles at zero");
-                });
-
-                Check("Video relay: releases are balanced, so the cap cannot drift open", () =>
-                {
-                    Features.Media.KmhVideoRelay.ConfigureLimits(maxTotal: 4, maxPerIp: 4);
-                    for (int round = 0; round < 20; round++)
-                    {
-                        if (Features.Media.KmhVideoRelay.TryAdmit("10.3.3.3"))
-                            Features.Media.KmhVideoRelay.ReleaseAdmit("10.3.3.3");
-                    }
-                    int leaked = Features.Media.KmhVideoRelay.ActiveConnections;
-                    int stillAdmits = 0;
-                    for (int i = 0; i < 4; i++) if (Features.Media.KmhVideoRelay.TryAdmit("10.3.3.4")) stillAdmits++;
-                    for (int i = 0; i < stillAdmits; i++) Features.Media.KmhVideoRelay.ReleaseAdmit("10.3.3.4");
-                    return (leaked == 0 && stillAdmits == 4, $"{leaked} leaked after 20 cycles; full {stillAdmits}/4 still available");
-                });
-
-                Check("Video relay: both port modes share one limiter", () =>
-                {
-                    // Both port modes go through these calls, so a cap proven here is the same cap in either.
-                    Features.Media.KmhVideoRelay.ConfigureLimits(maxTotal: 1, maxPerIp: 1);
-                    bool first  = Features.Media.KmhVideoRelay.TryAdmit("10.4.4.4");
-                    bool second = Features.Media.KmhVideoRelay.TryAdmit("10.4.4.5");
-                    if (first)  Features.Media.KmhVideoRelay.ReleaseAdmit("10.4.4.4");
-                    if (second) Features.Media.KmhVideoRelay.ReleaseAdmit("10.4.4.5");
-                    return (first && !second, "the second connection is refused whichever listener accepted it");
-                });
-
-                Check("Video relay: shipped defaults bound an unauthenticated peer", () =>
-                {
-                    var c = new Features.Media.MediaConfig();
-                    bool bounded = c.Video.MaxConnections > 0 && c.Video.MaxConnectionsPerIp > 0
-                                && c.Video.MaxConnectionsPerIp < c.Video.MaxConnections;
-                    return (bounded, $"{c.Video.MaxConnections} total / {c.Video.MaxConnectionsPerIp} per IP");
-                });
-            }
-            finally
+            Check("Video relay: one IP cannot exceed the per-IP cap", () =>
             {
-                Features.Media.KmhVideoRelay.ConfigureLimits(
-                    live?.Video.MaxConnections ?? Features.Media.KmhVideoRelay.DefaultMaxConnections,
-                    live?.Video.MaxConnectionsPerIp ?? Features.Media.KmhVideoRelay.DefaultMaxPerIp);
-            }
+                var lim = new Features.Transport.ConnectionLimiter(50, 2);
+                int mine = 0;
+                for (int i = 0; i < 8; i++) if (lim.TryAdmit("10.1.1.1")) mine++;
+                return (mine == 2 && lim.TryAdmit("10.1.1.2"), $"one IP got {mine} of 8; a second IP was unaffected");
+            });
+
+            Check("Video relay: a finished request returns its permit, and only a permit it holds", () =>
+            {
+                var lim = new Features.Transport.ConnectionLimiter(2, 2);
+                lim.TryAdmit("10.2.2.2");
+                lim.TryAdmit("10.2.2.2");
+                bool fullNow = !lim.TryAdmit("10.2.2.2");
+                lim.Release("10.2.2.2");
+                bool freedAfterRelease = lim.TryAdmit("10.2.2.2");
+                lim.Release("10.2.2.2"); lim.Release("10.2.2.2");
+                // A release from a connection a replaced limiter admitted must not open the cap.
+                lim.Release("10.2.2.2"); lim.Release("10.9.9.9");
+                int stillCapped = 0;
+                for (int i = 0; i < 5; i++) if (lim.TryAdmit($"10.5.5.{i}")) stillCapped++;
+                return (fullNow && freedAfterRelease && stillCapped == 2,
+                        $"full at the cap, admits again once a permit comes back; after stray releases {stillCapped}/2 admitted");
+            });
+
+            Check("Video relay: every admitted connection is released on every exit", () =>
+            {
+                const string Relay = "KMHServerAddon.Features.Media.KmhVideoRelay";
+                bool admits = KmhIlReader.CallsMadeBy(Relay, "TryServeAccepted").Contains("TryAdmit");
+                bool releases = KmhIlReader.CallsMadeBy(Relay, "ServeAsync").Contains("ReleaseAdmit");
+                return (admits && releases, $"accept admits={admits} serve releases={releases}");
+            });
+
+            Check("Video relay: shipped defaults bound an unauthenticated peer", () =>
+            {
+                var c = new Features.Media.MediaConfig();
+                bool bounded = c.Video.MaxConnections > 0 && c.Video.MaxConnectionsPerIp > 0
+                            && c.Video.MaxConnectionsPerIp < c.Video.MaxConnections;
+                return (bounded, $"{c.Video.MaxConnections} total / {c.Video.MaxConnectionsPerIp} per IP");
+            });
         }
     }
 }

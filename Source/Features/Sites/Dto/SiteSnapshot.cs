@@ -219,7 +219,8 @@ namespace KMHServerAddon.Features.Sites.Dto
                 while (xpLevel < 20)
                 {
                     double need = 1000 + xpLevel * 1000;
-                    if (remaining < need) break;
+                    // Written so NaN stops at 0: "remaining < need" is false for NaN and read a broken XP as level 20.
+                    if (!(remaining >= need)) break;
                     remaining -= need;
                     xpLevel++;
                 }

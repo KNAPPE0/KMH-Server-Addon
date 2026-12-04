@@ -1,0 +1,46 @@
+name: Docker checks
+
+# Fast checks of the Docker files on every change to them. The image itself is built and tested by
+# docker-release.yml from a published release, and by docker-candidate.yml from a draft one.
+on:
+  pull_request:
+    paths: ["docker/**", "DOCKER.md", ".dockerignore", ".github/workflows/docker-*.yml"]
+  push:
+    branches-ignore: [Production]
+    paths: ["docker/**", "DOCKER.md", ".dockerignore", ".github/workflows/docker-*.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    name: Scripts, Dockerfile and compose file
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Scripts
+        run: |
+          for f in docker/colony-nexus docker/test/*.sh; do bash -n "$f"; done
+          shellcheck --severity=warning -x docker/colony-nexus docker/test/*.sh
+          python3 -m py_compile docker/test/kmh-hello.py
+          pwsh -NoProfile -Command '$e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile("docker/test/windows-setup.ps1", [ref]$null, [ref]$e); if ($e) { $e; exit 1 }'
+
+      - name: Dockerfile (BuildKit's own checks)
+        run: docker buildx build --check -f docker/Dockerfile .
+
+      - name: Compose file with the example settings
+        run: |
+          cp docker/.env.example docker/.env
+          docker compose -f docker/compose.yaml config -q
+
+      - name: No development paths
+        run: |
+          ! grep -rIlE '[A-Za-z]:[\\][A-Za-z]|/home/[a-z0-9_-]+/' docker DOCKER.md .dockerignore

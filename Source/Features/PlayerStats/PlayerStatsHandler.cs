@@ -25,29 +25,41 @@ namespace KMHServerAddon.Features.PlayerStats
             PlayerStatsStore.EnsurePlayer(username);
             int claimed = env?.GetInt("seconds", 0) ?? 0;
             PlayerStatsStore.AddActiveSeconds(username, claimed, out long credited);
-            PlayerStatsStore.RollSession(username, ending: false);
+            PlayerStatsStore.RollSession(username, ending: false, owner: client);
             if (credited > 0) ServerLog.Verbose($"{username}: +{credited}s active.");
         }
 
         private static void OnColonistRosterRequest(ServerClient client, KmhEnvelope env)
         {
             if (client == null) return;
-            ReplyIfChanged(client, KmhProtocol.Kind.ColonistRoster, () => ColonistRosterForClients(PlayerStatsStore.BuildColonistRoster()));
+            ReplyIfChanged(client, KmhProtocol.Kind.ColonistRoster, ColonistRosterReply);
         }
 
         internal const int MaxFallenSent = 100;
 
         // Colonist Records are a ranking, so they hide whom the boards hide: banned players, and simulated ones while unranked.
         internal static Dto.ColonistRosterSnapshot ColonistRosterForClients(Dto.ColonistRosterSnapshot s)
+            => ForClients(s, Leaderboards.LeaderboardEngine.Memo(Leaderboards.LeaderboardEngine.HiddenNow()));
+
+        // Copies only what is sent; the filter still runs after, for an owner the build saw before the rule did.
+        internal static Dto.ColonistRosterSnapshot ColonistRosterReply()
         {
-            Leaderboards.LeaderboardEngine.ForClients(s, Leaderboards.LeaderboardEngine.HiddenNow());
+            Func<string, bool> hidden = Leaderboards.LeaderboardEngine.Memo(Leaderboards.LeaderboardEngine.HiddenNow());
+            return ForClients(PlayerStatsStore.BuildColonistRosterFor(hidden, MaxFallenSent), hidden);
+        }
+
+        private static Dto.ColonistRosterSnapshot ForClients(Dto.ColonistRosterSnapshot s, Func<string, bool> hidden)
+        {
+            Leaderboards.LeaderboardEngine.ForClients(s, hidden);
             if (s?.Fallen != null && s.Fallen.Count > MaxFallenSent) s.Fallen.RemoveRange(MaxFallenSent, s.Fallen.Count - MaxFallenSent);
             return s;
         }
 
+        // Built fresh and kept, so a request just after the change that caused it is not answered with the list from before.
         public static void BroadcastSnapshot()
         {
-            PlayerStatsSnapshotAll();
+            object snapshot = SharedBuild(KmhProtocol.Kind.PlayerStatsSnapshot, ClientSnapshot, DateTime.UtcNow.Ticks, fresh: true).Reply.Data;
+            KmhRouter.BroadcastToInterested(KmhProtocol.Kind.PlayerStatsSnapshot, _ => snapshot);
         }
 
         private static void OnRequest(ServerClient client, KmhEnvelope env)
@@ -55,7 +67,7 @@ namespace KMHServerAddon.Features.PlayerStats
             // Or a brand-new player opening the board sees an empty list rather than themselves.
             PlayerStatsStore.EnsurePlayer(client?.GetData<UserFile>()?.Username);
 
-            if (ReplyIfChanged(client, KmhProtocol.Kind.PlayerStatsSnapshot, () => ClientSnapshot()))
+            if (ReplyIfChanged(client, KmhProtocol.Kind.PlayerStatsSnapshot, ClientSnapshot))
                 ServerLog.Verbose($"Sent player_stats.snapshot to {client?.GetData<UserFile>()?.Username ?? "?"}");
         }
 
@@ -84,12 +96,38 @@ namespace KMHServerAddon.Features.PlayerStats
             LastReply last;
             lock (mine) mine.TryGetValue(kind, out last);
             long now = DateTime.UtcNow.Ticks;
-            object payload = null;
-            if (!ShouldReply(last?.Hash, last?.AtTicks ?? 0, now, () => HashOf(payload = build()), out string hash)) return false;
-            if (!KmhRouter.SendTo(client, kind, payload)) return false;
+            Built built = null;
+            if (!ShouldReply(last?.Hash, last?.AtTicks ?? 0, now, () => (built = SharedBuild(kind, build, now)).Hash, out string hash)) return false;
+            if (!built.Reply.SendTo(client)) return false;
             lock (mine) mine[kind] = new LastReply { Hash = hash, AtTicks = now };
             return true;
         }
+
+        // Every connection asking within this window is answered from one build, hashed and encoded once.
+        internal static readonly TimeSpan SharedFor = TimeSpan.FromSeconds(10);
+        internal sealed class Built { public KmhRouter.SharedReply Reply; public string Hash; public long AtTicks, Seq; public int Players; }
+        private static readonly Dictionary<string, Built> _built = new Dictionary<string, Built>(StringComparer.Ordinal);
+        private static long _buildSeq;
+
+        // Not reused once a player row is added, so a first-time player sees themselves; fresh skips reuse outright.
+        // The later-started build is kept, so a slow one begun before a broadcast's cannot replace it.
+        internal static Built SharedBuild(string kind, Func<object> build, long nowTicks, bool fresh = false)
+        {
+            int players = PlayerStatsStore.PlayerCount;
+            lock (_built)
+                if (!fresh && _built.TryGetValue(kind, out Built kept) && kept.Players == players
+                    && nowTicks >= kept.AtTicks && nowTicks - kept.AtTicks < SharedFor.Ticks)
+                    return kept;
+            long seq = System.Threading.Interlocked.Increment(ref _buildSeq);
+            object payload = build();
+            var made = new Built { Reply = new KmhRouter.SharedReply(kind, payload), Hash = HashOf(payload), AtTicks = nowTicks, Seq = seq, Players = players };
+            lock (_built)
+                if (!_built.TryGetValue(kind, out Built newer) || newer.Seq < seq) _built[kind] = made;
+            return made;
+        }
+
+        internal static void ForgetSharedForTest(string kind) { lock (_built) _built.Remove(kind); }
+        internal static bool ReplyForTest(ServerClient client, string kind, Func<object> build) => ReplyIfChanged(client, kind, build);
 
         private static string HashOf(object payload)
             => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
@@ -124,7 +162,9 @@ namespace KMHServerAddon.Features.PlayerStats
             if (!limited) PlayerStatsStore.ApplyColonyReport(username, report);
 
             // A new save clears the vault, or starting resources can be farmed by depositing and resetting.
+            // Not while frozen: a claimed new save would wipe the account staff are looking at.
             if (Features.Economy.EconomyConfig.Current.ResetEconomyOnNewSave
+                && !Features.Moderation.KmhEconomyGuard.IsFrozen(username)
                 && Features.Economy.EconomyResetStore.ShouldReset(username, report.SaveId, out _))
                 AutoResetEconomy(client, username, report.SaveId);
             // Marked after the reset decision, so neither this nor a handshake replays into a new save first.
@@ -155,7 +195,7 @@ namespace KMHServerAddon.Features.PlayerStats
                 ServerLog.Warn($"Auto economy reset for {username} refused - {why}. Nothing was destroyed.");
                 return;
             }
-            Features.Economy.KmhEconomyReset.Run(username, saveId);
+            Features.Economy.KmhEconomyReset.Run(username);
             if (Features.Economy.KmhEconomyReset.Resetting(username))
             {
                 ServerLog.Warn($"Auto economy reset for {username} is not finished - it is retried automatically, so the player was not told it ran.");
@@ -184,19 +224,17 @@ namespace KMHServerAddon.Features.PlayerStats
             if (client == null) return;
             string target = env?.GetString("username");
             if (string.IsNullOrEmpty(target)) return;
-            Dto.ColonistProfile detail = PlayerStatsStore.GetColonist(target);
+            // The roster's own rule: whoever it keeps off the public records is answered like an unknown name, except to
+            // staff. The record itself is untouched.
+            string asker = client.GetData<UserFile>()?.Username;
+            bool hidden = Leaderboards.LeaderboardEngine.HiddenNow()(target)
+                       && Identity.StaffRegistry.AuthorityOf(asker) == Identity.StaffRoles.None;
+            Dto.ColonistProfile detail = hidden ? null : PlayerStatsStore.GetColonist(target);
             KmhRouter.SendTo(client, KmhProtocol.Kind.ColonistProfile,
                 new Dto.ColonistProfileEnvelope { Username = target, Detail = detail });
         }
 
         private static Dto.PlayerStatsSnapshot ClientSnapshot()
             => Leaderboards.LeaderboardEngine.ForClients(PlayerStatsStore.BuildSnapshot(), Leaderboards.LeaderboardEngine.BannedNow());
-
-        // Built once and shared: every interested client gets the same snapshot object.
-        private static void PlayerStatsSnapshotAll()
-        {
-            Dto.PlayerStatsSnapshot snapshot = ClientSnapshot();
-            KmhRouter.BroadcastToInterested(KmhProtocol.Kind.PlayerStatsSnapshot, _ => snapshot);
-        }
     }
 }

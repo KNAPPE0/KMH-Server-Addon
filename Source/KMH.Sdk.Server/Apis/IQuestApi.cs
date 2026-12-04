@@ -10,6 +10,9 @@ namespace KMH.Sdk.Server.Apis
         IReadOnlyList<QuestRecord> GetVisibleQuests(string callerUsername);
 
         /// <summary>Post a DeliverItem quest. Returns the new quest id or 0 on failure.</summary>
+        /// <remarks>Like a player's post, it refreshes every board. It does not count toward the poster's QuestsPosted: an
+        /// extension posting on a player's behalf calls <see cref="IPlayerStatsApi.BumpQuestsPosted"/> itself. The same holds
+        /// for <see cref="PostBounty"/>.</remarks>
         long PostDeliverItem(string posterUsername, string title, string description,
                              int bountySilver, string targetDefName, int targetQty,
                              string visibility = "public", int expiresHours = 0);

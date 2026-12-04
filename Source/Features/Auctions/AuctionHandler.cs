@@ -8,9 +8,9 @@ namespace KMHServerAddon.Features.Auctions
         public static void Register()
         {
             KmhRouter.RegisterHandler(KmhProtocol.Kind.AuctionRequest, OnRequest);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.AuctionPost,    OnPost);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.AuctionBid,     OnBid);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.AuctionCancel,  OnCancel);
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.AuctionPost,    Util.KmhTradeThrottle.Wrap("auction", OnPost));
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.AuctionBid,     Util.KmhTradeThrottle.Wrap("auction", OnBid));
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.AuctionCancel,  Util.KmhTradeThrottle.Wrap("auction", OnCancel));
         }
 
         private static void OnRequest(ServerClient client, KmhEnvelope env) => SendSnapshotTo(client);
@@ -49,7 +49,7 @@ namespace KMHServerAddon.Features.Auctions
             string fingerprint = env?.GetString("fingerprint") ?? "";
 
             var op = new Security.KmhOpClaim("auction.post", seller, env);
-            if (!op.Begin()) { SendSnapshotTo(client); Push(client, seller); return; }
+            if (!op.Begin()) { SendSnapshotTo(client); Treasury.TreasuryHandler.SendSnapshotTo(client); return; }
 
             (long id, string reason) = string.IsNullOrEmpty(fingerprint)
                 ? AuctionStore.Post(seller, itemDef, stuff, quality, qty, startBid, minInc, buyout, hours, vis)
@@ -58,7 +58,7 @@ namespace KMHServerAddon.Features.Auctions
             KmhRouter.Notify(client, id > 0 ? "positive" : "negative", reason);
             if (id > 0)
             {
-                Push(client, seller);
+                Treasury.TreasuryHandler.SendSnapshotTo(client);
                 BroadcastSnapshot();
             }
         }
@@ -74,28 +74,32 @@ namespace KMHServerAddon.Features.Auctions
             AuctionStore.BidResult r = AuctionStore.Bid(bidder, id, amount);
             KmhRouter.Notify(client, r.Ok ? "positive" : "negative", r.Ok ? "Bid placed." : r.Reason);
 
-            Push(client, bidder);   // reflects the escrow (or its refund on a lost-race reject)
-            if (r.Ok)
+            Treasury.TreasuryHandler.SendSnapshotTo(client);   // reflects the escrow (or its refund on a lost-race reject)
+            if (r.Ok) AfterBid(r);
+        }
+
+        // A placed bid reaches the same consequences whoever placed it (a player or an extension).
+        internal static void AfterBid(AuctionStore.BidResult r)
+        {
+            if (!string.IsNullOrEmpty(r.OutbidUser))
             {
-                if (!string.IsNullOrEmpty(r.OutbidUser))
-                {
-                    PushUser(r.OutbidUser);
-                    NotifyUser(r.OutbidUser, "neutral", "Outbid",
-                        $"You were outbid on {r.Auction.Qty}x {ItemName(r.Auction.ItemDefName)} (top bid {Util.SilverFmt.Format(r.Auction.CurrentBid)}).");
-                }
-                if (r.Settlement != null && r.Settlement.Done)
-                {
-                    foreach (string u in r.Settlement.Affected) PushUser(u);
-                    NotifySettled(r.Settlement);
-                }
-                BroadcastSnapshot();
+                PushUser(r.OutbidUser);
+                NotifyUser(r.OutbidUser, "neutral", "Outbid",
+                    $"You were outbid on {r.Auction.Qty}x {ItemName(r.Auction.ItemDefName)} (top bid {Util.SilverFmt.Format(r.Auction.CurrentBid)}).");
             }
+            if (r.Settlement != null && r.Settlement.Done)
+            {
+                foreach (string u in r.Settlement.Affected) PushUser(u);
+                NotifySettled(r.Settlement);
+            }
+            BroadcastSnapshot();
         }
 
         public static void NotifySettled(AuctionStore.SettleOutcome o)
         {
             if (o == null || !o.Done) return;
             string item = $"{o.Qty}x {ItemName(o.ItemDefName)}";
+            using var notices = Notifications.KmhNotify.GatherOnThisThread();
             if (o.Sold)
             {
                 NotifyUser(o.Winner, "positive", "Auction won", $"You won {item} for {Util.SilverFmt.Format(o.FinalBid)}!");
@@ -126,7 +130,7 @@ namespace KMHServerAddon.Features.Auctions
 
             (bool ok, string reason) = AuctionStore.Cancel(seller, id);
             KmhRouter.Notify(client, ok ? "positive" : "negative", reason);
-            if (ok) { Push(client, seller); BroadcastSnapshot(); }
+            if (ok) { Treasury.TreasuryHandler.SendSnapshotTo(client); BroadcastSnapshot(); }
         }
 
         public static string AdminVoid(long id)
@@ -144,10 +148,7 @@ namespace KMHServerAddon.Features.Auctions
                    (o.RefundedBid > 0 ? $", {Util.SilverFmt.Format(o.RefundedBid)} refunded to {o.Bidder}." : ".");
         }
 
-        private static void Push(ServerClient client, string user)
-            => KmhRouter.SendTo(client, KmhProtocol.Kind.TreasurySnapshot, Treasury.TreasuryStore.GetSnapshotFor(user));
-
-        private static void PushUser(string user)
-            => KmhRouter.SendToUsername(user, KmhProtocol.Kind.TreasurySnapshot, Treasury.TreasuryStore.GetSnapshotFor(user));
+        internal static void PushUser(string user)
+            => Treasury.TreasuryHandler.PushTo(user);
     }
 }

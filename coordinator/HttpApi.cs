@@ -64,8 +64,7 @@ namespace KmhDiscordCoordinator
                     case "/v1/outbound":  await Outbound(ctx, ct).ConfigureAwait(false); return;
                     case "/v1/events":    await Events(ctx, ct).ConfigureAwait(false); return;
                     case "/v1/results":   await Results(ctx, ct).ConfigureAwait(false); return;
-                    case "/v1/heartbeat": await Heartbeat(ctx, ct).ConfigureAwait(false); return;
-                    case "/v1/health":    await Json(ctx, 200, new { ok = true, gateway = _gateway.Connected,
+                        case "/v1/health":    await Json(ctx, 200, new { ok = true, gateway = _gateway.Connected,
                                                                      servers = _registry.All().Count,
                                                                      pending = _registry.PendingCount }).ConfigureAwait(false); return;
                     default: await Json(ctx, 404, new { error = "no such endpoint" }).ConfigureAwait(false); return;
@@ -180,7 +179,7 @@ namespace KmhDiscordCoordinator
             if (!auth.StartsWith("Bearer ", StringComparison.Ordinal)) return null;
             LiveServer s = _registry.BySession(auth.Substring(7).Trim());
             if (s == null || !s.Online(DateTimeOffset.UtcNow)) return null;
-            // Every route, not only the heartbeat the addon never sends, so a revoked server loses Discord at once.
+            // Every route, so a revoked server loses Discord at once.
             if (!GlobalRevocation.Allowed(s.ServerId)) { _registry.Drop(s, "Global no longer lists this server"); return null; }
             return s;
         }
@@ -213,7 +212,7 @@ namespace KmhDiscordCoordinator
             List<KmhDiscordInbound> batch = new List<KmhDiscordInbound>();
             while (true)
             {
-                while (batch.Count < 64 && caller.Inbox.TryDequeue(out KmhDiscordInbound ev)) batch.Add(ev);
+                batch.AddRange(_registry.TakeDeliverable(caller, 64 - batch.Count));
                 if (batch.Count > 0 || DateTime.UtcNow >= until || ct.IsCancellationRequested) break;
                 await Task.Delay(200, ct).ConfigureAwait(false);
             }
@@ -231,24 +230,8 @@ namespace KmhDiscordCoordinator
 
             int matched = 0;
             foreach (KmhDiscordCommandResult r in results)
-                if (r != null && !string.IsNullOrEmpty(r.RequestId) && _registry.Complete(r.RequestId, r)) matched++;
+                if (r != null && !string.IsNullOrEmpty(r.RequestId) && _registry.Complete(caller, r.RequestId, r)) matched++;
             await Json(ctx, 200, new { accepted = matched }).ConfigureAwait(false);
-        }
-
-        private async Task Heartbeat(HttpListenerContext ctx, CancellationToken ct)
-        {
-            LiveServer caller = Caller(ctx);
-            if (caller == null) { await Json(ctx, 401, new { error = KmhDiscordError.Unauthorized }).ConfigureAwait(false); return; }
-            if (!GlobalRevocation.Allowed(caller.ServerId))
-            {
-                _registry.Drop(caller, "Global no longer lists this server");
-                await Json(ctx, 403, new { error = KmhDiscordError.Revoked }).ConfigureAwait(false);
-                return;
-            }
-
-            KmhDiscordOutbound body = await ReadJson<KmhDiscordOutbound>(ctx).ConfigureAwait(false);
-            _registry.Renew(caller, body?.Players ?? caller.Players);
-            await Json(ctx, 200, new { ok = true, lease_seconds = _cfg.LeaseSeconds }).ConfigureAwait(false);
         }
 
         private static async Task<T> ReadJson<T>(HttpListenerContext ctx) where T : class

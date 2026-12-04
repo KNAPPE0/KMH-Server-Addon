@@ -1,0 +1,7 @@
+# The image is built from the verified release files only, never from the source tree.
+*
+!dist/KMH-ColonyNexus-ServerAddon-v*-linux-x64-selfcontained.zip
+!dist/SHA256SUMS
+!dist/colony-nexus-setup.sh
+!docker/colony-nexus
+!DOCKER.md

@@ -70,13 +70,14 @@ namespace KMHServerAddon.Features.Admin
             return wire;
         }
 
-        private static void OnApply(ServerClient client, KmhEnvelope env)
+        internal static void OnApply(ServerClient client, KmhEnvelope env)
         {
             string owner = OwnerOrNull(client, out string why);
             if (owner == null)
             {
-                // Logged at warn, not debug: an attempt to write server settings without a grant is worth seeing.
-                ServerLog.Warn($"Config: refused a settings write from '{client?.GetData<UserFile>()?.Username}' - {why}");
+                // Logged at warn, not debug: an attempt to write server settings without a grant is worth seeing, once a sender.
+                if (KmhRouter.MayLog(client, "config-refused"))
+                    ServerLog.Warn($"Config: refused a settings write from '{client?.GetData<UserFile>()?.Username}' - {why}");
                 Refuse(client, why);
                 return;
             }
@@ -96,12 +97,13 @@ namespace KMHServerAddon.Features.Admin
         }
 
         // Same gate as a settings write: it is the settings the owner is trying to make take effect.
-        private static void OnRestart(ServerClient client, KmhEnvelope env)
+        internal static void OnRestart(ServerClient client, KmhEnvelope env)
         {
             string owner = OwnerOrNull(client, out string why);
             if (owner == null)
             {
-                ServerLog.Warn($"Restart: refused from '{client?.GetData<UserFile>()?.Username}' - {why}");
+                if (KmhRouter.MayLog(client, "config-refused"))
+                    ServerLog.Warn($"Restart: refused from '{client?.GetData<UserFile>()?.Username}' - {why}");
                 Refuse(client, why);
                 return;
             }

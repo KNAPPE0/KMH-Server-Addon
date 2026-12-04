@@ -23,7 +23,41 @@ namespace KMHServerAddon.Maintenance
             Notices(r);
             Refusals(r);
             Doctor(r);
+            NewtonsoftFloor(r);
             return r;
+        }
+
+        // Discord.Net 3.20 compiles against Newtonsoft 13.0.4, so a plain token.ToString(Formatting) binds to an overload
+        // older Newtonsofts lack; on a server that loads one, that line throws MissingMethodException at first use.
+        private static void NewtonsoftFloor(List<(string, bool, string)> r)
+        {
+            var hits = new List<string>();
+            Type[] types;
+            try { types = typeof(KmhPlatformSelfTest).Assembly.GetTypes(); }
+            catch (System.Reflection.ReflectionTypeLoadException ex) { types = Array.FindAll(ex.Types, t => t != null); }
+            const System.Reflection.BindingFlags All = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
+                | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly;
+            int scanned = 0;
+            foreach (Type t in types)
+            {
+                var bodies = new List<System.Reflection.MethodBase>(t.GetMethods(All));
+                bodies.AddRange(t.GetConstructors(All));
+                foreach (System.Reflection.MethodBase m in bodies)
+                {
+                    scanned++;
+                    foreach (System.Reflection.MethodBase target in KmhIlReader.Targets(m))
+                    {
+                        System.Reflection.ParameterInfo[] ps = target.GetParameters();
+                        if (target.Name == "ToString" && typeof(JToken).IsAssignableFrom(target.DeclaringType)
+                            && ps.Length == 1 && ps[0].ParameterType == typeof(Newtonsoft.Json.Formatting))
+                            hits.Add(t.Name + "." + m.Name);
+                    }
+                }
+            }
+            bool helperSeen = KmhIlReader.CallsMadeBy("KMHServerAddon.Util.KmhJsonText", "Of").Contains("ToString");
+            r.Add(("Platform: nothing calls JToken.ToString(Formatting), which Newtonsoft before 13.0.4 does not have",
+                   hits.Count == 0 && helperSeen && scanned > 1000,
+                   hits.Count == 0 ? $"{scanned} method(s) scanned, helper read={helperSeen}" : string.Join(", ", hits)));
         }
 
         private static void Vector(List<(string, bool, string)> r)
@@ -86,14 +120,14 @@ namespace KMHServerAddon.Maintenance
             JsonFileStore.ApplyMoves(transport, Features.Transport.TransportConfig.Moves);
             r.Add(("platform: an old flat transport value wins over the default backfilled into Advanced",
                    (int)transport.SelectToken("Advanced.MaxConnections") == 77 && transport["MaxConnections"] == null,
-                   transport.ToString(Newtonsoft.Json.Formatting.None)));
+                   KMHServerAddon.Util.KmhJsonText.Of(transport)));
             r.Add(("platform: an explicit 0 moves as 0, not as missing", (int)transport.SelectToken("Advanced.MaxFrameKb") == 0, ""));
 
             JObject staff = JObject.Parse("{\"LabelModerator\": \"Warden\", \"ColorOwner\": \"ff0000\"}");
             JsonFileStore.ApplyMoves(staff, Features.Identity.StaffConfig.Moves);
             r.Add(("platform: staff labels and colours move into Badges",
                    (string)staff.SelectToken("Badges.Moderator.Label") == "Warden" && (string)staff.SelectToken("Badges.Owner.Color") == "ff0000"
-                   && staff["LabelModerator"] == null, staff.ToString(Newtonsoft.Json.Formatting.None)));
+                   && staff["LabelModerator"] == null, KMHServerAddon.Util.KmhJsonText.Of(staff)));
 
             string dir = Path.Combine(Path.GetTempPath(), "kmh-platform-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(dir);
@@ -115,7 +149,7 @@ namespace KMHServerAddon.Maintenance
                           && written["PublicListingAcknowledgedUtc"] == null && written["Description"] == null
                           && (string)written.SelectToken("Listing.Description") == "Old words";
                 r.Add(("platform: Global.json is written without identity, state or the unused acknowledgement",
-                       clean, written.ToString(Newtonsoft.Json.Formatting.None)));
+                       clean, KMHServerAddon.Util.KmhJsonText.Of(written)));
             }
             finally { try { Directory.Delete(dir, true); } catch { } }
         }
@@ -163,6 +197,12 @@ namespace KMHServerAddon.Maintenance
                    cut.Listing.Tagline.Length == ListingLimits.Tagline - 1 && cut.Listing.Description.Length == 1999
                    && !char.IsHighSurrogate(cut.Listing.Tagline[cut.Listing.Tagline.Length - 1]),
                    cut.Listing.Tagline.Length + "/" + cut.Listing.Description.Length));
+
+            // A hand-edited lower-case "private" was unknown to the clamp, which then listed the server as Public.
+            GlobalConfig vis = GlobalConfig.ClampForTest(new GlobalConfig { Visibility = " private " });
+            GlobalConfig junk = GlobalConfig.ClampForTest(new GlobalConfig { Visibility = "hidden" });
+            r.Add(("platform: visibility is read case-blind, so 'private' stays private; an unknown word is Public",
+                   vis.Visibility == "Private" && junk.Visibility == "Public", $"'{vis.Visibility}' / '{junk.Visibility}'"));
         }
 
         private static void Notices(List<(string, bool, string)> r)
@@ -213,6 +253,32 @@ namespace KMHServerAddon.Maintenance
                    summary.Contains("1 problem") && summary.Contains("kmh doctor"), summary));
             r.Add(("platform: a clean server is told so plainly",
                    AdminCommands.KmhDoctor.Summary(new List<AdminCommands.DoctorFinding>()) == "Health: all checks passed.", ""));
+
+            {
+                var owners = Features.Identity.StaffConfig.Current.Owners;
+                var kept = new List<string>(owners ?? new List<string>());
+                bool without, with;
+                try
+                {
+                    owners.Clear();
+                    without = AdminCommands.KmhDoctor.Collect().Exists(f => f.Level == AdminCommands.DoctorLevel.Warning && f.Text.StartsWith("No server owner"));
+                    owners.Add("selftest_owner");
+                    with = AdminCommands.KmhDoctor.Collect().Exists(f => f.Text.StartsWith("No server owner"));
+                }
+                finally { owners.Clear(); owners.AddRange(kept); }
+                string fix = AdminCommands.KmhDoctor.NoOwner(0)?.Fix ?? "";
+                r.Add(("platform: the doctor warns when no server owner is set, and names the command that sets one",
+                       without && !with && fix.Contains("kmh setup owner"), $"no owner warned={without}, owner set warned={with}"));
+            }
+
+            {
+                var none = AdminCommands.KmhDoctor.ApiUnreached(2, 0);
+                bool quiet = AdminCommands.KmhDoctor.ApiUnreached(2, 1) == null && AdminCommands.KmhDoctor.ApiUnreached(0, 0) == null;
+                bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.AdminCommands.KmhDoctor", "Collect").Contains("ApiUnreached");
+                r.Add(("platform: the doctor says when Colony Nexus players are online but none reached the API port",
+                       none?.Level == AdminCommands.DoctorLevel.Warning && none.Value.Fix.Contains("forward") && quiet && wired,
+                       $"warned={none != null} quiet otherwise={quiet} wired={wired}"));
+            }
         }
     }
 }

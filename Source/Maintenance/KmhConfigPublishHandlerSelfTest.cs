@@ -431,6 +431,41 @@ namespace KMHServerAddon.Maintenance
                     return (both, both ? "one admin's publish did not evict the other's" : "a second admin evicted the first");
                 });
 
+                Check("Publish: of two admins who began on the same revision, the second to commit is refused, not silently written over", () =>
+                {
+                    using SavedProfile saved = new SavedProfile();
+                    ServerClient taz = Admin("taz"), kim = Admin("kim");
+                    byte[] other = Encoding.UTF8.GetBytes("<ModSettings><speed>9</speed></ModSettings>");
+                    string a = Begin(taz, "Mod_A.xml", raw);
+                    string b = Begin(kim, "Mod_A.xml", other);
+                    if (a == null || b == null) return (false, "the two Begins did not both open");
+                    SendBytes(taz, a, 0, raw);
+                    SendBytes(kim, b, 0, other);
+                    Outbox.Clear();
+                    Call("OnCommit", taz, KmhProtocol.Kind.EnforcementPublishCommit, new { upload_id = a });
+                    bool first = Last?.Body?["ok"]?.ToObject<bool>() == true;
+                    string afterFirst = EnforcementProfile.Hash;
+                    Outbox.Clear();
+                    Call("OnCommit", kim, KmhProtocol.Kind.EnforcementPublishCommit, new { upload_id = b });
+                    bool refused = Last?.Error == "stale_revision" && EnforcementProfile.Hash == afterFirst;
+                    return (first && refused, $"first committed={first}; second refused as stale and the first kept={refused} ('{Last?.Error}')");
+                });
+
+                Check("Publish: a transfer that keeps sending parts is not expired by its age", () =>
+                {
+                    ServerClient taz = Admin("taz");
+                    string id = Begin(taz, "Mod_A.xml", raw);
+                    if (id == null) return (false, "Begin was refused");
+                    object uploads = Publish.GetField("_uploads", Flags).GetValue(null);
+                    object up = uploads.GetType().GetProperty("Item").GetValue(uploads, new object[] { id });
+                    up.GetType().GetField("ActiveTicks").SetValue(up, DateTime.UtcNow.Ticks - TimeSpan.FromHours(1).Ticks);
+                    SendBytes(taz, id, 0, raw);
+                    EnforcementPublish.PurgeExpired();
+                    bool open = Directory.Exists(Path.Combine(root, id));
+                    Call("OnCancel", taz, KmhProtocol.Kind.EnforcementPublishCancel, new { upload_id = id });
+                    return (open, open ? "a part kept it alive" : "AN ACTIVE TRANSFER WAS PURGED FOR ITS AGE");
+                });
+
                 Check("Publish: a cancelled transaction leaves nothing staged", () =>
                 {
                     ServerClient taz = Admin("taz");
@@ -454,7 +489,7 @@ namespace KMHServerAddon.Maintenance
                     // Age it past the expiry rather than waiting five minutes for it.
                     object uploads = Publish.GetField("_uploads", Flags).GetValue(null);
                     object up = uploads.GetType().GetProperty("Item").GetValue(uploads, new object[] { id });
-                    up.GetType().GetField("StartedTicks").SetValue(up, DateTime.UtcNow.Ticks - TimeSpan.FromHours(1).Ticks);
+                    up.GetType().GetField("ActiveTicks").SetValue(up, DateTime.UtcNow.Ticks - TimeSpan.FromHours(1).Ticks);
                     EnforcementPublish.PurgeExpired();
 
                     bool gone = !Directory.Exists(Path.Combine(root, id));

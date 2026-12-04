@@ -11,10 +11,12 @@ namespace KMHServerAddon.Diagnostics
         // Player-controlled text reaches the console too, where an escape sequence would drive the terminal.
         private static string Safe(string message) => KmhLogText.OneLine(message, 4000);
 
-        // The file always gets the line; ConsoleLogLevel only decides whether the terminal is also shown it.
+        // The file always gets the line; ConsoleLogLevel only decides whether the terminal is also shown it. Until boot
+        // loads that setting every line shows: loading it from here would set a damaged Maintenance.json aside before
+        // boot's validation could restore it from a backup.
         private static bool ToConsole(Maintenance.KmhConsoleLevel level)
         {
-            try { return Maintenance.MaintenanceConfig.Current.ConsoleAllows(level); }
+            try { return Maintenance.MaintenanceConfig.Loaded?.ConsoleAllows(level) ?? true; }
             catch { return true; }
         }
 
@@ -45,6 +47,20 @@ namespace KMHServerAddon.Diagnostics
             if (!ToConsole(Maintenance.KmhConsoleLevel.Info)) return;
             try { Printer.Title(line, Printer.Verbosity.Verbose); }
             catch { /* verbose drops silently when the logger isn't up */ }
+        }
+
+        // Once per key for the life of the process; the set is bounded, so a key built from player data cannot grow it forever.
+        private static readonly System.Collections.Generic.HashSet<string> _onceKeys = new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
+        internal const int MaxOnceKeys = 4096;
+
+        public static void WarnOnce(string key, string message)
+        {
+            lock (_onceKeys)
+            {
+                if (_onceKeys.Count >= MaxOnceKeys) _onceKeys.Clear();
+                if (!_onceKeys.Add(key ?? "")) return;
+            }
+            Warn(message);
         }
 
         public static void Warn(string message)

@@ -57,10 +57,18 @@ namespace KMHServerAddon.Features.Simulation
                     {
                         stamp = File.GetLastWriteTimeUtc(path);
                         lock (_lock) if (stamp == _fileStamp) return;
-                        if (!JsonFileStore.TryLoad(path, out file)) file = null;
+                        // Read in place, not through the store loader: that sets a damaged file aside, and then every
+                        // simulated account counts as a person (boards, scaling, guards) until the tool rewrites it.
+                        file = Newtonsoft.Json.JsonConvert.DeserializeObject<SimulatedAccountsFile>(File.ReadAllText(path));
                     }
                 }
-                catch { file = null; }
+                catch (Exception ex)
+                {
+                    // The last good list stands; a later write by the population tool changes the stamp and is read.
+                    lock (_lock) _fileStamp = stamp;
+                    Diagnostics.ServerLog.Warn($"Simulated accounts: {FilePath} could not be read ({ex.Message}) - keeping the last list.");
+                    return;
+                }
             }
 
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

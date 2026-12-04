@@ -17,6 +17,9 @@ namespace KMHServerAddon.Features.Media
         private const int HeaderLimit = 8 * 1024;
         private const int SocketTimeoutMs = 60_000;
         private const int IdleTimeoutMs = 15_000;
+        // Whole-request deadlines: a per-read timeout let a peer trickle bytes and hold a slot.
+        internal const int HeadDeadlineMs = 10_000;
+        internal const int WriteStallMs = 30_000;
         private const int MaxSources = 256;
         private const int CopyBufferBytes = 64 * 1024;
         private static readonly TimeSpan SourceLife = TimeSpan.FromHours(12);
@@ -41,7 +44,6 @@ namespace KMHServerAddon.Features.Media
         internal static int ActiveConnections => _limiter.Total;
         internal static int ActiveFor(string ip) => _limiter.PerIp(ip ?? "");
 
-        // Seam for the self-test, which must be able to exhaust a small limit without opening 64 real sockets.
         internal static void ConfigureLimits(int maxTotal, int maxPerIp)
             => _limiter = new Transport.ConnectionLimiter(Math.Max(1, maxTotal), Math.Max(1, maxPerIp));
 
@@ -52,7 +54,6 @@ namespace KMHServerAddon.Features.Media
         private static bool _sharesApiPort;
 
         public static bool Running        => _sharesApiPort;
-        public static bool SharesApiPort  => _sharesApiPort;
         public static int  Port           => _sharesApiPort ? Transport.KmhApiServer.Port : 0;
 
         public static void Start()
@@ -62,7 +63,7 @@ namespace KMHServerAddon.Features.Media
             ConfigureLimits(cfg.Video.MaxConnections, cfg.Video.MaxConnectionsPerIp);
             if (!KmhVideoHelper.Available)
             {
-                ServerLog.Info($"Video server: off - {KmhVideoHelper.MissingTools()} not found. Run "
+                ServerLog.Info($"Video server: off - {KmhVideoHelper.MissingTools()} not found, so players get no Play here button. Run "
                              + "Tools/get-media-tools.ps1 (or .sh on Linux) - it ships beside the server and "
                              + "downloads them - or put the binaries in that Tools folder yourself. Everything "
                              + "else runs normally without them.");
@@ -78,16 +79,6 @@ namespace KMHServerAddon.Features.Media
             }
             _sharesApiPort = true;
             ServerLog.Info($"Video server: serving on the Colony Nexus transport port {Transport.KmhApiServer.Port} - no extra port to open.");
-        }
-
-        public static void Stop()
-        {
-            lock (Gate)
-            {
-                Sources.Clear();
-                Order.Clear();
-                _sharesApiPort = false;
-            }
         }
 
         public static string Publish(string file, string contentType)
@@ -168,11 +159,10 @@ namespace KMHServerAddon.Features.Media
                     bool first = true;
                     while (true)
                     {
-                        // A kept-open connection holds a pool thread on its read, so an idle one is dropped sooner.
-                        if (!first) net.ReadTimeout = IdleTimeoutMs;
+                        int deadline = first ? HeadDeadlineMs : IdleTimeoutMs;
                         first = false;
 
-                        string head = ReadHead(net, sniffed);
+                        string head = await ReadHeadAsync(client, net, sniffed, deadline).ConfigureAwait(false);
                         sniffed = null;   // only the first request on this socket carries the sniffed prefix
                         if (head.Length == 0) return;
                         if (!ParseRequest(head, out string method, out string path)) { Status(net, 400, "Bad Request"); return; }
@@ -187,11 +177,11 @@ namespace KMHServerAddon.Features.Media
                         {
                             bool ranged = ParseRange(HeaderValue(head, "range"), file.Length, out long from, out long to);
                             byte[] headers = Encoding.ASCII.GetBytes(ResponseHead(ranged, from, to, file.Length, src.ContentType));
-                            await net.WriteAsync(headers, 0, headers.Length).ConfigureAwait(false);
+                            if (!await WriteWithinAsync(client, net, headers, headers.Length).ConfigureAwait(false)) return;
                             if (method != "HEAD")
                             {
                                 file.Seek(from, SeekOrigin.Begin);
-                                if (!await CopyAsync(file, net, to - from + 1).ConfigureAwait(false)) return;
+                                if (!await CopyAsync(client, file, net, to - from + 1).ConfigureAwait(false)) return;
                             }
                         }
                     }
@@ -202,7 +192,7 @@ namespace KMHServerAddon.Features.Media
         }
 
         // False when the span could not be sent whole - the connection is then spent, not reusable.
-        private static async Task<bool> CopyAsync(Stream file, Stream net, long count)
+        private static async Task<bool> CopyAsync(IDisposable owner, Stream file, Stream net, long count)
         {
             var buffer = new byte[CopyBufferBytes];
             while (count > 0)
@@ -210,10 +200,31 @@ namespace KMHServerAddon.Features.Media
                 int want = (int)Math.Min(buffer.Length, count);
                 int read = await file.ReadAsync(buffer, 0, want).ConfigureAwait(false);
                 if (read <= 0) return false;
-                await net.WriteAsync(buffer, 0, read).ConfigureAwait(false);
+                if (!await WriteWithinAsync(owner, net, buffer, read).ConfigureAwait(false)) return false;
                 count -= read;
             }
             return true;
+        }
+
+        // WriteAsync ignores WriteTimeout, so a peer that stops reading would hold its slot forever.
+        internal static async Task<bool> WriteWithinAsync(IDisposable owner, Stream net, byte[] buffer, int count, int stallMs = WriteStallMs)
+        {
+            Task write = net.WriteAsync(buffer, 0, count);
+            using (var stop = new CancellationTokenSource())
+            {
+                Task late = Task.Delay(stallMs, stop.Token);
+                if (await Task.WhenAny(write, late).ConfigureAwait(false) != write) { Abandon(owner, write); return false; }
+                stop.Cancel();
+            }
+            await write.ConfigureAwait(false);
+            return true;
+        }
+
+        // Only closing the socket ends the pending I/O; its fault is observed so it is never rethrown.
+        private static void Abandon(IDisposable owner, Task pending)
+        {
+            try { owner?.Dispose(); } catch { }
+            pending.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
         }
 
         internal static bool ParseRequest(string head, out string method, out string path)
@@ -296,28 +307,30 @@ namespace KMHServerAddon.Features.Media
             net.Write(bytes, 0, bytes.Length);
         }
 
-        // prefix carries the bytes the shared listener already consumed, or the request line arrives truncated.
-        private static string ReadHead(Stream net, byte[] prefix)
+        // Byte by byte so a pipelined request survives; prefix is what the shared listener already consumed.
+        internal static async Task<string> ReadHeadAsync(IDisposable owner, Stream net, byte[] prefix, int deadlineMs)
         {
             var sb = new StringBuilder();
             if (prefix != null) foreach (byte b in prefix) sb.Append((char)b);
             var one = new byte[1];
-            while (sb.Length < HeaderLimit)
+            using (var stop = new CancellationTokenSource())
             {
-                if (net.Read(one, 0, 1) <= 0) break;
-                sb.Append((char)one[0]);
-                if (sb.Length >= 4 && sb[sb.Length - 1] == '\n' && sb[sb.Length - 3] == '\n') break;
+                Task late = Task.Delay(deadlineMs, stop.Token);
+                while (sb.Length < HeaderLimit && !HeadEnded(sb))
+                {
+                    Task<int> read = net.ReadAsync(one, 0, 1);
+                    if (await Task.WhenAny(read, late).ConfigureAwait(false) != read) { Abandon(owner, read); return ""; }
+                    if (await read.ConfigureAwait(false) <= 0) break;
+                    sb.Append((char)one[0]);
+                }
+                stop.Cancel();
             }
             return sb.ToString();
         }
 
-        private static string NewToken()
-        {
-            var bytes = new byte[16];
-            using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(bytes);
-            var sb = new StringBuilder(32);
-            foreach (byte b in bytes) sb.Append(b.ToString("x2"));
-            return sb.ToString();
-        }
+        private static bool HeadEnded(StringBuilder sb)
+            => sb.Length >= 4 && sb[sb.Length - 1] == '\n' && sb[sb.Length - 3] == '\n';
+
+        private static string NewToken() => Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
     }
 }

@@ -68,7 +68,7 @@ namespace KMHServerAddon.Features.Guilds
                     {
                         string target = file == "guilds" ? KmhDataPaths.GuildsFile : KmhDataPaths.TreasuryFile;
                         bool ok1;
-                        using (JsonFileStore.FailWritesForTest(p => p == target ? "selftest" : null))
+                        using (JsonFileStore.FailWritesForTest(p => (file == "guilds" ? p == target : KmhDataPaths.IsTreasuryStorePath(p)) ? "selftest" : null))
                             ok1 = GuildStore.WithdrawFromGuild(m, 300, out _);
                         bool liveOk = TreasuryStore.GetGuildSilver(g) == 1000 && TreasuryStore.GetPersonalSilver(m) == 0;
                         Restart();
@@ -80,6 +80,61 @@ namespace KMHServerAddon.Features.Guilds
                     }
                     finally { GuildStore.Leave(m, out _); TreasuryStore.PurgeOwnerForTest(m); Drop(o, g); }
                 });
+
+            // G-D7: a hand-edited Guilds.json can null any section; the guild must still load, build and take a member.
+            Check("Guild restart: a hand-edited guild with null sections and a null member row loads and keeps working", () =>
+            {
+                (string o, string g) = Seed(100);
+                string m = User("m");
+                try
+                {
+                    var file = Newtonsoft.Json.Linq.JObject.Parse(System.IO.File.ReadAllText(KmhDataPaths.GuildsFile));
+                    bool edited = false;
+                    foreach (Newtonsoft.Json.Linq.JToken row in file.GetValue("guilds", StringComparison.OrdinalIgnoreCase))
+                        if ((string)row["name"] == g)
+                        {
+                            foreach (string section in new[] { "perks", "settings", "relationships", "pending_invites", "invite_meta" }) row[section] = null;
+                            ((Newtonsoft.Json.Linq.JArray)row["members"]).Add(Newtonsoft.Json.Linq.JValue.CreateNull());
+                            edited = true;
+                        }
+                    System.IO.File.WriteAllText(KmhDataPaths.GuildsFile, file.ToString());
+                    Restart();
+                    GuildSnapshot built = GuildStore.BuildEnvelopeFor(o)?.Guild;
+                    bool joined = GuildStore.AddMember(m, g);
+                    bool ok = edited && built != null && built.Members.TrueForAll(x => x != null) && built.Perks != null && joined;
+                    return (ok, $"edited={edited} built={built != null} members={built?.Members.Count} perks={built?.Perks != null} joined={joined}");
+                }
+                finally { GuildStore.Leave(m, out _); Drop(o, g); }
+            });
+
+            // Every actor path starts from ActorGuildLocked: a player in no guild is told so, never judged by a rank in someone's guild.
+            Check("Guild authority: a player in no guild is refused every guild action as not in a guild, and no vault moves", () =>
+            {
+                (string o, string g) = Seed(1000);
+                string stranger = User("x");
+                try
+                {
+                    const string NotIn = "You are not in a guild.";
+                    var wrong = new List<string>();
+                    void Expect(string what, bool acted, string why) { if (acted || why != NotIn) wrong.Add($"{what}: acted={acted} ({why})"); }
+                    var hall = GuildStore.SetGuildHall(stranger, 123); Expect("hall", hall.ok, hall.reason);
+                    var noHall = GuildStore.RemoveGuildHall(stranger); Expect("remove hall", noHall.ok, noHall.reason);
+                    Expect("invite", GuildStore.Invite(stranger, User("t"), out _, out string inviteWhy, out _), inviteWhy);
+                    Expect("open join", GuildStore.SetOpenJoin(stranger, true, out string openWhy), openWhy);
+                    Expect("kick", GuildStore.Kick(stranger, o, out string kickWhy), kickWhy);
+                    Expect("perk", GuildStore.BuyPerk(stranger, Perk, out string perkWhy, out _, out _), perkWhy);
+                    // The hall rule may answer first here, so only the outcome is pinned.
+                    if (GuildStore.WithdrawFromGuild(stranger, 100, out string drawWhy)) wrong.Add($"withdraw: acted ({drawWhy})");
+                    Expect("motd", GuildStore.SetMotd(stranger, "x", out string motdWhy), motdWhy);
+                    Expect("settings", GuildStore.SaveSettings(stranger, new GuildSettingsDto(), out string setWhy), setWhy);
+                    Expect("silver", GuildStore.CanMoveGuildSilver(stranger, out string silverWhy), silverWhy);
+                    bool fed = GuildStore.FederationRank(stranger, false, out string code, out string fedWhy);
+                    Expect("federation", fed || code != "guild.none", fedWhy);
+                    bool vaultKept = TreasuryStore.GetGuildSilver(g) == 1000 && TreasuryStore.GetPersonalSilver(stranger) == 0;
+                    return (wrong.Count == 0 && vaultKept, wrong.Count == 0 ? $"vault {TreasuryStore.GetGuildSilver(g)}" : string.Join("; ", wrong));
+                }
+                finally { TreasuryStore.PurgeOwnerForTest(stranger); Drop(o, g); }
+            });
 
             int cost = GuildPerksDto.CostFor(0);
             foreach (string phase in new[] { "recorded", "charged" })

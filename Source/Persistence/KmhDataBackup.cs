@@ -24,7 +24,6 @@ namespace KMHServerAddon.Persistence
         private static Outcome _last;
         internal static Outcome LastOutcome => System.Threading.Volatile.Read(ref _last);
         private static void Note(Outcome o) => System.Threading.Volatile.Write(ref _last, o);
-        internal static void SetLastOutcomeForTest(Outcome o) => Note(o);
 
         public static bool TryCreate(string reason, out string destDir, out string error)
         {
@@ -49,6 +48,7 @@ namespace KMHServerAddon.Persistence
 
             // Hold mutations and flush every store FIRST, or the copy mixes instants into a state that never existed.
             Maintenance.KmhMaintenanceGate.Enter(Maintenance.KmhMaintenanceReason.Backup);
+            Maintenance.KmhValueOps.BeginCopy();
             try
             {
                 // Before Ready the stores are EMPTY (boot's pre-restore backup); flushing would write nothing over everything.
@@ -73,7 +73,15 @@ namespace KMHServerAddon.Persistence
                 }
                 return CopyLocked(source, reason, out destDir, out error);
             }
-            finally { Maintenance.KmhMaintenanceGate.Release(); }
+            finally { Maintenance.KmhValueOps.EndCopy(); Maintenance.KmhMaintenanceGate.Release(); }
+        }
+
+        private static IEnumerable<string> TreasuryRecordFiles()
+        {
+            foreach (string p in new[] { KmhDataPaths.TreasuryMetaFile, KmhDataPaths.TreasuryJournalFile, KmhDataPaths.TreasuryFile })
+                if (File.Exists(p)) yield return p;
+            if (Directory.Exists(KmhDataPaths.TreasuryVaultDir))
+                foreach (string p in Directory.GetFiles(KmhDataPaths.TreasuryVaultDir)) yield return p;
         }
 
         private static bool CopyLocked(string source, string reason, out string destDir, out string error)
@@ -95,19 +103,36 @@ namespace KMHServerAddon.Persistence
                 long total = 0;
                 int  count = 0;
                 StringBuilder manifest = new StringBuilder();
-                foreach (string file in sourceFiles)
+                void CopyOne(string file)
                 {
                     string rel = GetRelative(source, file);
                     string to  = Path.Combine(dest, rel);
                     Directory.CreateDirectory(Path.GetDirectoryName(to));
-                    File.Copy(file, to, overwrite: true);
+                    // Length from the handle the copy reads: a store replacing the file meanwhile (Linux allows it) left a
+                    // live size that never matched the copy, and the backup failed verification for good.
+                    long len;
+                    using (var src = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    using (var dst = new FileStream(to, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        len = src.Length;
+                        src.CopyTo(dst);
+                    }
                     // A copy takes the folder's access list, not the key's own.
                     if (Features.Global.KmhServerKey.IsKeyFile(to)) Features.Global.KmhServerKey.Restrict(to);
-                    long len = SafeLen(file);
                     total += len; count++;
                     // Hashed from the COPY, so a read error during it surfaces as a mismatch at restore.
                     manifest.AppendLine($"{rel}\t{len}\t{Sha256(to)}");
                 }
+                foreach (string file in sourceFiles)
+                    if (!KmhDataPaths.IsTreasuryStorePath(file)) CopyOne(file);
+                // Vault files under the lock as one point in time; blobs never change once written, so they follow outside it.
+                Features.Treasury.TreasuryStore.WithStoreLock(() =>
+                {
+                    foreach (string file in TreasuryRecordFiles()) if (KeepInBackup(source, file)) CopyOne(file);
+                });
+                if (Directory.Exists(KmhDataPaths.TreasuryBlobDir))
+                    foreach (string file in Directory.GetFiles(KmhDataPaths.TreasuryBlobDir, "*", SearchOption.AllDirectories))
+                        if (KeepInBackup(source, file)) CopyOne(file);
 
                 string header =
                     $"KMH-Data backup\nutc: {DateTime.UtcNow:o}\nreason: {reason}\n" +
@@ -124,7 +149,11 @@ namespace KMHServerAddon.Persistence
 
                 // Not only at boot: the anti-cheat backs up on player action, so copies accrue between restarts.
                 int retention = Maintenance.MaintenanceConfig.Current.BackupRetention;
-                int pruned = Prune(retention);
+                // Pinned through its own prune: with the clock behind older names it sorts oldest and was deleted at once.
+                int pruned;
+                Pin(Path.GetFileName(dest));
+                try { pruned = Prune(retention); }
+                finally { Unpin(Path.GetFileName(dest)); }
                 if (pruned > 0)
                     Diagnostics.ServerLog.Verbose($"Backups: pruned {pruned} old backup(s) to the retention of {retention}.");
 
@@ -172,18 +201,36 @@ namespace KMHServerAddon.Persistence
         // Player-triggered, so kept in its own bucket: a flood must never push out boot, manual or pre-restore points.
         internal const string AutoResetReason = "pre-auto-economy-reset";
 
-        internal static bool IsPlayerTriggered(string backupName)
-            => !string.IsNullOrEmpty(backupName)
-            && backupName.IndexOf("-" + AutoResetReason, StringComparison.OrdinalIgnoreCase) >= 0;
+        internal static bool IsPlayerTriggered(string backupName) => ReasonIs(ReasonOf(backupName), AutoResetReason);
 
         // The timer's own copies, a bucket of their own for the same reason as the player-triggered ones.
         internal const string ScheduledReason = "scheduled";
 
-        internal static bool IsScheduled(string backupName)
-            => !string.IsNullOrEmpty(backupName)
-            && backupName.IndexOf("-" + ScheduledReason, StringComparison.OrdinalIgnoreCase) >= 0;
+        internal static bool IsScheduled(string backupName) => ReasonIs(ReasonOf(backupName), ScheduledReason);
 
-        private static int BucketOf(string name) => IsPlayerTriggered(name) ? 1 : IsScheduled(name) ? 2 : 0;
+        // Boot and manual copies each prune only their own kind, or a crash loop or repeated `kmh backup` pushes
+        // the pre-reset and pre-wipe restore points out.
+        internal const string BootReason = "boot", ManualReason = "manual";
+
+        // Matched from the start of the reason, so admin text saying "scheduled" cannot move a manual copy.
+        private static readonly System.Text.RegularExpressions.Regex Stamp
+            = new System.Text.RegularExpressions.Regex(@"^\d{8}(-\d{6})?-", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+        internal static string ReasonOf(string backupName)
+        {
+            if (string.IsNullOrEmpty(backupName)) return "";
+            System.Text.RegularExpressions.Match m = Stamp.Match(backupName);
+            return m.Success ? backupName.Substring(m.Length) : backupName;
+        }
+
+        private static bool ReasonIs(string reason, string kind)
+            => string.Equals(reason, kind, StringComparison.OrdinalIgnoreCase) || reason.StartsWith(kind + "-", StringComparison.OrdinalIgnoreCase);
+
+        internal static int BucketOf(string name)
+        {
+            string r = ReasonOf(name);
+            return ReasonIs(r, AutoResetReason) ? 1 : ReasonIs(r, ScheduledReason) ? 2 : ReasonIs(r, BootReason) ? 3 : ReasonIs(r, ManualReason) ? 4 : 0;
+        }
 
         // Names start with a timestamp, so name order is chronological; each bucket keeps its newest `keep` (<= 0 keeps all).
         internal static List<string> PruneCandidates(IEnumerable<string> names, int keep)
@@ -191,7 +238,7 @@ namespace KMHServerAddon.Persistence
             var doomed = new List<string>();
             if (keep <= 0) return doomed;
             List<string> all = names.ToList();
-            foreach (int bucket in new[] { 0, 1, 2 })
+            foreach (int bucket in new[] { 0, 1, 2, 3, 4 })
                 foreach (string name in all.Where(n => BucketOf(n) == bucket)
                                             .OrderByDescending(n => n, StringComparer.Ordinal).Skip(keep))
                     if (!IsPinned(name)) doomed.Add(name);
@@ -203,7 +250,10 @@ namespace KMHServerAddon.Persistence
         {
             if (Maintenance.MaintenanceConfig.Current.BackupEveryHours <= 0) return;
             if (JsonFileStore.DamageReported(out string why)) { ServerLog.Warn($"Scheduled backup skipped - KMH-Data is damaged ({why})."); return; }
-            Maintenance.KmhDataFlush.FlushAll();
+            // A reset's own moves are not counted, so a copy now would catch it half done; the next tick takes it.
+            if (Maintenance.KmhSeasonReset.Running || Features.Economy.KmhEconomyReset.InProgress)
+            { ServerLog.Info("Scheduled backup skipped - a reset is running."); return; }
+            // TryCreate flushes every store under the maintenance gate; a second pass first only wrote everything twice.
             if (TryCreate(ScheduledReason, out string dir, out string err)) ServerLog.Diag($"Scheduled backup: {Path.GetFileName(dir)}");
             else ServerLog.Warn($"Scheduled backup failed: {err}");
         }
@@ -260,6 +310,8 @@ namespace KMHServerAddon.Persistence
                     .OrderByDescending(Path.GetFileName, StringComparer.Ordinal).FirstOrDefault();
             }
 
+            // A backup's own folder name only: ".." or a path would reach the server folder or anywhere on the disk.
+            if (s == "." || s == ".." || s.IndexOfAny(new[] { '/', '\\', ':' }) >= 0) return null;
             string exact = Path.Combine(root, s);
             return Directory.Exists(exact) ? exact : null;
         }
@@ -341,6 +393,8 @@ namespace KMHServerAddon.Persistence
                         Directory.CreateDirectory(Path.GetDirectoryName(to));
                         File.Copy(live, to, overwrite: true);
                     }
+                    // The dispute record is append-only: what was written after this backup stays, beside the rolled-back value.
+                    foreach (string records in new[] { KmhDataPaths.LedgerDir, KmhHistory.Dir }) KeepRecords(records, dataRoot, staging);
                     // Lands with the swap: a boot finding it knows the restore took effect and may still owe the generation bump.
                     File.WriteAllText(Path.Combine(staging, RestoredMarkerName), Path.GetFileName(src));
 
@@ -360,7 +414,9 @@ namespace KMHServerAddon.Persistence
 
                     ServerLog.Warn($"KMH-Data RESTORED from '{Path.GetFileName(src)}'" +
                                    (safetyBackup != null ? $" (previous data saved as '{safetyBackup}')" : "") +
-                                   " - the live bans and economy freezes were kept.");
+                                   " - the live bans, economy freezes, ledger and history were kept.");
+                    TransactionLedger.Record("_server", "restore", "restore", 0, "",
+                        $"KMH-Data restored from '{Path.GetFileName(src)}': ledger lines written after that backup record moves this restore undid");
                     Extensibility.KmhEventBus.Instance.RaiseRestoreApplied(new KMH.Sdk.Server.Events.RestoreAppliedEvent
                     {
                         BackupName = Path.GetFileName(src), SafetyBackup = safetyBackup ?? "",
@@ -373,7 +429,11 @@ namespace KMHServerAddon.Persistence
                     // The old data is the only authority left, so put it back; judged by content, as the log sink can
                     // recreate KMH-Data between the two moves.
                     bool back = !Directory.Exists(previous) || HoldsData(dataRoot) || MergeInto(previous, dataRoot);
-                    if (!back) ServerLog.Error($"Restore: could not put all of the previous KMH-Data back - what is left is in '{previous}'.");
+                    if (!back)
+                    {
+                        KeepPrevious(previous);
+                        ServerLog.Error($"Restore: could not put all of the previous KMH-Data back - what is left is in '{previous}'.");
+                    }
                     // The archive and logs were carried into staging for the swap, and no backup holds them.
                     if (CarryBack(staging, dataRoot)) SafeDeleteDir(staging);
                     if (back) SafeDeleteDir(previous);
@@ -384,6 +444,16 @@ namespace KMHServerAddon.Persistence
         }
 
         internal const string RestoredMarkerName = ".kmh-restored-from";
+
+        // What a merge-back could not move is the only copy of that data: marked, so a later start that finds KMH-Data
+        // holding data does not delete it as a leftover, and reported, so the server is not run on the partial set.
+        internal const string KeepMarkerName = ".kmh-keep-partial-merge";
+
+        private static void KeepPrevious(string previous)
+        {
+            try { File.WriteAllText(Path.Combine(previous, KeepMarkerName), "partial merge-back " + DateTime.UtcNow.ToString("o")); } catch { }
+            JsonFileStore.NoteStoreDamage(previous, "a restore could not move all of the live data back - what is left is the only copy; move it into KMH-Data by hand");
+        }
         internal static Action<string> AfterSourcePinnedForTest;
 
         // Decided by folder contents, never by KMH-Data existing: the log sink and EnsureFolder recreate it first, and
@@ -401,8 +471,11 @@ namespace KMHServerAddon.Persistence
                     // Died between the two moves: .previous is the live data and KMH-Data only this boot's scaffolding.
                     keepPrevious = !MergeInto(previous, dataRoot);
                     if (keepPrevious)
+                    {
+                        KeepPrevious(previous);
                         ServerLog.Error($"Restore: an interrupted restore left the live data in '{previous}' and not all of it " +
                                         "could be moved back - stop the server and move what is left into KMH-Data by hand.");
+                    }
                     else
                         ServerLog.Warn("Restore: a previous restore was interrupted mid-swap - the data from before it " +
                                        "has been put back. Nothing was mixed; run the restore again if you still want it.");
@@ -412,7 +485,7 @@ namespace KMHServerAddon.Persistence
                 if (keepStaging)
                     ServerLog.Error($"Restore: '{staging}' still holds logs or snapshots that could not be moved back into KMH-Data - it was kept.");
                 else SafeDeleteDir(staging);
-                if (!keepPrevious) SafeDeleteDir(previous);
+                if (!keepPrevious && !File.Exists(Path.Combine(previous, KeepMarkerName))) SafeDeleteDir(previous);
 
                 string landed = Path.Combine(dataRoot, RestoredMarkerName);
                 if (string.IsNullOrEmpty(RestoredThisBoot) && File.Exists(landed))
@@ -426,18 +499,45 @@ namespace KMHServerAddon.Persistence
             catch (Exception ex) { ServerLog.Error($"Restore: could not finish an interrupted restore: {ex.Message}"); }
         }
 
-        // Anything beyond what a boot creates before this runs: the folder scaffolding, the Debug log and the write probe.
+        // Only known data files count, so a pre-boot writer (RwtPreflight's config backup, default configs) never
+        // passes for data and gets .previous deleted.
         internal static bool HoldsData(string dataRoot)
         {
             if (!Directory.Exists(dataRoot)) return false;
-            foreach (string f in Directory.EnumerateFiles(dataRoot, "*", SearchOption.AllDirectories))
-            {
-                if (SurvivesRestore(dataRoot, f)) continue;
-                if (Path.GetFileName(f).StartsWith(".kmh-selftest", StringComparison.OrdinalIgnoreCase)) continue;
-                return true;
-            }
-            return false;
+            string live = KmhDataPaths.Folder;
+            foreach (string evidence in DataEvidence())
+                if (File.Exists(Path.Combine(dataRoot, Path.GetRelativePath(live, evidence)))) return true;
+            string vaults = Path.Combine(dataRoot, Path.GetRelativePath(live, KmhDataPaths.TreasuryVaultDir));
+            try { return Directory.Exists(vaults) && Directory.EnumerateFiles(vaults).Any(); }
+            catch { return true; }
         }
+
+        private static IEnumerable<string> DataEvidence()
+        {
+            yield return KmhDataPaths.MetaFile;
+            yield return KmhDataPaths.TreasuryFile;
+            yield return Path.Combine(KmhDataPaths.Folder, RestoredMarkerName);
+            foreach (KmhDataPaths.DataFile f in KmhDataPaths.KnownDataFiles)
+                if (!f.Label.StartsWith("Config/", StringComparison.Ordinal)) yield return f.Path;
+        }
+
+        // Live wins: an append-only file only grows. A backup copy the live one does not begin with holds lines the live one
+        // lost, so it is kept beside it rather than dropped.
+        internal static void KeepRecords(string liveDir, string dataRoot, string staging)
+        {
+            if (!Directory.Exists(liveDir)) return;
+            foreach (string live in Directory.GetFiles(liveDir, "*", SearchOption.AllDirectories))
+            {
+                string to = Path.Combine(staging, GetRelative(dataRoot, live));
+                Directory.CreateDirectory(Path.GetDirectoryName(to));
+                if (File.Exists(to) && !BeginsWith(File.ReadAllBytes(live), File.ReadAllBytes(to)))
+                    File.Copy(to, to + ".from-backup", overwrite: true);
+                File.Copy(live, to, overwrite: true);
+            }
+        }
+
+        private static bool BeginsWith(byte[] whole, byte[] start)
+            => start.Length <= whole.Length && whole.AsSpan(0, start.Length).SequenceEqual(start);
 
         // Moves everything under src into dst, src's copy winning a clash; true when nothing was left behind.
         private static bool MergeInto(string src, string dst)
@@ -520,6 +620,13 @@ namespace KMHServerAddon.Persistence
                 if (problems.Count >= 8) break;   // enough to act on; the rest would just scroll
             }
 
+            // An empty or cut-off manifest (a crash before it reached the disk) vouches for nothing.
+            int declared = -1;
+            foreach (string line in lines)
+                if (line.StartsWith("files: ", StringComparison.Ordinal) && int.TryParse(line.Substring(7).Trim(), out int n)) { declared = n; break; }
+            if (problems.Count == 0 && (checkedFiles == 0 || (declared >= 0 && checkedFiles != declared)))
+                problems.Add(checkedFiles == 0 ? "the manifest lists no files" : $"the manifest lists {checkedFiles} of the {declared} file(s) it declares");
+
             if (problems.Count > 0)
             {
                 error = $"'{Path.GetFileName(backupDir)}' does not match its manifest and was NOT restored: "
@@ -534,14 +641,8 @@ namespace KMHServerAddon.Persistence
         {
             try
             {
-                using (var sha = System.Security.Cryptography.SHA256.Create())
                 using (FileStream fs = File.OpenRead(path))
-                {
-                    byte[] hash = sha.ComputeHash(fs);
-                    var sb = new StringBuilder(hash.Length * 2);
-                    foreach (byte b in hash) sb.Append(b.ToString("x2"));
-                    return sb.ToString();
-                }
+                    return Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(fs));
             }
             catch { return ""; }
         }
@@ -601,18 +702,54 @@ namespace KMHServerAddon.Persistence
                 foreach (string dir in Directory.GetDirectories(KmhDataPaths.BackupRoot).Where(IsBackupDir)
                              .OrderByDescending(Path.GetFileName, StringComparer.Ordinal))
                 {
-                    long bytes = 0; int files = 0;
-                    try
-                    {
-                        foreach (string f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
-                        { bytes += SafeLen(f); files++; }
-                    }
-                    catch { }
+                    (long bytes, int files) = SizeOf(dir);
                     result.Add(new BackupInfo(Path.GetFileName(dir), bytes, files));
+                }
+                lock (_sizes)
+                {
+                    var listed = new HashSet<string>(result.Select(b => b.Name), StringComparer.Ordinal);
+                    foreach (string gone in _sizes.Keys.Where(k => !listed.Contains(k)).ToList()) _sizes.Remove(gone);
                 }
             }
             catch (Exception ex) { ServerLog.Warn($"Backup list failed: {ex.Message}"); }
             return result;
+        }
+
+        // The status file lists every backup each minute; a finished one is never written again, so it is measured once.
+        // Keyed on the folder's own time and entry count too: the time moves when an entry comes or goes, but only per clock tick.
+        private static readonly Dictionary<string, (DateTime Stamp, int Entries, long Bytes, int Files)> _sizes
+            = new Dictionary<string, (DateTime, int, long, int)>(StringComparer.Ordinal);
+
+        private static (long Bytes, int Files) SizeOf(string dir)
+        {
+            string name = Path.GetFileName(dir);
+            DateTime stamp = DateTime.MinValue;
+            int entries = -1;
+            bool finished = false;
+            try
+            {
+                stamp = Directory.GetLastWriteTimeUtc(dir);
+                entries = Directory.GetFileSystemEntries(dir).Length;
+                finished = File.Exists(Path.Combine(dir, ManifestName)) || File.Exists(Path.Combine(dir, LegacyManifestName));
+            }
+            catch { finished = false; }
+            lock (_sizes)
+                if (finished && _sizes.TryGetValue(name, out var kept) && kept.Stamp == stamp && kept.Entries == entries)
+                    return (kept.Bytes, kept.Files);
+
+            long bytes = 0; int files = 0;
+            try
+            {
+                foreach (string f in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+                { bytes += SafeLen(f); files++; }
+            }
+            catch { finished = false; }
+            lock (_sizes)
+            {
+                if (finished) _sizes[name] = (stamp, entries, bytes, files);
+                else _sizes.Remove(name);
+            }
+            return (bytes, files);
         }
 
         // A name KMH-Data cannot also use: a live file called manifest.txt overwrites a manifest of that name, and the

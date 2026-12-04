@@ -36,7 +36,7 @@ namespace KMHServerAddon.AdminCommands
             yield return new Entry { Area = "quests",      ConfigType = typeof(Features.Quests.QuestsConfig),
                                      Reload = Features.Quests.QuestsConfig.Reload };
             yield return new Entry { Area = "reputation",  ConfigType = typeof(Features.Reputation.ReputationConfig),
-                                     Reload = Features.Reputation.ReputationConfig.Reload };
+                                     Reload = () => { Features.Reputation.ReputationConfig.Reload(); Features.Reputation.ReputationStore.Reprice(); } };
             yield return new Entry
             {
                 Area = "chat", ConfigType = typeof(Features.Chat.ChatConfig),

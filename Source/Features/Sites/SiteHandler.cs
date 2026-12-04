@@ -153,10 +153,12 @@ namespace KMHServerAddon.Features.Sites
         private static void OnJoin(ServerClient client, KmhEnvelope env)
         {
             string user = client?.GetData<UserFile>()?.Username;
-            var (ok, reason, changed) = SiteStore.JoinWorker(user, env?.GetInt("tile", -1) ?? -1, env?.GetInt("base_skill_level", 0) ?? 0,
-                env?.GetString("pawn_name") ?? "", env?.GetInt("pawn_load_id", -1) ?? -1,
-                env?.GetBool("present", true) ?? true);
-            if (!ok) { Reply(client, false, $"Join failed: {reason}"); return; }
+            int tile = env?.GetInt("tile", -1) ?? -1, pawn = env?.GetInt("pawn_load_id", -1) ?? -1;
+            bool onRoll = SiteStore.HasWorkerRow(user, tile, pawn);
+            var (ok, reason, changed) = SiteStore.JoinWorker(user, tile, env?.GetInt("base_skill_level", 0) ?? 0,
+                env?.GetString("pawn_name") ?? "", pawn, env?.GetBool("present", true) ?? true);
+            // An older client re-sends a blocked row every few seconds; its row already says why, so only a new join or reason is told.
+            if (!ok) { if (!onRoll || changed) Reply(client, false, $"Join failed: {reason}"); if (changed) BroadcastSnapshot(); return; }
             // Periodic no-change re-validations stay silent - no toast, no broadcast (would be per-worker spam).
             if (!changed) return;
             Reply(client, true, reason);
@@ -178,9 +180,9 @@ namespace KMHServerAddon.Features.Sites
             string user = client?.GetData<UserFile>()?.Username;
             var (ok, reason) = SiteStore.SetDestination(user, env?.GetInt("tile", -1) ?? -1,
                                                         env?.GetString("destination", "") ?? "",
-                                                        env?.GetString("scope", "") ?? "");
+                                                        env?.GetString("scope", "") ?? "", out bool changed);
             Reply(client, ok, ok ? reason : $"Failed: {reason}");
-            if (ok) BroadcastSnapshot();
+            if (ok && changed) BroadcastSnapshot();
         }
 
         private static void OnCancel(ServerClient client, KmhEnvelope env)
@@ -202,18 +204,21 @@ namespace KMHServerAddon.Features.Sites
         internal static void BroadcastSnapshot()
         {
             if (SubProtocol.KmhBroadcastBatch.Defer(KmhProtocol.Kind.SiteSnapshot, BroadcastSnapshotNow)) return;
-            BroadcastSnapshotNow();
+            _pacer.Request();
         }
+
+        // Paced because each one rebuilds every player's board.
+        internal const int BroadcastGapMs = 1000;
+        private static readonly KmhPacer _pacer = new KmhPacer(BroadcastGapMs, BroadcastSnapshotNow, "Sites");
+        internal static int BroadcastsForTest;
 
         private static void BroadcastSnapshotNow()
-            => KmhRouter.BroadcastToVerified(KmhProtocol.Kind.SiteSnapshot, u => SiteStore.BuildSnapshotFor(u));
-
-        private static void SendTreasuryTo(ServerClient client)
         {
-            string user = client?.GetData<UserFile>()?.Username;
-            if (string.IsNullOrEmpty(user)) return;
-            KmhRouter.SendTo(client, KmhProtocol.Kind.TreasurySnapshot, Treasury.TreasuryStore.GetSnapshotFor(user));
+            System.Threading.Interlocked.Increment(ref BroadcastsForTest);
+            KmhRouter.BroadcastToVerified(KmhProtocol.Kind.SiteSnapshot, SiteStore.BoardsForBroadcast());
         }
+
+        private static void SendTreasuryTo(ServerClient client) => Treasury.TreasuryHandler.SendSnapshotTo(client);
 
         private static void Reply(ServerClient client, bool ok, string text)
             => KmhRouter.Notify(client, ok ? "positive" : "negative", text);

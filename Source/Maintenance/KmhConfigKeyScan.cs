@@ -19,9 +19,17 @@ namespace KMHServerAddon.Maintenance
                 if (!File.Exists(path)) continue;
                 JObject o;
                 try { o = JObject.Parse(File.ReadAllText(path)); } catch { continue; }   // unreadable is the validator's finding
-                Walk(o, sample.GetType(), "", name, found, 0);
+                ScanFile(o, name, sample.GetType(), found);
             }
             return found;
+        }
+
+        // Moves first, as the loader does: a legacy key it still honours is not a typo.
+        internal static void ScanFile(JObject o, string name, Type type, List<(string File, string Key)> found)
+        {
+            IReadOnlyList<(string From, string To)> moves = KmhConfigMigration.MovesFor(name);
+            if (moves != null) Persistence.JsonFileStore.ApplyMoves(o, moves);
+            Walk(o, type, "", name, found, 0);
         }
 
         internal static void Walk(JObject o, Type type, string prefix, string file, List<(string File, string Key)> found, int depth)

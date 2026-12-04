@@ -32,10 +32,18 @@ namespace KMHServerAddon.Features.Sites
             // Above the 500 floor on purpose: at the floor every amount costs the same, so a misprice would still match.
             const float qValue = 500f;
             const int   qAmount = 10;
-            // Pinned as the owner would, so the rest exercises the real pricing path rather than the refusal above.
+            // Pinned as the owner would, so the rest exercises the real pricing path; the prior pin comes back after.
+            (long priorValue, bool priorPinned) = ItemLabels.ItemLabelCache.ValueInfo("Steel");
             ItemLabels.ItemLabelCache.OwnerSetValue("Steel", (long)qValue);
+            try
+            {
             Dto.SiteBuildQuote q = SiteStore.QuoteBuild("_selftest", "Steel", qAmount, qValue, SiteArchetypes.Quarry, -1);
             r.Add(("Sites: a trusted value lets the quote price", q.Ok, q.Reason ?? ""));
+
+            bool workerPriced = SiteStore.WorkerListingPrice("Steel") == (int)qValue && SiteStore.WorkerListingPrice(unknown) == 1
+                             && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Sites.SiteStore", "RunRewardCycle").Contains("WorkerListingPrice");
+            r.Add(("Sites: a worker's auto-listed share is priced at the item's trusted worth, not the owner's price",
+                   workerPriced, $"steel={SiteStore.WorkerListingPrice("Steel")} unpriced={SiteStore.WorkerListingPrice(unknown)}"));
             if (q.Ok)
             {
                 int charged = SiteStore.BuildCost("_selftest", q.MarketValuePerUnit, q.Amount, q.CostMultiplier);
@@ -52,7 +60,14 @@ namespace KMHServerAddon.Features.Sites
                 Dto.SiteBuildQuote lowball = SiteStore.QuoteBuild("_selftest", "Steel", qAmount, 1f, SiteArchetypes.Quarry, -1);
                 r.Add(("Sites: an under-reported client value does not cheapen the quote",
                        lowball.Ok && lowball.Cost == q.Cost, $"honest={q.Cost} lowball={lowball.Cost}"));
+
+                Purchase(r, qValue, qAmount);
             }
+            }
+            finally { ItemLabels.ItemLabelCache.OwnerSetValue("Steel", priorPinned ? priorValue : 0); }
+            r.Add(("Sites: the pricing checks leave the owner's Steel pin as they found it",
+                   ItemLabels.ItemLabelCache.ValueInfo("Steel") == (priorPinned ? priorValue : ItemLabels.ItemLabelCache.ValueInfo("Steel").value, priorPinned),
+                   $"pinned={ItemLabels.ItemLabelCache.ValueInfo("Steel").pinned} (was {priorPinned})"));
 
             Dto.SiteBuildQuote bad = SiteStore.QuoteBuild("_selftest", "Steel", 0, 2f, SiteArchetypes.Quarry, -1);
             r.Add(("Sites: a zero-amount quote is refused, not priced",
@@ -68,6 +83,46 @@ namespace KMHServerAddon.Features.Sites
                    $"{echo.ItemDefName}/{echo.Amount}/'{echo.Archetype}'"));
 
             return r;
+        }
+
+        // The purchase itself: a built site stores the server's plan (trusted value, clamped tax, the preset's work skill),
+        // never the request, charges the quoted price, and a player at the cap is refused before anything is charged.
+        // Farmland on Steel, with archetype gating off, so the preset skill (Plants) differs from the classified one (Mining).
+        private static void Purchase(List<(string, bool, string)> r, float value, int amount)
+        {
+            string builder = "_selftest_b" + System.Guid.NewGuid().ToString("N").Substring(0, 8);
+            int tile = 860000 + new System.Random().Next(0, 9000);
+            SitesConfig cfg = SitesConfig.Current;
+            bool wasArch = cfg.Archetypes.Enabled, wasCustom = cfg.AllowCustomSites;
+            int wasCap = cfg.Limits.PerPlayer, wasCooldown = cfg.Limits.BuildCooldownMinutes;
+            var phases = new List<string>();
+            try
+            {
+                cfg.Archetypes.Enabled = false; cfg.AllowCustomSites = true; cfg.Limits.PerPlayer = 1; cfg.Limits.BuildCooldownMinutes = 0;
+                if (!Treasury.TreasuryStore.DepositSilver(builder, 100_000, "selftest seed")) { r.Add(("Sites: a build stores the server's plan", false, "seed")); return; }
+                Dto.SiteBuildQuote quote = SiteStore.QuoteBuild(builder, "Steel", amount, 1f, SiteArchetypes.Farmland, tile);
+                long before = Treasury.TreasuryStore.GetPersonalSilver(builder);
+                var built = SiteStore.Build(builder, tile, "Steel", amount, 1f, Dto.SiteEntry.AccessPublic, 90, Dto.SiteEntry.DestTreasury, 3, SiteArchetypes.Farmland);
+                long paid = before - Treasury.TreasuryStore.GetPersonalSilver(builder);
+                Dto.SiteEntry s = SiteStore.SiteForTest(tile);
+                string preset = SiteArchetypes.DefaultSkillFor(SiteArchetypes.Farmland);
+                bool stored = built.ok && s != null && s.MarketValuePerUnit == value && s.OwnerTaxPercent == 50 && s.RelevantSkillDef == preset
+                           && preset != SiteOutputRules.SkillByName("Steel") && quote.Ok && paid == quote.Cost;
+                r.Add(("Sites: a build stores the server's plan and charges the quoted price", stored,
+                       $"built={built.ok} ({built.reason}) value={s?.MarketValuePerUnit} tax={s?.OwnerTaxPercent} skill={s?.RelevantSkillDef} paid={paid} quote={quote.Cost}"));
+
+                SiteStore.AtPurchasePhaseForTest = ph => phases.Add(ph);
+                var capped = SiteStore.Build(builder, tile + 1, "Steel", amount, 1f, Dto.SiteEntry.AccessPublic, 0, Dto.SiteEntry.DestTreasury, 3, SiteArchetypes.Farmland);
+                r.Add(("Sites: a build past the player's cap is refused before anything is charged", !capped.ok && !phases.Contains("charged"),
+                       $"built={capped.ok} ({capped.reason}) phases=[{string.Join(",", phases)}]"));
+            }
+            finally
+            {
+                SiteStore.AtPurchasePhaseForTest = null;
+                cfg.Archetypes.Enabled = wasArch; cfg.AllowCustomSites = wasCustom; cfg.Limits.PerPlayer = wasCap; cfg.Limits.BuildCooldownMinutes = wasCooldown;
+                SiteStore.RemoveSiteForTest(tile); SiteStore.RemoveSiteForTest(tile + 1); SiteStore.SaveToDisk();
+                Treasury.TreasuryStore.PurgeOwnerForTest(builder);
+            }
         }
     }
 }

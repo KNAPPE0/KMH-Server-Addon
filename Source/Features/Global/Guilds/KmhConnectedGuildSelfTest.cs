@@ -176,7 +176,63 @@ namespace KMHServerAddon.Features.Global.Guilds
             Restore(r);
             Outage(r);
             AuditRegressions(r);
+            RefreshRequests(r);
             return r;
+        }
+
+        private static void RefreshRequests(List<(string, bool, string)> r)
+        {
+            using (Bench b = new Bench("poll", 0))
+            {
+                b.Link();
+                ConnectedGuildHandler.ForgetRefreshesForTest();
+                var c = new ServerClient(null, null, createListener: false);
+                c.GetData<UserFile>(new UserFile { Username = b.Owner });
+                int pushes = 0, asked = 0;
+                var gate = new TaskCompletionSource<bool>();
+                var hadOut = SubProtocol.KmhRouter.OutboundForTest;
+                var hadSend = ConnectedTreasuryService.SenderForTest;
+                SubProtocol.KmhRouter.OutboundForTest = (cl, kind, data) =>
+                {
+                    if (kind == SubProtocol.KmhProtocol.Kind.GuildConnectedSnapshot) Interlocked.Increment(ref pushes);
+                };
+                ConnectedTreasuryService.SenderForTest = async (path, body, ct) =>
+                {
+                    Interlocked.Increment(ref asked);
+                    await gate.Task.ConfigureAwait(false);
+                    return await b.Global.Send(path, body, ct).ConfigureAwait(false);
+                };
+                bool Until(Func<bool> done)
+                {
+                    for (int i = 0; i < 400 && !done(); i++) Thread.Sleep(5);
+                    return done();
+                }
+                try
+                {
+                    SubProtocol.KmhEnvelope ask = SubProtocol.KmhEnvelope.ParseForTest(new { });
+                    bool returned = Task.Run(() => ConnectedGuildHandler.RequestForTest(c, ask)).Wait(2000);
+                    bool reached = Until(() => Volatile.Read(ref asked) >= 1);
+                    for (int i = 0; i < 20; i++) ConnectedGuildHandler.RequestForTest(c, ask);
+                    Thread.Sleep(50);
+                    int burst = Volatile.Read(ref asked), cached = Volatile.Read(ref pushes);
+                    gate.TrySetResult(true);
+                    bool followed = Until(() => Volatile.Read(ref pushes) == cached + 1);
+
+                    long later = DateTime.UtcNow.Ticks + ConnectedGuildHandler.RefreshSpacing.Ticks + TimeSpan.TicksPerSecond;
+                    bool dueAgain = ConnectedGuildHandler.RefreshDue(b.Global.LinkId, later);
+                    bool onceOnly = !ConnectedGuildHandler.RefreshDue(b.Global.LinkId, later);
+                    r.Add(("guild refresh: a burst of requests costs one call to Global, answers from the cache, and pushes the fresh view",
+                           returned && reached && burst == 1 && cached == 21 && followed && dueAgain && onceOnly,
+                           $"returned={returned} reached={reached} calls={burst} cached={cached} followed={followed} dueAgain={dueAgain} onceOnly={onceOnly}"));
+                }
+                finally
+                {
+                    gate.TrySetResult(true);
+                    SubProtocol.KmhRouter.OutboundForTest = hadOut;
+                    ConnectedTreasuryService.SenderForTest = hadSend;
+                    ConnectedGuildHandler.ForgetRefreshesForTest();
+                }
+            }
         }
 
         // A refused guild deposit must refund, and a same-name re-created guild must not inherit the link.
@@ -277,6 +333,25 @@ namespace KMHServerAddon.Features.Global.Guilds
                 bool ok = !first.Ok && !first.Pending && second.Ok && b.Vault == 100;
                 r.Add(("guild withdraw: a refused reserve ends the operation, so the guild can move silver again",
                        ok, $"first={first.Code}/{first.Pending} second={second.Ok}/{second.Code} vault={b.Vault}"));
+            }
+
+            using (Bench b = new Bench("ref3", 1000))
+            {
+                b.Link();
+                string officer = b.Member("off", GuildMemberDto.RankOfficer);
+                b.AllowRank(GuildMemberDto.RankOfficer, 300);
+                b.Global.Unreachable = true;
+                ConnectedGuildService.DepositAsync(officer, 300, Ct).GetAwaiter().GetResult();
+                // Taken the day before: refunding it must give back that day's cap, never today's.
+                ConnectedOp op = ConnectedTreasuryStore.Find(b.Only.Id);
+                op.CreatedUtcTicks = DateTime.UtcNow.AddDays(-1).Ticks;
+                b.Global.Unreachable = false;
+                b.Global.RefuseValueWith = "KMH-TRS-964";
+                ConnectedTreasuryService.ReconcileAsync(Ct).GetAwaiter().GetResult();
+                bool refunded = b.Vault == 1000 && b.Only?.Phase == ConnectedOpPhase.Cancelled;
+                bool capHeld = !GuildStore.WithdrawFromGuild(officer, 300, out string why);
+                r.Add(("guild deposit: a refund gives back the cap of the day the escrow was taken, not today's",
+                       refunded && capHeld, $"refunded={refunded} vault={b.Vault} today's cap still used={capHeld} ({why})"));
             }
         }
 
@@ -584,12 +659,47 @@ namespace KMHServerAddon.Features.Global.Guilds
             {
                 b.Link();
                 ConnectedOp ghost = ConnectedTreasuryStore.OpenGuild(b.Owner, "link-1", b.Guild,
-                                                                      ConnectedOpKind.Deposit, 100);
+                                                                      ConnectedOpKind.Deposit, 100, out _);
+                ConnectedOp second = ConnectedTreasuryStore.OpenGuild(b.Owner, "link-1", b.Guild,
+                                                                       ConnectedOpKind.Deposit, 50, out bool inflight);
+                r.Add(("guild ops: a second operation on a link with one open is refused as in flight, atomically",
+                       second == null && inflight, $"second={second?.Id ?? "none"} inflight={inflight}"));
+                ConnectedTreasuryStore.ReleaseWork(ghost.Id);
                 ConnectedTreasuryService.ReconcileAsync(Ct).GetAwaiter().GetResult();
                 r.Add(("guild deposit: an operation whose escrow never happened is cancelled, never credited",
                        ConnectedTreasuryStore.Find(ghost.Id).Phase == ConnectedOpPhase.Cancelled
                        && b.Global.Deposits == 0 && b.Vault == 500,
                        $"phase={ConnectedTreasuryStore.Find(ghost.Id)?.Phase} sent={b.Global.Deposits}"));
+            }
+
+            using (Bench b = new Bench("dep7", 500))
+            {
+                b.Link();
+                // The escrow lands, then the guild's own record cannot be written, so the silver goes straight back.
+                ConnectedResult res;
+                using (Persistence.JsonFileStore.FailWritesForTest(p => p == Persistence.KmhDataPaths.GuildsFile ? "selftest" : null))
+                    res = ConnectedGuildService.DepositAsync(b.Owner, 100, Ct).GetAwaiter().GetResult();
+                string opId = b.Only?.Id;
+                // A crash before the Cancelled write: found still Opening, with the take's own marker in the vault.
+                ConnectedTreasuryStore.Advance(opId, ConnectedOpPhase.Opening);
+                ConnectedTreasuryService.ReconcileAsync(Ct).GetAwaiter().GetResult();
+                r.Add(("guild deposit: an escrow handed straight back is never sent to Global after a crash",
+                       !res.Ok && b.Vault == 500 && b.Global.Deposits == 0 && b.Only?.Phase == ConnectedOpPhase.Cancelled,
+                       $"ok={res.Ok} vault={b.Vault} sent={b.Global.Deposits} phase={b.Only?.Phase} - SILVER DUPLICATED IF SENT"));
+            }
+
+            using (Bench b = new Bench("dep8", 500))
+            {
+                b.Link();
+                b.Global.Unreachable = true;
+                ConnectedGuildService.DepositAsync(b.Owner, 100, Ct).GetAwaiter().GetResult();
+                bool refused = !GuildStore.Leave(b.Owner, out string why) && GuildStore.GuildExists(b.Guild);
+                b.Global.Unreachable = false;
+                ConnectedTreasuryService.ReconcileAsync(Ct).GetAwaiter().GetResult();
+                bool settled = b.Only?.Phase == ConnectedOpPhase.Credited;
+                bool left = settled && GuildStore.Leave(b.Owner, out _) && !GuildStore.GuildExists(b.Guild);
+                r.Add(("guild disband: the last member cannot leave while a connected operation is open, and can once it settles",
+                       refused && left, $"refused={refused} ({why}); settled={settled}; then left={left}"));
             }
 
             using (Bench b = new Bench("dep6", 500))
@@ -640,6 +750,77 @@ namespace KMHServerAddon.Features.Global.Guilds
                 r.Add(("guild withdrawal: replaying the delivery step credits the vault once, never twice",
                        after == 300 && b.Vault == 300 && b.Only.Phase == ConnectedOpPhase.Settled,
                        $"vault={b.Vault} phase={b.Only?.Phase}"));
+            }
+
+            using (Bench b = new Bench("wd3b", 0))
+            {
+                b.Link();
+                // Cut off between the Delivering write and the credit (a crash, or a vault write that failed).
+                ConnectedOp op = ConnectedTreasuryStore.OpenGuild(b.Owner, "link-1", b.Guild, ConnectedOpKind.Withdraw, 300, out _);
+                ConnectedTreasuryStore.Advance(op.Id, ConnectedOpPhase.Reserved, reservationId: "res-cut");
+                ConnectedTreasuryStore.Advance(op.Id, ConnectedOpPhase.Delivering, deliveryId: op.Id);
+                ConnectedTreasuryStore.ReleaseWork(op.Id);
+                ConnectedTreasuryService.ReconcileAsync(Ct).GetAwaiter().GetResult();
+                ConnectedTreasuryService.ReconcileAsync(Ct).GetAwaiter().GetResult();
+                r.Add(("guild withdrawal: a credit cut off after the Delivering write is made on resume, once, and settles",
+                       b.Vault == 300 && b.Only.Phase == ConnectedOpPhase.Settled,
+                       $"vault={b.Vault} phase={b.Only?.Phase} - HOLD STUCK AT GLOBAL"));
+            }
+
+            using (Bench b = new Bench("wd3c", 0))
+            {
+                b.Link();
+                ConnectedOp op = ConnectedTreasuryStore.OpenGuild(b.Owner, "link-1", b.Guild, ConnectedOpKind.Withdraw, 300, out _);
+                ConnectedTreasuryStore.Advance(op.Id, ConnectedOpPhase.Reserved, reservationId: "res-gone");
+                ConnectedTreasuryStore.Advance(op.Id, ConnectedOpPhase.Delivering, deliveryId: op.Id);
+                GuildStore.CreditFromFederation(b.Guild, 300, b.Owner, op.Id);
+                ConnectedTreasuryStore.ReleaseWork(op.Id);
+                // A guild an older build let disband mid-delivery: its vault, and the marker proving the credit, went with it.
+                ConnectedTreasuryStore.Advance(op.Id, ConnectedOpPhase.Settled);
+                GuildStore.Leave(b.Owner, out _);
+                ConnectedTreasuryStore.Advance(op.Id, ConnectedOpPhase.Delivering);
+                ConnectedTreasuryService.ReconcileAsync(Ct).GetAwaiter().GetResult();
+                ConnectedOp after = ConnectedTreasuryStore.Find(op.Id);
+                r.Add(("guild withdrawal: a delivery whose guild is gone stays open for an admin, never released as undelivered",
+                       after?.Phase == ConnectedOpPhase.Delivering && b.Global.Acks == 0,
+                       $"phase={after?.Phase} acks={b.Global.Acks} guildLives={GuildStore.GuildExists(b.Guild)}"));
+            }
+
+            using (Bench b = new Bench("lnk1", 0))
+            {
+                FederatedGuildLink first = b.Link();
+                string provedBy = first?.ProvedBy;
+                int generation = GlobalConfig.Current.SigningGeneration;
+                FederatedGuildLink reissued, reproved;
+                using (Persistence.JsonFileStore.FailWritesForTest(
+                           p => p == Persistence.KmhDataPaths.FederatedGuildsFile ? "injected: disk full" : null))
+                {
+                    reissued = FederatedGuildStore.Remember("link-2", b.Global.GuildId, b.Guild, "someone-else", generation);
+                    reproved = FederatedGuildStore.Remember(first?.LinkId, b.Global.GuildId, b.Guild, "someone-else", generation + 1);
+                }
+                Persistence.JsonFileStore.ClearFailureStateForTest();
+                FederatedGuildLink now = FederatedGuildStore.ForGuild(b.Guild);
+                bool ok = first != null && reissued == null && reproved == null && FederatedGuildStore.ById("link-2") == null
+                          && now?.LinkId == first.LinkId && now.ProvedBy == provedBy && now.SigningGeneration == generation;
+                r.Add(("guild links: a link change that cannot be written leaves the old link whole in memory, as on disk", ok,
+                       $"reissued={reissued?.LinkId} reproved={reproved?.LinkId} now={now?.LinkId}/{now?.ProvedBy}/{now?.SigningGeneration}"));
+            }
+
+            using (Bench b = new Bench("lnk3", 0))
+            {
+                FederatedGuildLink stale = FederatedGuildStore.Remember(b.Global.LinkId, b.Global.GuildId, b.Guild, "officer-global-id",
+                                                                        GlobalConfig.Current.SigningGeneration - 1);
+                r.Add(("guild links: a proof signed under a generation a key change replaced is kept but must be proved again",
+                       stale?.State == FederatedLinkState.ReproofRequired && !stale.MayMoveValue, $"state={stale?.State}"));
+            }
+
+            using (Bench b = new Bench("lnk2", 300))
+            {
+                b.Link();
+                FederatedGuildStore.SetState("link-1", FederatedLinkState.Left, FederatedLinkDetail.LeftBy(b.Owner));
+                ConnectedResult res = ConnectedGuildService.DepositAsync(b.Owner, 100, Ct).GetAwaiter().GetResult();
+                r.Add(("guild links: a link that left is answered as ended, not as needing a re-proof that cannot help",
+                       !res.Ok && res.Code == "guild.revoked" && b.Vault == 300, $"code={res.Code} vault={b.Vault}"));
             }
 
             using (Bench b = new Bench("wd4", 0))

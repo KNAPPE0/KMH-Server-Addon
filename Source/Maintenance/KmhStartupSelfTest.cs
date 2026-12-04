@@ -10,11 +10,7 @@ namespace KMHServerAddon.Maintenance
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             Check("Readiness: player value moves are refused until the stores are loaded", () =>
             {
@@ -116,18 +112,14 @@ namespace KMHServerAddon.Maintenance
 
             Check("Workers: repeated start leaves one scheduler, and stop drains before the flush", () =>
             {
-                int before = KmhScheduler.Describe().Count;
-                KmhScheduler.Start();
-                KmhScheduler.Start();   // a second Start must not run a second loop over the same jobs
-                int after = KmhScheduler.Describe().Count;
-
-                bool drained = KmhScheduler.StopAndDrain(TimeSpan.FromSeconds(5));
-                bool idle = !KmhScheduler.IsBusy;
-                KmhScheduler.UnparkForTest();
-                bool sameJobs = after == before;
-                bool ok = sameJobs && drained && idle;
-                return (ok, ok ? $"{after} job(s) registered once; the scheduler drained before shutdown flushes"
-                              : $"jobsBefore={before}, jobsAfter={after}, drained={drained}, idle={idle}");
+                // A private loop: the real scheduler is never started from a test.
+                KmhScheduler.Loop loop = KmhScheduler.NewLoopForTest(TimeSpan.FromMilliseconds(20));
+                bool first = loop.Start();
+                bool second = loop.Start();   // a second Start must not run a second loop over the same jobs
+                bool drained = loop.StopAndDrain(TimeSpan.FromSeconds(5), park: true);
+                bool parkedRefuses = !loop.Start();
+                bool ok = first && !second && drained && !loop.IsBusy && parkedRefuses;
+                return (ok, $"first start={first}, second start ran another loop={second}, drained={drained}, parked loop refuses a start={parkedRefuses}");
             });
 
             return r;

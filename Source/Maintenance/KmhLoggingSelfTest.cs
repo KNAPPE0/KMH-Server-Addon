@@ -13,11 +13,8 @@ namespace KMHServerAddon.Maintenance
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            using IDisposable secretsScope = KmhRedact.SecretsScopeForTest();
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             Check("Log sink: a flood is bounded and reports what it dropped", () =>
             {
@@ -111,6 +108,25 @@ namespace KMHServerAddon.Maintenance
                 finally { KmhLogSink.ResetForTest(); }
             });
 
+            Check("Log once: a warning keyed once is written once, and another key still gets its own", () =>
+            {
+                KmhLogSink.ResetForTest();
+                KmhLogSink.Start();
+                try
+                {
+                    string key = "once-" + Guid.NewGuid().ToString("N").Substring(0, 6), other = "also-" + Guid.NewGuid().ToString("N").Substring(0, 6);
+                    for (int i = 0; i < 3; i++) ServerLog.WarnOnce(key, $"probe {key}");
+                    ServerLog.WarnOnce(other, $"probe {other}");
+                    KmhLogSink.FlushForTest();
+                    string text = File.ReadAllText(KmhLogSink.CurrentFile);
+                    int times = (text.Length - text.Replace($"probe {key}", "").Length) / $"probe {key}".Length;
+                    bool otherSaid = text.Contains($"probe {other}");
+                    bool ok = times == 1 && otherSaid;
+                    return (ok, $"keyed line written {times} time(s) (want 1); other key written={otherSaid}");
+                }
+                finally { KmhLogSink.ResetForTest(); }
+            });
+
             Check("Log throttle: a repeating line is written once, then summarised with a count", () =>
             {
                 KmhLogThrottle.ResetForTest();
@@ -140,28 +156,13 @@ namespace KMHServerAddon.Maintenance
                 // An ordinary Unicode name must survive untouched - sanitising must not mangle real players.
                 string unicode = "Ünïcödé-玩家-🎮";
                 bool kept = KmhLogText.OneLine(unicode, 400) == unicode;
-                bool ok = flattened && kept;
+                // The quick path for clean text must still catch C1 controls, a dangling half pair and an overlong line.
+                bool c1 = !KmhLogText.OneLine("next\u0085line", 400).Contains("\u0085");
+                bool halfPair = KmhLogText.OneLine("name\ud83c", 400) == "name…";
+                bool capped = KmhLogText.OneLine(new string('a', 50), 40) == new string('a', 40) + "…";
+                bool ok = flattened && kept && c1 && halfPair && capped;
                 return (ok, ok ? "control characters neutralised, ordinary Unicode preserved"
-                              : $"flattened={flattened}, unicodePreserved={kept} ({KmhLogText.OneLine(unicode, 400)})");
-            });
-
-            Check("Log text: byte caps count bytes, and never split a codepoint", () =>
-            {
-                string ascii = new string('a', 100);
-                bool asciiFits = KmhLogText.TrimToUtf8Bytes(ascii, 100) == ascii;
-                bool asciiCut  = KmhLogText.Utf8Bytes(KmhLogText.TrimToUtf8Bytes(ascii, 40)) == 40;
-
-                // Four bytes per emoji: a char-count cap would let ten of these through a ten-byte budget.
-                string emoji = string.Concat(System.Linq.Enumerable.Repeat("🎮", 10));
-                string cut = KmhLogText.TrimToUtf8Bytes(emoji, 10);
-                int bytes = KmhLogText.Utf8Bytes(cut);
-                bool withinCap = bytes <= 10;
-                bool wholeCodepoints = Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(cut)) == cut
-                                    && (cut.Length == 0 || !char.IsHighSurrogate(cut[cut.Length - 1]));
-                bool ok = asciiFits && asciiCut && withinCap && wholeCodepoints && bytes == 8;
-                return (ok, ok ? "byte budgets respected for ASCII and multi-byte alike, no split pairs"
-                              : $"asciiFits={asciiFits}, asciiCut={asciiCut}, bytes={bytes} (cap 10, expected 8), " +
-                                $"wholeCodepoints={wholeCodepoints}");
+                              : $"flattened={flattened}, unicodePreserved={kept} ({KmhLogText.OneLine(unicode, 400)}), c1={c1}, halfPair={halfPair}, capped={capped}");
             });
 
             Check("Remote debug: a reconnect gets a fresh budget instead of the last session's", () =>
@@ -187,6 +188,19 @@ namespace KMHServerAddon.Maintenance
                 return (ok, ok ? "each connection carries its own file and its own budget"
                               : $"firstTracked={aHas}, secondStartedFresh={bFreshBefore}, " +
                                 $"separateBudgets={separate} (a={aBytes}, b={bBytes})");
+            });
+
+            Check("Remote debug: a session id cannot add a line of its own to the file's header", () =>
+            {
+                string user = "selftest_dbghdr_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                ServerClient c = FakeSession(user);
+                if (c == null) return (false, "could not build a probe session");
+                KmhClientDebugLog.AppendForTest(c, user, new List<string> { "real line" }, "s1\n# forged header line", 1);
+                string[] files = Directory.Exists(KmhDataPaths.DebugDir) ? Directory.GetFiles(KmhDataPaths.DebugDir, user + "_*.txt") : new string[0];
+                string text = files.Length == 1 ? File.ReadAllText(files[0]) : "";
+                foreach (string f in files) try { File.Delete(f); } catch { }
+                bool forged = text.Contains("\n# forged");
+                return (files.Length == 1 && !forged, $"files={files.Length} forgedLine={forged}");
             });
 
             // An unrequested upload must write nothing, or each reconnect brings a fresh 10 MB allowance to fill the disk.
@@ -271,6 +285,28 @@ namespace KMHServerAddon.Maintenance
                                   : $"secretRemoved={gone}, keysKnown={keysKnown}, ordinaryKept={ordinary}");
                 }
                 finally { KmhRedact.ClearSecrets(); }
+            });
+
+            Check("Logging: a player repeating an owner-only settings write or restart is logged once, not every time", () =>
+            {
+                string user = "selftest_cfgspam_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                ServerClient c = FakeSession(user);
+                long from = KmhConsoleTail.NewestSequence;
+                var apply = SubProtocol.KmhEnvelope.ParseForTest(new { area = "Economy", edits = new Dictionary<string, string>() });
+                var restart = SubProtocol.KmhEnvelope.ParseForTest(new { });
+                var hadOut = SubProtocol.KmhRouter.OutboundForTest;
+                try
+                {
+                    SubProtocol.KmhRouter.OutboundForTest = (to, kind, data) => { };
+                    for (int i = 0; i < 5; i++)
+                    {
+                        Features.Admin.ConfigEditorHandler.OnApply(c, apply);
+                        Features.Admin.ConfigEditorHandler.OnRestart(c, restart);
+                    }
+                }
+                finally { SubProtocol.KmhRouter.OutboundForTest = hadOut; }
+                int lines = KmhConsoleTail.Since(from, 600).FindAll(l => l.Text.Contains(user) && l.Text.Contains("refused")).Count;
+                return (lines == 1, $"lines naming the sender={lines}");
             });
 
             return r;

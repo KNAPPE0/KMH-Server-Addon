@@ -30,9 +30,10 @@ namespace KMHServerAddon.Features.Global
 
         public static void Start()
         {
-            // Started first: a pending identity change may be what lets the rest run.
-            KmhIdentityChange.Start();
             GlobalConfig cfg = GlobalConfig.Current;
+            // Started first: a pending identity change may be what lets the rest run. Not after 'kmh global disable',
+            // unless Global was already asked about it (its key must not be lost).
+            if (KmhIdentityChange.ShouldRunAtBoot(cfg)) KmhIdentityChange.Start();
             BackendMode = false;
             if (!cfg.Enabled)
             {
@@ -160,8 +161,14 @@ namespace KMHServerAddon.Features.Global
         // The loop task is kept after a stop, so a restart waits for it and shutdown can.
         public static void Stop()
         {
-            KmhGlobalSetupCompleter.Stop();
             KmhIdentityChange.Stop();
+            StopHeartbeat();
+        }
+
+        // A revocation stops only this: the rebind that lifts it is picked up by the identity-change poll.
+        internal static void StopHeartbeat()
+        {
+            KmhGlobalSetupCompleter.Stop();
             KmhGlobalBackend.StopRegistration();
             lock (_gate)
             {
@@ -188,10 +195,10 @@ namespace KMHServerAddon.Features.Global
                 ServerId     = KmhServerIdentity.Id,
                 IssuedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
                 Nonce        = Guid.NewGuid().ToString("N"),
-                Name         = KmhServerIdentity.Name ?? "",
+                Name         = ListingLimits.Cut(KmhServerIdentity.Name, ListingLimits.Name) is string n && n.Length > 0 ? n : KmhServerIdentity.FallbackName,
                 Description  = cfg.Listing.Description ?? "",
-                Region       = cfg.Listing.ResolvedRegion,
-                Languages    = cfg.Listing.Languages ?? new string[0],
+                Region       = ListingLimits.Cut(cfg.Listing.ResolvedRegion, ListingLimits.Region),
+                Languages    = ListingLimits.LanguagesFor(cfg.Listing.Languages),
                 Tags         = ServerTags.Normalize(cfg.Listing.Tags),
                 // Global refuses the whole push over one link that is not https, so such a link is left off instead.
                 DiscordUrl   = ListingLimits.IsHttpsUrl(cfg.Listing.DiscordUrl) ? cfg.Listing.DiscordUrl ?? "" : "",
@@ -200,10 +207,16 @@ namespace KMHServerAddon.Features.Global
             };
         }
 
+        // Global answers 403 only for auth, revocation or a ban, which can clear; only a content refusal stops retries.
+        internal static bool MetadataRefusalIsFinal(int status) => status == 400 || status == 413 || status == 422;
+
         // Tracks the last published content so an owner's change goes out now, not at the next restart.
         private static string _publishedMetadata;
         internal static bool MetadataDue() => BuildMetadata(GlobalConfig.Current).ContentKey() != _publishedMetadata;
         internal static string PublishedMetadataForTest { get => _publishedMetadata; set => _publishedMetadata = value; }
+
+        // The listing outlives a loop restart, so one published earlier in this process still counts.
+        internal static bool DetailsMayPush(bool publishedThisLoop) => publishedThisLoop || _publishedMetadata != null;
         internal static string CurrentMetadataKeyForTest() => BuildMetadata(GlobalConfig.Current).ContentKey();
 
         private static async Task<bool> PushMetadataAsync(KmhGlobalClient client, CancellationToken ct)
@@ -220,6 +233,13 @@ namespace KMHServerAddon.Features.Global
             {
                 // A moderation refusal is final until the owner changes something, so it is not retried.
                 if (ReportModerationRefusal("listing", r)) { _publishedMetadata = key; return true; }
+                if (MetadataRefusalIsFinal(r.Status))
+                {
+                    _publishedMetadata = key;
+                    string field = r.Args != null && r.Args.TryGetValue("field", out string f) ? f : "a field";
+                    ServerLog.Warn($"Global: listing not updated: Global refused {field} ({r.ErrorCode}). Check it in KMH-Data/Config/Global.json.");
+                    return true;
+                }
                 ServerLog.Verbose($"Global: metadata push refused ({r.ErrorCode}).");
                 return false;
             }
@@ -227,7 +247,8 @@ namespace KMHServerAddon.Features.Global
             if (ReportHeld("listing", r)) return true;
 
             long revision = (long?)r.Body?["metadata_revision"] ?? 0;
-            if (revision > cfg.LastMetadataRevision) { cfg.LastMetadataRevision = revision; cfg.SaveState(); }
+            GlobalConfig live = GlobalConfig.Current;
+            if (revision > live.LastMetadataRevision) { live.LastMetadataRevision = revision; live.SaveState(); }
             ServerLog.Info($"Global: listing details published (revision {revision}).");
             return true;
         }
@@ -276,7 +297,8 @@ namespace KMHServerAddon.Features.Global
                 return;
             }
             if (r.Status == 404 || r.Status == 405 || ReportModerationRefusal("listing details", r)) { _publishedDetails = key; return; }
-            if (r.Status == 400)
+            // The same content refusals as metadata: retrying the same 413/422 every beat changes nothing.
+            if (MetadataRefusalIsFinal(r.Status))
             {
                 _publishedDetails = key;
                 string field = r.Args != null && r.Args.TryGetValue("field", out string f) ? f : "a field";
@@ -286,7 +308,6 @@ namespace KMHServerAddon.Features.Global
             ServerLog.Verbose($"Global: listing details push refused ({r.ErrorCode}); retrying later.");
         }
 
-        internal static void ForgetPublishedDetailsForTest() => _publishedDetails = null;
 
         // Sent only when the revision moves: republishing every beat would be the browser's largest traffic source.
         private static long _refusedProfileRevision = -1;
@@ -450,7 +471,6 @@ namespace KMHServerAddon.Features.Global
             return string.IsNullOrEmpty(board) ? page : page + "/" + Uri.EscapeDataString(board);
         }
 
-        internal static void ForgetPublishedBoardsForTest() { _publishedBoards = null; _boardsSentAt = default; _boardsPage = ""; }
 
         // The loop starts before RWT reads its configs; a first beat then would publish no port and no player cap.
         private static async Task WaitForRwtConfigAsync(CancellationToken ct)
@@ -526,7 +546,7 @@ namespace KMHServerAddon.Features.Global
                     catch (Exception ex) { ServerLog.Verbose($"Global: listing push failed: {ex.Message}"); }
                 }
 
-                if (listingPublished)
+                if (DetailsMayPush(listingPublished))
                 {
                     try { await PushListingDetailsAsync(client, ct).ConfigureAwait(false); }
                     catch (OperationCanceledException) { return; }
@@ -652,10 +672,12 @@ namespace KMHServerAddon.Features.Global
         internal static void SetBackendModeForTest(bool on) => BackendMode = on;
 
         // Written after Global accepted it, so a crash mid-send never advances the number past what was agreed.
-        private static void Persist(GlobalConfig cfg, long acceptedSequence)
+        private static void Persist(GlobalConfig captured, long acceptedSequence)
         {
             try
             {
+                // Re-read: a reload during the call may have swapped in an instance this one must not replace.
+                GlobalConfig cfg = GlobalConfig.Current ?? captured;
                 if (cfg.LastSequence >= acceptedSequence) return;
                 cfg.LastSequence = acceptedSequence;
                 cfg.SaveState();

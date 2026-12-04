@@ -207,6 +207,14 @@ namespace KMHServerAddon.Features.Global.Guilds
 
         public static List<FederatedGuildLink> All() { lock (_lock) return new List<FederatedGuildLink>(_links); }
 
+        // A row of an earlier guild with this name is still being left; adopting it would hand on its authority.
+        public static bool BelongsToEarlierGuild(string linkId, string incarnation)
+        {
+            FederatedGuildLink l = ById(linkId);
+            return l != null && !string.IsNullOrEmpty(l.Incarnation) && !string.IsNullOrEmpty(incarnation)
+                && !string.Equals(l.Incarnation, incarnation, StringComparison.Ordinal);
+        }
+
         // Null when unwritten, so the caller refuses rather than act on a link that would vanish on restart.
         public static FederatedGuildLink Remember(string linkId, string guildId, string localGuild, string provedBy,
                                                   int generation, string incarnation = null)
@@ -217,7 +225,9 @@ namespace KMHServerAddon.Features.Global.Guilds
             string inc = incarnation ?? Features.Guilds.GuildStore.IncarnationOf(localGuild) ?? "";
             FederatedGuildLink link = null;
             bool added = false;
-            string wasState = null, wasDetail = null;
+            // Everything this call changes, so a refused write leaves memory as it was rather than a step ahead of disk.
+            var removed = new List<FederatedGuildLink>();
+            (string, string, string, string, int, string, string, string, long) was = default;
             lock (_lock)
             {
                 foreach (FederatedGuildLink l in _links)
@@ -228,13 +238,25 @@ namespace KMHServerAddon.Features.Global.Guilds
                     // A new link id for a federated name means Global re-issued it; the old row would shadow it forever.
                     for (int i = _links.Count - 1; i >= 0; i--)
                         if (string.Equals(_links[i].LocalGuild, localGuild, StringComparison.OrdinalIgnoreCase))
+                        {
+                            removed.Add(_links[i]);
                             _links.RemoveAt(i);
+                        }
 
                     link = new FederatedGuildLink { LinkId = linkId, CreatedUtcTicks = DateTime.UtcNow.Ticks };
                     _links.Add(link);
                     added = true;
                 }
-                else { wasState = link.State; wasDetail = link.Detail; }
+                else
+                {
+                    if (!string.IsNullOrEmpty(link.Incarnation) && !string.IsNullOrEmpty(inc) && !string.Equals(link.Incarnation, inc, StringComparison.Ordinal))
+                    {
+                        Diagnostics.ServerLog.Warn($"Federated guilds: refused to hand '{localGuild}'s earlier link {linkId} to the guild re-created under that name.");
+                        return null;
+                    }
+                    was = (link.GuildId, link.LocalGuild, link.Incarnation, link.ProvedBy, link.SigningGeneration,
+                           link.DataSetId, link.State, link.Detail, link.ProvedUtcTicks);
+                }
 
                 link.GuildId = guildId;
                 link.LocalGuild = localGuild;
@@ -242,8 +264,10 @@ namespace KMHServerAddon.Features.Global.Guilds
                 link.ProvedBy = provedBy ?? "";
                 link.SigningGeneration = generation;
                 link.DataSetId = KmhServerIdentity.Id ?? "";
-                link.State = FederatedLinkState.Active;
-                link.Detail = "";
+                // A key change landing while the proof was in flight already swept the links; this one must be proved again.
+                bool current = generation == GlobalConfig.Current.SigningGeneration;
+                link.State = current ? FederatedLinkState.Active : FederatedLinkState.ReproofRequired;
+                link.Detail = current ? "" : FederatedLinkDetail.GenerationChanged;
                 link.ProvedUtcTicks = DateTime.UtcNow.Ticks;
             }
 
@@ -251,8 +275,9 @@ namespace KMHServerAddon.Features.Global.Guilds
 
             lock (_lock)
             {
-                if (added) _links.Remove(link);
-                else { link.State = wasState; link.Detail = wasDetail; }
+                if (added) { _links.Remove(link); _links.AddRange(removed); }
+                else (link.GuildId, link.LocalGuild, link.Incarnation, link.ProvedBy, link.SigningGeneration,
+                      link.DataSetId, link.State, link.Detail, link.ProvedUtcTicks) = was;
             }
             Diagnostics.ServerLog.Error(
                 $"Federated guilds: refusing a link for '{localGuild}' that could not be written down.");

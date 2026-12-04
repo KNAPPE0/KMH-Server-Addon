@@ -28,6 +28,9 @@
             // An op-id request reached a terminal decision, so the client stops treating it as outstanding.
             public const string OpResult     = "kmh.op.result";               // server -> client
 
+            // Payload { kind, h }: the reply to a request is the copy of that kind the client named in "have".
+            public const string Unchanged    = "kmh.unchanged";               // server -> client
+
             // Carries no amounts: the client's save-state proof of a delivery discharges value, never creates it.
             public const string DeliveryAck  = "kmh.delivery.ack";            // client -> server
 
@@ -117,6 +120,9 @@
             public const string LinkedAccountsSnapshot  = "kmh.linked_accounts.snapshot"; // server -> client
             public const string LinkRequest             = "kmh.link.request";             // client -> server (mint a Discord link code)
             public const string LinkCode                = "kmh.link.code";                // server -> client (the minted code + ttl)
+            public const string DiscordGlobalOffer      = "kmh.discord.global_offer";     // server -> client (use the verified Discord here?)
+            public const string DiscordGlobalConsent    = "kmh.discord.global_consent";   // client -> server (accept)
+            public const string DiscordGlobalConsentResult = "kmh.discord.global_consent_result"; // server -> client (accept, ok)
 
             public const string ReputationRequest      = "kmh.reputation.request";      // client -> server
             public const string ReputationSnapshot     = "kmh.reputation.snapshot";     // server -> client

@@ -3,6 +3,512 @@
 All notable changes to the KMH: Colony Nexus Server Addon. Versions follow the KMH build number shared with the
 KMH: Colony Nexus client.
 
+## v1.4.0
+
+A feature, performance and reliability update for v1.3.1 (build rel-293, the same build as the v1.4.0 client). Every v1.3.1 client still connects: the
+wire protocol stays at v3, so players update the Colony Nexus mod at their own pace. An older client is asked by letter
+to update and is never refused for it, and a v1.4.0 client plays on a v1.3.1.2 server. Configs are kept and new
+settings are added with their defaults. The treasury moves to one file per vault on the first start, and going back to
+v1.3.1.x afterwards needs an export first (see "Read before you update").
+
+The notes are grouped: what to read before updating, what is new, what is faster, what was changed or fixed, and
+what was fixed after the first release candidate.
+
+### Read before you update
+
+- **Supported RimWorld Together builds.** RimWorld 1.7: RWT 26.11.21.1, its server re-release "26.11.21.1 (1)",
+  26.11.2.1 and 26.10.20.1. RimWorld 1.6: RWT 26.10.15.1. The add-on still loads its own build for the older RWT
+  generations from 26.5.24.1 on and still refuses anything older. Players' RWT must be the same release as the
+  server's. Mixed versions were played on 26.11.21.1 in both directions (a v1.3.1.2 client on a v1.4.0 server and
+  a v1.4.0 client on a v1.3.1.2 server), and a v1.3.1.2 client on a v1.4.0 server on 26.11.21.1 (1): joining,
+  deposits, withdrawals, purchases, guilds and rejoining.
+- **RimWorld Together "26.11.21.1 (1)" needs v1.4.0.** That build looks a player's and a site's guild up by a new
+  hash field and reads nothing from the name field older builds wrote, so every existing RWT guild member would play
+  guildless. On its first start the add-on now gives each player and site in an RWT guild the guild's hash, keeping
+  the name (an older RWT reads it until RWT (1) saves that file again) and a copy of the original file in `KMH-Data/RwtLegacyFiles`. A file it
+  cannot update stops the start. Other RWT builds are left as they are. Never run v1.3.1.2 or older on that build.
+- **The treasury moves to one file per vault.** On the first start the add-on writes each vault of
+  `KMH-Data/Treasury/Treasury.json` to its own file in `Treasury/Vaults`, each piece of saved gear once in
+  `Treasury/Blobs`, and fees and hand-overs to `Treasury/TreasuryMeta.json`. It reads everything back and compares
+  it with the original, then renames the original `Treasury.json.v1-<time>.migrated` and keeps it as a backup; the
+  log says "N vault(s) now live in one file each". If the check fails, `Treasury.json` stays untouched,
+  `KMH-Data/DAMAGED.txt` says why, nothing in the treasury is saved (so value moves fail) until it is fixed, and the
+  next start tries again. Scripts that read `Treasury.json` must read `Treasury/Vaults` instead. SETUP.txt,
+  "Treasury storage", describes every file.
+- **Going back to v1.3.1.x needs an export first.** A short note now sits where `Treasury.json` was. v1.3.1.1 and
+  v1.3.1.2 read only that file; they cannot read the note, so they refuse every value move instead of trading on an
+  empty treasury. `kmh maintenance on`, then `kmh treasury-store export-legacy`, writes the single file they read;
+  after running an older build, `kmh treasury-store import-legacy confirm` adopts what it did. SETUP.txt, "Going
+  back to v1.3.1.1 or v1.3.1.2", has the steps. Go back only on RWT 26.11.21.1, never on "26.11.21.1 (1)".
+- **An in-place update replaces every file the release ships**, not only Colony Nexus's own: Discord.Net is now
+  3.20.2 (with the new Discord.Net.Dave.dll) and brings newer dependencies, among them
+  Microsoft.Extensions.DependencyInjection.Abstractions 10.0. A Discord coordinator (now Discord.Net 3.20.2 and
+  Newtonsoft.Json 13.0.4) is rebuilt from this release.
+- **A damaged `Bans.json` or `EconomyGuard.json` now stops player value moves** until it is restored from a backup.
+  Older builds loaded defaults and silently dropped every ban, freeze and deposit allowance. Run `kmh doctor` before
+  updating and fix either file it reports.
+- **Every player gets a fourth game speed.** Until now only RimWorld Together admins in development mode had it. On
+  by default; `FourthSpeed=false` in `Config/Features.json` turns it off (see "New in this release").
+- **New settings, and config schema 8.** `ClaimTimeoutHours` in `Config/Quests.json` (72 by default, 0 turns it off;
+  a claim made before the update gets its full window from the first start), `FourthSpeed` in `Config/Features.json`
+  (on), and `LegacyCodeLinking` (on) and `Roles.TrustGuildAdministrators` in `Config/Discord/DiscordConfig.json`. The
+  first start adds them to existing files. The config schema moves from 7 to 8: the first start takes and checks a
+  `premigration-config-v7` backup, and the migration's one step decides, once, whether Discord Administrators are
+  moderators. An install that ran an older build keeps them as moderators (`true`), as before; a new install starts
+  with `false`. A start that cannot take that backup migrates nothing and refuses player value moves until it can.
+- **Linux stops save.** SIGTERM and SIGINT now run the full shutdown save, in the server and in its launcher, and a
+  second signal waits for that save. A `kmh save` ExecStop is no longer needed (it does no harm). The launcher now
+  waits up to 60 seconds (was 25) for the server to finish, so a container or unit stop timeout below about 60
+  seconds can cut the save short.
+- `KMH-Data/Icons` is no longer created or read and can be deleted, with the `UseBundledIcons` line in
+  `Config/Discord/DiscordConfig.json`, which `kmh doctor` lists as unknown until it goes.
+- Several log and reply texts changed: the handshake line, Config Enforcement refusals, parse errors, Discord
+  serializer warnings, the `/kmh link` replies and the `kmh backup` reply. Scripts that match them need updating.
+
+### New in this release
+
+- **A fourth game speed for every player.** RimWorld offers its fourth speed only in development mode, which RimWorld
+  Together keeps to admins. A player with the v1.4.0 client now gets a fourth button beside the time controls, and key
+  4, on any server that allows it: `FourthSpeed` in `Config/Features.json`, on by default. `kmh reload features`
+  applies a change live; a game running at fourth speed when it is switched off drops back to third, and `status.json`
+  lists it among the disabled features. The server keeps time by the clock, never by a player's game, so site
+  production, worker XP, rewards, world events, global quests, standings and cooldowns do not speed up with it.
+  RimWorld Together's synchronous sessions keep their own speed rules. Clients learn about the switch from a new
+  `fourth_speed` capability, so a v1.3.1.x server shows no fourth button.
+- **Discord is linked once, on the player's Colony Nexus account, and each server asks.** A player links Discord on
+  their Account page through Discord's own sign-in and confirms it in the browser and in game. When they join, their
+  join ticket says only whether a Discord is linked, never which one, and is bound to that session. A server with a
+  Discord bot then asks in game "Use Discord ... on this server?"; only after the player approves this server on Colony
+  Nexus Global does Global tell it which Discord account it is. A server without a Discord bot asks nothing and records
+  nothing, and asks on the first join after a bot is turned on; it leaves out the new `discord_links` capability, so the
+  player's Account page says this server does not use Discord. New capabilities `join-ticket-v2` and `discord_links`
+  gate the new messages, so older clients see nothing new. Works on servers known to Colony Nexus Global (set up
+  with `kmh global setup`, or the private identity Guild Federation uses) once Global's update is live.
+  `LinkedAccounts.json` moves to schema 2; the v1 file is kept beside it.
+- **One set of rules for a Discord user acting as a player:** commands, trades, buys, guild role sync and extensions
+  alike. A verified link needs a join within 7 days; acting from Discord needs Global to have confirmed the Discord
+  account within 24 hours, and trading or buying within the hour, re-checked when due and refused, not guessed, when
+  Global cannot confirm it. A link Global no longer confirms is paused, not removed, and the player is asked again on
+  their next join; a join from that player whose account no longer has Discord clears it. A ban follows the Discord
+  account: a banned player's Discord stays out of the chat bridges and cannot act or unlink.
+- **`/kmh link` codes keep working** while `LegacyCodeLinking` is on (the default); turn it off once players have
+  moved over. One Discord account maps to one account on the server whichever way it was linked, and both refusals
+  say which account holds it. The confirm prompt names the Discord @username as received and its id. Players have
+  `/kmh link status`, `/kmh link use` (ask again) and `/kmh unlink`; owners have `kmh links status [user]` and
+  `kmh links migrate --dry-run`.
+- **Discord Administrators are moderators only by choice.** `Roles.TrustGuildAdministrators` decides it. The upgrade
+  keeps an existing install as it was (`true`); a new install starts with `false`. A `DiscordConfig.json` upgraded
+  after that one-time decision, because it did not load at the time or was copied in from another server, gets
+  `false`, and the log and `kmh doctor` say so. A `DiscordConfig.json` that does not load is left as it is and decides
+  nothing.
+- **Discord setup you can check.** `kmh doctor` reports a missing token, a bot that is not connected or whose token
+  Discord rejected, a Message Content intent Discord refused, a `Bot.GuildId` the bot is not in, channel and role ids
+  that do not resolve, role names where ids belong, and whether Discord Administrators count as moderators.
+  `kmh discord test` posts one line to the Admin channel and says whether it arrived, and `kmh setup` shows the live
+  connection instead of "connected" for any token.
+- **A setup wizard.** `KMHServerAddon setup` (on Windows "Setup Colony Nexus Server.cmd", on Linux `bash setup.sh`)
+  sets up a new server: it checks the computer, installs the matching RimWorld Together server from RWT's GitHub
+  release with its checksum checked, asks the owner's questions, and writes RimWorld Together's settings before the
+  first start, so a new server is neither listed nor sending telemetry unless the owner said so. Afterwards
+  `setup check`, `configure`, `backup`, `restore`, `update --package <zip>` and `rollback` look after it, and
+  `--answers <file> --yes` runs it unattended. The release also carries `colony-nexus-setup.ps1` and
+  `colony-nexus-setup.sh`, which download the server zip, check it against a pinned checksum and start the wizard.
+  SETUP.txt, "Quick start", has the details.
+- **Colony-Nexus-Server-Setup.exe, a Windows setup program** (a release asset of its own, 316 KB, .NET Framework
+  4.7.2 from Windows itself, no administrator rights). One page asks the wizard's questions, with everything that
+  publishes the server or contacts Colony Nexus Global off; it takes the server zip from its own folder (only if it
+  matches the checksum built into it), downloads it otherwise or takes one you choose, refuses any that does not
+  match, and runs the wizard with those answers. RimWorld Together's server zip next to it is used the same way, so
+  with both it installs offline. A failed download is named for what it was (release not published, server error,
+  no network, cut off, failed checksum) and offers Try again, Choose package file or Back to settings without
+  losing what was typed; the run window names the package used and whether it passed, and its bar turns red
+  where a run stopped. An update that fails while replacing program files is undone at once, a service is started
+  again only on a whole program, and a server whose update was cut off is not started until the update is finished or
+  undone. Its windows follow Windows' display scale and text size (checked at 100, 125, 150 and 200 %) and scroll
+  when a large scale makes them taller than the screen. It lists every server on the computer
+  (its own list, the usual folders, Windows services and logon shortcuts) and for each one updates, checks and
+  repairs, backs up, restores, undoes the last update and changes settings, all through the wizard; it makes
+  desktop and Start Menu shortcuts and a start at logon, and picks free ports for each new server so several run
+  side by side. It never runs `setup` with a server older than 1.4.0, whose program would start a server instead.
+  `--cli` runs the same actions from a script. SETUP.txt, "Windows, the easiest way".
+- **An optional Windows service** per server, from the setup program: it runs under its own `NT SERVICE` account
+  that may change only that server's folder, starts with Windows (delayed) if chosen, saves on stop and at
+  shutdown (it asks Windows for 130 seconds), runs `kmh restart confirm` as a restart inside the service, and is
+  restarted by Windows 15 seconds after the server stops by itself, up to five times in five minutes. The owner who
+  installed it starts and stops it without administrator rights; only they and administrators can type console
+  commands into it. An optional Windows Firewall rule covers only the server's program. Installing and removing
+  ask for administrator permission once; nothing is enabled without the owner choosing it. Files the server keeps to
+  one account (the signing key, the Discord config and their copies in each backup) stay readable by the owner too,
+  so backups made while it ran as a service restore after the service is removed, and the service limits a Discord
+  config that setup rewrote. A server whose update did not finish is refused and not restarted by Windows until the
+  update is finished or undone. SETUP.txt, "Windows service".
+- **`kmh doctor` catches two common setup mistakes:** no owner set (owner-only commands then work only at the console;
+  `kmh setup owner <name>` fixes it), and Colony Nexus players online while none of them reached the API port, which
+  almost always means TCP 5099 is not forwarded or a firewall blocks it.
+- **Colony Nexus Global's owner pages** (with Global's next update). Signed in with the Steam account that owns the
+  server, `/owner` lists your servers with their status, players, visibility and last heartbeat, and
+  `/owner/servers/<id>` shows why the listing is or is not shown, the last 7 days of activity, the versions and mod
+  list Global holds, and the reports players sent to your server, without their contents. Revoking a registration
+  there asks for the server's short id typed out.
+- **More on the Colony Nexus website** (with the same update): the server list filters by RimWorld version
+  (`/servers?version=1.6`); a server's page offers its mod list as text (`mods.txt`), as a `ModsConfig.xml` for mod
+  managers, and as a copyable list of Workshop ids; players read their own reports and the developers' replies at
+  `/account/reports`; and signing in returns to the page you came from. In game, My reports shows one row per report
+  under the game's own reference, the one `kmh reports` shows. Global gives a Discord access token back to Discord
+  right after reading the account, instead of letting it run out.
+
+### Performance
+
+Measured on the release candidate against v1.3.1.2, on the same machine and data (RimWorld Together 26.11.21.1, eight
+simulated players running the full feature workload): 33 % less server CPU time and 47 % less written to disk;
+silver and item deposit requests 67-68 % faster, guild owner withdrawals 92 % faster, marketplace purchases 32 %
+faster, Want Board fills 35 % faster and mail carrying silver and items 37 % faster.
+
+- A client that already holds a board gets a short "unchanged" answer instead of the whole board, join snapshots are
+  sent once per connection (none to a v1.4.0 client, which asks for its own), and the server remembers up to 24 item
+  catalogs so a v1.4.0 client does not upload one again. Older clients get full answers, as before.
+- Marketplace refreshes reuse one encoded frame between changes, a purchase writes `Marketplace.json` twice instead
+  of three or four times, and chat lines and board broadcasts are encoded once for every recipient. Site boards and
+  world tallies are sent at most once a second, and standings are built at most once every 10 seconds.
+- Large fragments on the Colony Nexus transport are compressed for clients that can read them (every v1.3.1 client
+  can).
+- `PlayerStats.json`, `Colonists.json`, `Notifications.json` and `Guilds/Contributions.json` are written without
+  indentation; every release reads them.
+- A treasury commit writes only the vault files it changed (see "Treasury and deposits" below).
+
+### Changes and fixes
+
+#### Treasury and deposits
+
+- **A commit writes only what it changed.** A deposit, withdrawal or fee writes only the vaults it touched, and only
+  when their bytes changed, so it no longer waits on other players' data; another player's deposit while vaults held
+  a lot of saved gear went from 216 ms to about 1 ms in testing. A crash in the middle of a commit spanning several
+  files is finished from `Treasury/TreasuryJournal.json` at the next start. A vault, saved-gear or meta file that
+  cannot be read stops treasury saves until it is restored from a backup, instead of being written over.
+- **A deposit held through maintenance survives a crash.** A deposit approved before maintenance and arriving during it
+  waits for maintenance to end, and its goods have already left the colony. It was held in memory only, so a forced
+  kill (or power loss) before maintenance ended lost it. It is now written to the transaction ledger before the player
+  is told it will land; it lands when maintenance ends or the server stops, and after a crash it lands at the next
+  start, through the same deposit rules (staff freezes and a disabled treasury still apply), as a deposit pending
+  the player's save, so it is booked once even if the server dies again. A reset that closes it does not land it.
+  `kmh recover list` shows one that could not land, and `kmh treasury-store export-legacy` waits for it.
+- **A late deposit still lands.** A deposit approved in time completes exactly once if it arrives up to 10 minutes
+  late, for example after a long save. A player holds at most 4 open deposit approvals, and one player's deposits
+  run one at a time, so the daily deposit limit and the cooldown hold when two arrive together. An approved deposit
+  that meets the unconfirmed-deposit cap is booked as pending instead of refused after its goods left.
+- **Withdrawals are capped at what one delivery can land:** 500,000 silver per withdrawal, and item withdrawals,
+  personal and guild, are capped like item deposits. A larger amount takes several withdrawals.
+- **Saved gear has a limit.** Each vault holds at most 16 M characters of saved item state and 5,000 saved-gear
+  stacks, and the server at most 256 M characters in all. Room is reserved when a deposit is approved;
+  `kmh treasury-store status` shows the server's use. A deposit that no longer fits is held in Recovery for staff.
+  Stacks with oversized labels, fingerprints or warnings are refused.
+- **Food keeps its ingredients.** Food stacks merge only when their saved state matches apart from count, wear, rot
+  and position, so meals made from different ingredients stay separate rows. Rows merged by older builds stay as
+  they are.
+- **The newest save generation reaches disk when a player reports it.** A reconnect or a save that confirmed no new
+  deposit raised the older-save mark in memory only, so a crash could forget it, and the periodic check then wrote
+  it a minute later with the warning "1 vault change(s) had not been written by their commit" after nearly every
+  player session. The mark is now saved with the report itself, in the same write as any deposit it confirms. A
+  reconnect from a player with no treasury, or a refused withdrawal, no longer creates an empty vault.
+- A deposit reversal after a player loads an older save takes back the exact item. Units that merged into another
+  stack are held in Recovery for staff instead of being kept twice.
+- An unconfirmed deposit of an offline player is reverted by age only after 30 days; `Treasury.PendingTimeoutMinutes`
+  is retired (it can no longer shorten that), and a leftover key is named at startup and by `kmh doctor`.
+- With `Treasury.AccessFeeSilver` set, a vault holding less silver than the fee opens free and the fee is taken at
+  the first move it can pay for, so its contents are never locked behind the fee. Two opens at once charge once.
+- An owed house fee whose save fails stays owed and reaches the house pool later.
+- A five-minute check writes any vault change that reached only memory and logs it ("saved N vault(s) whose latest
+  change was in memory only"). Saved-gear files no vault uses are removed at the start and every 6 hours.
+
+#### Crash safety, recovery and backups
+
+- **A start that dies while loading `KMH-Data` can no longer save empty stores over their files.** Until every store
+  has loaded nothing is flushed, admin and recovery value moves are refused, and `kmh save` and the stop log say the
+  save was skipped. Every store's save now reports its result: `kmh save`, the shutdown line and a backup's flush
+  count only stores really written, and a backup refuses to copy when one failed.
+- Boot recovery pays auction house and guild sale tax that a crash cut off, exactly once. It no longer pays a seller
+  for a marketplace buy whose units went back to the listing, it refunds the bid a player raised from, and it applies
+  a Frontier reclaim that completed just before the crash.
+- **Sale tax goes where it belongs.** Guild sale tax is paid only to the guild that existed when the sale was priced,
+  otherwise back to the seller. Unpaid guild sale tax is held under the seller with the guild named, and
+  `kmh recover retry` pays that guild once or the seller. Held house tax belongs to the house pool: `retry` pays the
+  pool and `kmh recover refund` is refused. Guild-tax holds written by v1.3.x are refused by `retry` and `refund`;
+  hand them to a player with `kmh recover drop <id> <player>`. A seller's economy reset or wipe keeps the sale tax
+  held under them and pays it to the pool or guild where it can.
+- A data file another program holds open fails that start only, without writing `DAMAGED.txt`; closing the program
+  and restarting is enough. Only the value stores freeze the economy when they cannot be written; `status.json`,
+  extension files and player reports no longer do.
+- **Backups.** The multi-file treasury is copied as one point in time, and an admin value command started during a
+  backup waits for the copy (normally under a second). Boot, manual, scheduled and automatic-reset backups each keep
+  their own newest `BackupRetention` copies, and the restore points (pre-reset, wipe, pre-restore and the like) keep
+  theirs, so a crash loop or repeated `kmh backup` no longer pushes restore points out. That can keep up to five
+  times `BackupRetention` copies (60 at the default 12). `kmh backup` is always filed as manual
+  (`<stamp>-manual[-text]`).
+- A restore keeps the ledger and history written after the backup: balances roll back, the audit trail does not, and
+  it records the restore. An interrupted restore never deletes the only copy of the data, and truncated backups and
+  path-like names are refused.
+- **A mistyped secret stays out of the logs.** A config or data file that failed to parse was logged with the parser's
+  own message, which quotes the value it could not convert, so a Discord bot token pasted into a channel-id or
+  true/false field landed in plain text in the server log, `DAMAGED.txt`, `kmh validate` and the boot recovery line.
+  These now name the kind of error, the setting's path and the line and position, never the value; a long key that
+  looks like a secret is hidden from the path too. Files that fail to parse are refused exactly as before.
+- Server snapshots mask config secrets and leave the server's identity keys out. Support bundles leave out player IP
+  addresses and the host's folder paths.
+- An interrupted config migration rolls back with its schema stamp, so it runs again at the next start, and configs
+  rewritten at boot are read again. Hand-edited stores with null lists load and are repaired. A NaN typed into a
+  config number reads as the field's lowest value instead of reaching fee and price arithmetic.
+
+#### Trading: marketplace, auctions, Want Board, quests and mail
+
+- **Guild-only posts reach the poster's guild and its mutual allies** on all four boards, following the poster's
+  current guild; before, a guild-only post made from a personal vault reached nobody. Existing guild-only posts
+  become visible to them at the update. A guild-only post from a player in no guild is refused before anything is
+  escrowed.
+- **At most 20 changes per player per minute on each trade board** (posts, cancels, buys, bids and fills). Over that
+  the player is told to wait a moment.
+- A buyout less than one increment above the leading bid can be taken.
+- A freeze also holds trade: an auction waits while its seller or high bidder is frozen, a frozen buyer's want
+  cannot be filled, and a frozen poster's quests cannot be claimed, delivered or auto-verified.
+- **A claimed quest with nothing submitted reopens after 72 hours** (`ClaimTimeoutHours`) and counts as abandoned.
+- Build quests always go to the poster's review. Deliveries ignore proofs, and a re-sent proof keeps the review
+  clock. Delivery and build targets must be item or def names. Auto-verified completions count toward the contract
+  streak, and a claimed guild-only quest stays on the claimer's board after they leave the guild.
+- A refused buyer charge returns the reserved units to the listing exactly once, even across a failed write or a
+  restart.
+- Item state notes on the boards and in ledger and Recovery lines are plain text of at most 96 characters.
+- Mail: the send rate is checked before anything is escrowed, notices report what was really escrowed, mail goes to
+  the stored spelling of a known name, blocks follow the server's blocking switch, and a send to a full inbox that
+  cannot be saved restores the inbox exactly. `Mail.json` no longer keeps the saved state of settled attachments.
+- A sale made from Discord or by an extension refreshes the boards and tells the seller, like an in-game sale.
+- World: hunt and build tallies are saved by a 30-second job instead of on every kill and broadcast at most once a
+  second; a world quest's house-pool reserve comes back once; `kmh event` magnitudes are held to the config bounds;
+  the house stipend pays once per account; an admin-cancelled operation frees its slot and outpost at once.
+  `WorldQuests.Rewards.Max` is always a cap: with `Rewards.Min` and `Rewards.Max` both 0, generated quests now pay
+  nothing instead of having no cap. Generated delivery quests pick only items in the server's site catalog.
+- Standings: playtime can no longer outrun real time, a rejoin's session is not ended by the old connection, hidden
+  players' colonist profiles answer as unknown to non-staff, and a frozen account's new save does not reset its
+  economy. A season reset archives each season exactly once and never clears stats before the archive is on disk.
+  Unchanged standings keep their time.
+- Reputation weights are bounded to ±1000, and a reload reprices every score at once.
+
+#### Guilds, sites, roads, Federation and Global
+
+- Guilds: one player picker for invites, listing up to 500 guildless players, online first. A repeat invite within
+  7 days changes nothing, and the invited name must be a known player. Diplomacy letters to the other guild's
+  leaders go at most once per 10 minutes per guild pair and kind. Remaining members are refreshed when someone
+  leaves, and today's withdraw tally survives a restart and a leave and rejoin. A disbanded guild's name stays
+  reserved until its vault has been handed back. `/kmh guild` chat commands are rate-limited.
+- Sites: workers join only player- or guild-held sites, and access is checked every reward cycle, so a revoked worker
+  stops earning and comes back by itself. Claiming an outpost drops squatting workers, and a returning worker cannot
+  push a site over its cap. A guild-held site gets its guild's Site Max Workers perk, workers' automatically listed
+  shares are priced at the item's trusted value, and legacy worker progress moves once to the first named colonist.
+  RimWorld Together's own save reset now takes that player's colonists off every site.
+- Roads whose owner no longer manages the site are stopped and the unspent silver refunded to the road's owner; a
+  site's administrator may stop another player's road on that site. Each owner keeps the newest 10 finished road
+  projects (laid roads are untouched), and a work cycle advances a site's projects oldest first.
+- The Frontier director re-derives its outpost slots every tick, so captured outposts free their slots within a
+  minute.
+- Federation: calls to Colony Nexus Global are budgeted locally, malformed invite codes never leave the server, a
+  bare 404 pauses federation for 15 minutes only, and a guild re-created under a disbanded guild's name cannot take
+  over that guild's federation link.
+- Global: setup survives an outage, `kmh global disable` stays disabled, a revoked server keeps polling for the
+  rebind that lifts it, `Global.json` visibility is read in any letter case (a lower-case `private` now really keeps
+  the server off the public listing), listing name, region and languages are shortened to Global's limits, and a
+  lapsed network-ban entry no longer hides a later one. Connected Treasury still ships switched off.
+- Hiding staff badges no longer takes chat moderation away from `Staff.json` moderators.
+
+#### Chat, Discord and moderation
+
+- Chat channels are rebuilt from server records, so a DM to an unknown name is refused and only known players can be
+  blocked. With blocking switched off, kept blocks really stop applying, to mail too, and can still be removed. Chat
+  ids keep counting through a season reset, and stored chat media is checked against the current media policy at
+  load.
+- Greek and Cyrillic capital look-alikes are caught by the reserved-name filter; an existing account using them in a
+  brand-like name is refused at its next login. Bans are checked before name rules, and name bans follow the
+  account's Global id through a rename.
+- **Bots and webhooks are chat, never commands.** With `KmhChat.RelayBots` or `WorldChat.RelayBots` on, another
+  bot's or a webhook's `!kmh-*` message was run as a command, under whatever name the webhook gave itself. Their
+  chat is still relayed as before; their commands are now ignored, on a server's own bot and through the
+  coordinator alike. People's commands are unchanged.
+- `!kmh-` commands run off the Discord gateway, one at a time in arrival order; past 64 waiting, a command is dropped
+  without a reply. Past 3 leaderboard pictures a minute, a user gets the standings as text.
+- `!kmh-buy` and the buy button share one purchase path, and the seller is told in game about a Discord sale.
+  Guild-only sales and quest completions stay out of public channels, `!kmh-quests` lists only the public board, and
+  `!kmh-sell` refuses an out-of-range amount instead of shrinking it. Replies are plain text, not embeds.
+- Discord chat reaches the game as one plain line, game chat reaches Discord in order (several lines per post when
+  busy), and a banned player's linked Discord account is not relayed into the game. Joins are announced only after
+  admission, and every announced join gets one leave.
+- Console feed: keep-alive lines appear only at verbosity 3, long lines are split, and posts arrive in order.
+  `/kmh console` captures only its own command's output.
+- Guild role sync follows relinks, removes Owner roles and deletes the roles of guilds that are gone (with any channel
+  permission overrides on them); a re-founded guild gets a new role. Discord moderators cannot ban staff or the
+  loopback address.
+- Coordinator mode: delivery is reliable and in order, a command that already timed out never runs, a result counts
+  only from the server it was sent to, `/kmh help` answers, live boards and showcases edit their message, and
+  `/servers` is compact text. A server whose clock runs more than about 2 minutes fast has every coordinator command
+  refused, and the log says by how much. `coordinator/deploy` holds a kit for hosting the coordinator.
+- **Discord's newer message layouts no longer raise a gateway warning.** Discord.Net 3.16 could not read Components
+  V2 messages (containers, text blocks, media galleries) that other apps post, such as Carl-bot's free-game feed,
+  so every server logged `Gateway: Serializer Error (ArgumentNullException ... 'target')` at the same second. Only
+  those messages' components were skipped. Discord.Net is now 3.20.2, which reads them and keeps component types it
+  does not know yet, and a serializer warning names the Discord.Net reader that failed.
+- Media: sends are paced and budgeted per player, Discord media refreshes are rationed and shared, the video cache
+  (`KMH-Data/MediaCache/Video`) survives a restart up to its size and age limits, a video larger than the cache is
+  refused up front, and slow or stalled video peers are disconnected.
+- **A Config Enforcement refusal says who and why.** The log names the player and the client's own reason, for example
+  "RimWorld must restart to load this server's settings.", instead of "client declined or could not apply". A refused
+  or released admission no longer logs a second "admission timed out" five minutes later. Profile pushes are paced
+  and limited per account, two publishes at once are refused, a long upload no longer expires mid-transfer, and a
+  settings change reverts and says so when `Enforcement.json` cannot be saved.
+
+#### Owner commands and logs
+
+- **New: `kmh treasury-store`.** `status` shows the server's saved-gear use. `export-legacy` writes the single-file
+  treasury an older build reads; it needs `kmh maintenance on` and waits until no approved deposit can still land.
+  `import-legacy confirm` adopts a `Treasury.json` an older build wrote, after taking a backup. Both are owner or
+  console only.
+- `kmh maintenance` shows how many deposits it is holding, and `kmh inspect treasury` reports more. `kmh maintenance
+  on` twice is one pause, lifted by one `off`.
+- More commands are owner or console only: firing a stipend or bounty event, pinning or unpinning an item value,
+  refunding held Recovery value, and switching report forwarding on or resending held reports. A Discord
+  `/kmh console` run is not the console.
+- Value-moving admin commands refuse on a start that did not finish loading.
+- `kmh catalog` pins take 1 to 1,000,000,000 and are logged, and unpinning really returns to the first value a
+  client vouched for. The owner is warned once when the item label or value catalog fills.
+- `kmh policy` says when `Policies.json` was not written, `kmh setup owner` grants nobody if `Staff.json` cannot be
+  saved, and the config editor refuses a damaged config, NaN and Infinity, and masks every credential-like field.
+- **`kmh perf` reports save counts and averages correctly.** A store written from text it had already serialized (the
+  treasury's vault files) counted no saves, so its total write time showed as the average. Each completed write now
+  counts once, with the bytes actually written; a failed or superseded write is not a save. Stores that serialize
+  their own text show no serialize time instead of 0.0 ms. `kmh validate configs`, `kmh doctor` and the upgrade
+  summary also report what is really in force.
+- `kmh restart` relaunches a server started as `dotnet <dll>` and one with no supervisor.
+- **The log names each player's Colony Nexus build.** The handshake line now reads, for example,
+  `(client v3, build 1.4.0+rel-288)`. A player on an older client than this server's release gets a warning in the
+  log. A client too old to report its build also gets a letter asking them to update once admitted; newer clients
+  check themselves against the release named in the hello.
+- New scheduled jobs in `kmh jobs`: `notices-save`, `world-save`, `treasury-check` and `treasury-blob-sweep`. Router
+  warnings about bad traffic are limited to one line per sender and reason every 30 seconds.
+- `tools/Sanitize-KmhClone.ps1` clears only the server id in `.kmh-meta.json`. Deleting the file also dropped the
+  config schema, so a clone re-ran every config migration.
+
+#### Extensions (SDK 1.4.0)
+
+- Value moves made through the SDK are refused for banned or frozen accounts, with the real reason logged once a
+  minute. `DepositItem` follows the player deposit's item rules (no silver as an item, no full-state gear), and
+  `IGuildApi.AddMember` accepts only member, officer, moderator and admin.
+- Handlers, Discord commands and hooks registered during `Register` go live when `Register` returns; one that throws
+  leaves none behind, event subscriptions included. Extensions load in a fixed order, top-level DLLs first, then
+  by path ignoring case, so hook precedence is the same on Linux and Windows. `Shutdown` gets 5 seconds.
+- SDK sales, bids and quest posts send the same notices and board refreshes as a player's. `MarketplaceBuyEvent` and
+  `QuestApprovedEvent` carry `Visibility`, a quest that expires raises `QuestCancelled`, and `MailSent` reports what
+  was really escrowed. `IKmhDiscordCommand.AuthorDisplay` is the Discord display name, and extension Discord commands
+  run in the same ordered queue as Colony Nexus's own.
+- Storage lives in `KMH-Data/extensions/<name>`, deletes survive a crash, and `kmh-extensions/README.txt` is
+  rewritten when it is out of date. EXTENSIONS.md lists every change.
+- `ILinkedAccountsApi` follows the server's Discord link rules: `IsLinked`, `DiscordIdFor` and `UsernameByDiscordId`
+  name only a link a Discord user may act through right now, verified or `/kmh link` code alike. The new
+  `ConfirmForEconomyAsync` re-checks a link with Colony Nexus Global when due; call it before moving value for a
+  Discord user. `PlayerLinked` and `PlayerUnlinked` are also raised when a player accepts a verified link on this
+  server and when Global's unlink clears it. `DiscordDisplayFor` names only a player `IsLinked` accepts, from the
+  link they act through.
+
+#### Removed
+
+- The Discord icon pipeline: nothing used the icons, so `KMH-Data/Icons` is neither created nor shipped.
+
+### Fixes after the first release candidate
+
+Fixed after the first v1.4.0 release candidate (rel-286), from a full review of v1.4.0 and from community reports.
+
+- `Transactions/Ledger.json` is written without indentation: about 28 % less disk writing in an 8-player test, fewer
+  garbage collections and faster silver withdrawals. Older builds read it unchanged.
+- A modified client can no longer make the server hold unlimited unfinished item-catalog data: each unfinished push,
+  and all of them together, has a size limit, and a push over it is dropped.
+- Global quests: if the server cannot save a quest's completion it pays nothing and the quest stays open, so a crash
+  can no longer pay the same reward twice.
+- Auction sale tax that could not reach the house pool or a guild is held in Recovery once per sale; a restart after
+  a crash no longer holds it twice, or pays it and holds it.
+- `Treasury.PendingTimeoutMinutes` is retired: it could only shorten a wait v1.4.0 no longer shortens. An unconfirmed
+  deposit waits for its owner's next save and reverts only after 30 days offline. A leftover key is named at startup
+  and by `kmh doctor`, and `kmh config set` refuses it.
+- A damaged `Config/Maintenance.json` is restored from the newest backup at start instead of being set aside and
+  replaced by defaults.
+- An admin command that moves value while a backup is copying waits at most 60 seconds, then says to try again; it
+  never runs uncounted.
+- The upgrade banner shows the treasury move and the "export-legacy before going back" step to every owner updating
+  to 1.4.0, and the v1.3.1.2 notes to owners coming from before v1.3.1.2.
+- The RWT 26.11.21.1 (1) guild-link migration flushes each rewritten player, site and guild file to disk before
+  replacing it. Migration recovery no longer promises a retry it never makes when Meta.json cannot be written.
+- The log names clients that report no build as "v1.3.1.2 or older" (v1.3.1.2 players were shown as v1.3.1.1).
+- Standings: hunts and defences approved by the poster or an admin count on the Hunts and Defences tabs. Hunt quests
+  must name a real animal or pawn kind; a named-raider hunt keeps its typed name.
+- Sites: a colonist returning to a full site is told once and shows "site full - waiting for a free slot".
+- Roadworks: removing a site refreshes open Roadworks windows at once; a road stopped by a site administrator or the
+  server is announced to its owner with the refund, and the administrator is told the refund went to the owner. The
+  `road_cancelled` site event names the road's owner.
+- Chat: after a season reset you can message or block players who have not logged in since.
+- Discord: a temporary Discord error no longer stops a showcase from being refreshed or leaves a duplicate post.
+- `kmh backup` writes every store once instead of twice. `kmh catalog` says NOT changed when `ItemLabels.json` cannot
+  be written, and the pin is not applied. `kmh recover retry` on held sale tax names the house pool or guild it could
+  not pay. A failing status, report or extension file is listed separately instead of showing persistence as degraded.
+- Long-running servers no longer slowly grow memory for every saved-gear file the cleanup removes.
+- An extension whose `Register()` fails no longer keeps the event subscriptions it made.
+- Discord coordinator: the restart limit (5 tries in 300 seconds) now takes effect. Re-run `install.sh` on an existing
+  coordinator to pick up the corrected unit.
+- In-game video: "Play here" is offered only while the server's video relay runs. A v1.3.1.x client read the setting
+  alone, so with the tools missing every click failed. A player whose video could not be fetched gets a short reason
+  instead of the tool's output or a server path, and the owner's log gets the tool's message with what to do about
+  it. `kmh validate` explains that with `Media.Video.ServerEnabled` off, YouTube links offer only Watch, while direct
+  video-file links still play in game. A v1.4.0 client fetches a video from the address its API connection uses, so
+  `PublicApiHost` in `Config/Transport.json` covers video too.
+
+### Setup program and privacy
+
+- **The setup program is redesigned** as the recommended way to install, update and run a server on Windows. A first
+  start shows three steps and one button. A new server needs only a name: the recommended settings are filled in and
+  explained, and **Show advanced settings** (remembered) reveals ports, the Discord bridge, media tools, logon start
+  and the Windows service. After installing, "Your server is ready" shows the addresses players join with and starts
+  the server. The server list shows each server's state with Start, Stop and Restart, grouped with maintenance,
+  settings and help actions; it refreshes on its own, and F5, F1, Ctrl+N and Delete work from the keyboard.
+- **Colony Nexus look, light and dark.** It follows the Windows light or dark setting (or Appearance: Light or Dark),
+  uses Windows' own colours in high-contrast mode, and keeps scaling with the display and text size.
+- **Fits large display and text scales**, checked at 100, 125, 150, 175 and 200 % in light, dark and high contrast, on
+  a 1366x768 laptop screen as well. When the server list's buttons do not fit beside its title they move under it; on
+  a screen too small for the list and the server details together the view scrolls instead of overlapping; the
+  list's columns share a narrow list instead of scrolling sideways; and the footer no longer takes three times the
+  height it needs.
+- **Help, privacy and support inside the program.** Its help, the privacy policy, the licence, the third-party notices
+  and the security policy open from every window, with no acceptance screen. **Support report** writes a summary of
+  the computer and the server for asking for help, with passwords, tokens, addresses, paths, Steam ids, e-mail
+  addresses and the Windows user name removed; the server log is included only when ticked. `--cli support-report`
+  and `--cli docs` do the same from a script.
+- **New PRIVACY.md and SECURITY.md**, shipped in every server zip, the client mod and the setup program: what each part
+  of Colony Nexus keeps and shares, with whom and for how long, how to turn each part off, and how to report a
+  security problem privately.
+- **A new server contacts Colony Nexus Global only once its owner opts in.** `BackendIdentity` in `Global.json` now
+  defaults to off, so a server installed by hand no longer registers the private Guild Federation identity by itself;
+  setup asks, as before. Servers whose `Global.json` already says `BackendIdentity: true` keep it.
+- **Direct messages stay out of the server log.** The log records that a DM was sent and its length, not its words, so
+  they no longer reach support bundles, the Discord console feed or a developer console session. Server and guild chat
+  are logged as before.
+- `kmh setup info` lists the one-time registration fields, says that Colony Nexus Global sees the server's own IP
+  address, describes the operator-console status summary as it is, and names `kmh global disable` as the way to stop
+  all contact. `kmh global unlink` says when the private identity will register again at the next start. `kmh help`
+  lists `kmh setup info`.
+- **The client keeps chat and mail text out of its log.** A chat notification is logged by its channel only and a
+  server letter, such as new mail, by its title only. The client's report window and log-sharing setting say so.
+- **LICENSE section 8**: an official container image may be copied, unmodified, into a registry or cache you run
+  privately, and run from there, to host servers for yourself, your household or your own organisation. Public
+  redistribution, modified images and commercial use still need written permission. Both repositories carry the
+  same licence.
+- On a computer that is not 64-bit Intel/AMD, setup (the server's `setup`, `colony-nexus-setup.sh` and
+  `colony-nexus-setup.ps1`) now says it supports only the computers it is tested on and points to manual setup. It
+  used to say RimWorld Together has no server for them, but RimWorld Together also publishes ARM and 32-bit servers.
+- **Answers fed to setup from a file keep their first line.** A file that starts with a byte-order mark, as
+  Windows PowerShell and Notepad often write, put three stray characters into the first answer, usually the server
+  name, unless the console used UTF-8. Setup now reads the mark and the file's encoding from the file itself.
+
 ## v1.3.1.2
 
 A server hotfix for v1.3.1.1. Every v1.3.1 client connects, and players need nothing from it. It supports RimWorld

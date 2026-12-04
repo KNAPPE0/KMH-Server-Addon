@@ -1,0 +1,41 @@
+{
+  "_readme": "Answers for 'KMHServerAddon setup <mode> --answers <this file> --yes'. Leave a key out to take the default. Delete password and token lines you do not use; keep this file private if they are set.",
+  "_notes": [
+    "server.public, server.telemetry and features.global_identity (Guild Federation, which contacts Colony Nexus Global) are off unless set to true here.",
+    "server.local_only applies to both ports: true makes both this-computer-only, false opens both. Leave it out to keep an existing server's ports as they are.",
+    "Discord channel ids are digits (right-click a channel, Copy Channel ID); empty keeps what is set, \"none\" clears one. Prefer the KMH_DISCORD_BOT_TOKEN environment variable to a discord_token here.",
+    "repair can also hold repair.<config name> (restore a damaged Colony Nexus config from the server's own backup, default true) and repair.<config name>_defaults (reset it to defaults), e.g. \"economy\": true."
+  ],
+  "mode": "new",
+  "resume": true,
+  "rimworld": "1.7",
+  "rwt_version": null,
+  "server": {
+    "name": "My Colony Nexus Server",
+    "description": "",
+    "public": false,
+    "telemetry": false,
+    "max_players": 100,
+    "password": null,
+    "owner": "",
+    "allow_all_mods": true,
+    "game_port": 25555,
+    "api_port": 5099,
+    "local_only": false
+  },
+  "features": {
+    "economy": "Balanced",
+    "global_identity": false,
+    "discord": false,
+    "discord_token": null,
+    "discord_guild": "",
+    "discord_chat_channel": "",
+    "discord_announcements_channel": "",
+    "discord_admin_channel": ""
+  },
+  "media": { "install": false },
+  "update": { "package": null, "confirm": true, "downgrade": false },
+  "restore": { "backup": null, "confirm": false },
+  "rollback": { "confirm": false, "data": false },
+  "repair": { "download_rwt": true }
+}

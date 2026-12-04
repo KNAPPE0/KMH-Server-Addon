@@ -28,11 +28,10 @@ namespace KMHServerAddon.Maintenance
                 string backupJson = File.ReadAllText(backupPath);
                 if (!KmhConfigValidation.LoadTest(backupJson, typeSample, out error)) return false;
 
-                Directory.CreateDirectory(Path.GetDirectoryName(activePath));
-                string tmp = activePath + ".restore.tmp";
-                File.WriteAllText(tmp, backupJson);
-                File.Move(tmp, activePath, overwrite: true);   // atomic swap - active file is never half-written
-                return true;
+                // The store's durable write: a bare write-and-rename can leave an empty file after a power cut.
+                if (Persistence.JsonFileStore.SaveText(activePath, backupJson, Persistence.JsonFileStore.NextSequence())) return true;
+                error = "the restored copy could not be written";
+                return false;
             }
             catch (Exception ex) { error = ex.Message; return false; }
         }

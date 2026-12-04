@@ -80,7 +80,11 @@ class P
         var suites = types.Where(t => t.Name.EndsWith("SelfTest")).OrderBy(t => t.Name).ToList();
         // A dev loop only: a filtered run can never pass the gate, which still demands the full suite and check counts.
         string only = Environment.GetEnvironmentVariable("KMH_SUITE");
-        if (!string.IsNullOrEmpty(only)) suites = suites.Where(t => t.Name.Contains(only)).ToList();
+        if (!string.IsNullOrEmpty(only))
+        {
+            string[] wanted = only.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            suites = suites.Where(t => wanted.Any(w => t.Name.Contains(w))).ToList();
+        }
         string SkipMarker = ResolveSkipMarker(asm);
         int pass = 0, fail = 0, suitesRun = 0, suitesSkipped = 0, checksSkipped = 0;
         var skippedNames = new List<string>();

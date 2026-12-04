@@ -10,6 +10,10 @@ namespace KMHServerAddon.Diagnostics
         public static string OneLine(string raw, int maxChars)
         {
             if (string.IsNullOrEmpty(raw)) return "";
+            // Most lines need nothing, and every log line passes through here up to three times.
+            ReadOnlySpan<char> span = raw.AsSpan();
+            if (raw.Length <= maxChars && !char.IsHighSurrogate(raw[raw.Length - 1])
+                && span.IndexOfAnyInRange('\u0000', '\u001f') < 0 && span.IndexOfAnyInRange('\u007f', '\u009f') < 0) return raw;
             var sb = new StringBuilder(Math.Min(raw.Length, maxChars) + 1);
             foreach (char c in raw)
             {
@@ -22,24 +26,6 @@ namespace KMHServerAddon.Diagnostics
             if (sb.Length > 0 && char.IsHighSurrogate(sb[sb.Length - 1])) sb.Length--;
             if (sb.Length < raw.Length) sb.Append('…');
             return sb.ToString();
-        }
-
-        // For limits that are genuinely in bytes. Cuts on a character boundary, so the result is always valid UTF-8.
-        public static string TrimToUtf8Bytes(string s, int maxBytes)
-        {
-            if (string.IsNullOrEmpty(s) || maxBytes <= 0) return "";
-            if (Encoding.UTF8.GetByteCount(s) <= maxBytes) return s;
-
-            // Plain indices: nudging mid to a codepoint boundary can stop the search advancing and spin forever.
-            char[] chars = s.ToCharArray();
-            int lo = 0, hi = s.Length;
-            while (lo < hi)
-            {
-                int mid = (lo + hi + 1) / 2;
-                if (Encoding.UTF8.GetByteCount(chars, 0, mid) <= maxBytes) lo = mid; else hi = mid - 1;
-            }
-            if (lo > 0 && char.IsHighSurrogate(s[lo - 1])) lo--;
-            return s.Substring(0, lo);
         }
 
         public static int Utf8Bytes(string s) => string.IsNullOrEmpty(s) ? 0 : Encoding.UTF8.GetByteCount(s);

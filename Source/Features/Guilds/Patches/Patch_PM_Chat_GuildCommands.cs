@@ -64,6 +64,12 @@ namespace KMHServerAddon.Features.Guilds.Patches
                 Reply(client, "Guild changes need Colony Nexus running and admitted on this server.");
                 return;
             }
+            // RWT does not rate-limit chat commands, so a macro could outpace the router.
+            if (Mutates(sub) && !KmhRouter.AllowChatCommand(client))
+            {
+                Reply(client, "Slow down - guild commands are limited like everything else.");
+                return;
+            }
             // Same freeze the router applies, or a frozen account could still donate through chat.
             if (Mutates(sub) && Features.Moderation.KmhEconomyGuard.IsFrozen(username))
             {
@@ -117,53 +123,70 @@ namespace KMHServerAddon.Features.Guilds.Patches
         private static void HandleInvite(ServerClient client, string username, string[] parts)
         {
             if (parts.Length < 3) { Reply(client, "Usage: /kmh guild invite <username>"); return; }
-            string target = parts[2];
-            if (GuildStore.Invite(username, target, out string gname, out string err))
+            // A notice queued under a name nobody plays under is never drained.
+            string target = Features.PlayerStats.PlayerStatsStore.KnownName(parts[2]);
+            if (target == null) { Reply(client, "Nobody by that name has played on this server."); return; }
+            if (GuildStore.Invite(username, target, out string gname, out string err, out bool already))
             {
                 Reply(client, $"Invited {target}. They can /kmh guild join now.");
+                if (already) return;
                 ServerLog.Info($"Guild: {username} invited {target}");
-                Notifications.KmhNotify.ToUser(target.Trim(), "positive", $"Guild invite: {gname}",
+                Notifications.KmhNotify.ToUser(target, "positive", $"Guild invite: {gname}",
                     $"{username} invited you to join '{gname}'. Open the Guild Hall (Colony Nexus tab) to accept or decline.");
             }
             else Reply(client, $"Could not invite: {err}");
         }
 
+        // No argument, or a word that is neither, is a usage error: guessing "off" silently closed an open guild.
         private static void HandleSetOpen(ServerClient client, string username, string[] parts)
         {
-            bool open = parts.Length >= 3 && (parts[2].Equals("on", StringComparison.OrdinalIgnoreCase) || parts[2].Equals("true", StringComparison.OrdinalIgnoreCase));
-            if (GuildStore.SetOpenJoin(username, open, out string err))
-                Reply(client, open ? "Guild is now open - anyone can join." : "Guild is now invite-only.");
+            string arg = parts.Length >= 3 ? parts[2].ToLowerInvariant() : "";
+            bool? open = arg == "on" || arg == "true" ? true : arg == "off" || arg == "false" ? false : (bool?)null;
+            if (open == null) { Reply(client, "Usage: /kmh guild setopen <on|off>"); return; }
+            bool changed = GuildStore.SetOpenJoin(username, open.Value, out string err);
+            if (changed || err == "noop") Reply(client, $"Guild is {(changed ? "now" : "already")} {(open.Value ? "open - anyone can join" : "invite-only")}.");
             else Reply(client, $"Could not change join mode: {err}");
         }
 
         private static void HandleDeposit(ServerClient client, string username, string[] parts)
         {
-            if (parts.Length < 3 || !TryParseAmount(parts[2], out int amount))
-            {
-                Reply(client, "Usage: /kmh guild deposit <amount>");
-                return;
-            }
-            if (GuildStore.DepositToGuild(username, amount, out string err))
-            {
-                Reply(client, $"Contribution of {Util.SilverFmt.Format(amount)} pending - save your game to finalize.");
-                ServerLog.Info($"Guild: {username} started a pending {amount}s guild contribution (chat)");
-            }
-            else Reply(client, $"Could not deposit: {err}");
+            if (!Amount(client, parts, "deposit", out int amount)) return;
+            Outcome(client, GuildStore.DepositToGuild(username, amount, out string err), err,
+                    $"Contribution of {Util.SilverFmt.Format(amount)} pending - save your game to finalize.", "Could not deposit",
+                    $"{username} started a pending {amount}s guild contribution (chat)");
         }
 
         private static void HandleWithdraw(ServerClient client, string username, string[] parts)
         {
-            if (parts.Length < 3 || !TryParseAmount(parts[2], out int amount))
-            {
-                Reply(client, "Usage: /kmh guild withdraw <amount>");
-                return;
-            }
-            if (GuildStore.WithdrawFromGuild(username, amount, out string err))
-            {
-                Reply(client, $"Withdrew {Util.SilverFmt.Format(amount)} from your guild vault.");
-                ServerLog.Info($"Guild: {username} withdrew {amount}s from guild vault");
-            }
-            else Reply(client, $"Could not withdraw: {err}");
+            if (!Amount(client, parts, "withdraw", out int amount)) return;
+            Outcome(client, GuildStore.WithdrawFromGuild(username, amount, out string err), err,
+                    $"Withdrew {Util.SilverFmt.Format(amount)} from your guild vault.", "Could not withdraw",
+                    $"{username} withdrew {amount}s from guild vault");
+        }
+
+        // One reply shape for every command that calls the store: the success line and a log, or why not.
+        private static void Outcome(ServerClient client, bool ok, string err, string success, string failed, string log)
+        {
+            if (!ok) { Reply(client, $"{failed}: {err}"); return; }
+            Reply(client, success);
+            ServerLog.Info($"Guild: {log}");
+        }
+
+        private static bool Amount(ServerClient client, string[] parts, string verb, out int amount)
+        {
+            if (parts.Length >= 3 && int.TryParse(parts[2], System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out amount) && amount > 0) return true;
+            amount = 0;
+            Reply(client, $"Usage: /kmh guild {verb} <amount>");
+            return false;
+        }
+
+        // Everything after the subcommand, since guild names have spaces.
+        private static bool Rest(ServerClient client, string[] parts, string usage, out string rest)
+        {
+            rest = parts.Length >= 3 ? string.Join(" ", parts, 2, parts.Length - 2) : null;
+            if (rest == null) Reply(client, "Usage: /kmh guild " + usage);
+            return rest != null;
         }
 
         private static void HandlePerks(ServerClient client, string username)
@@ -177,7 +200,7 @@ namespace KMHServerAddon.Features.Guilds.Patches
             long vault = Features.Treasury.TreasuryStore.GetGuildSilver(GuildStore.CurrentGuildOf(username));
             Reply(client, $"Guild perks (vault: {Util.SilverFmt.Format(vault)}):");
             foreach (string l in lines) Reply(client, l);
-            Reply(client, "Buy with: /kmh guild buyperk <key>   (Admin only, paid from vault)");
+            Reply(client, "Buy with: /kmh guild buyperk <key>   (Admin or Owner, paid from vault)");
         }
 
         private static void HandleBuyPerk(ServerClient client, string username, string[] parts)
@@ -199,59 +222,29 @@ namespace KMHServerAddon.Features.Guilds.Patches
             }
         }
 
-        private static bool TryParseAmount(string s, out int amount)
-            => int.TryParse(s, System.Globalization.NumberStyles.Integer,
-                            System.Globalization.CultureInfo.InvariantCulture, out amount) && amount > 0;
-
+        // Replies name the guild as stored, not as typed.
         private static void HandleCreate(ServerClient client, string username, string[] parts)
         {
-            if (parts.Length < 3)
-            {
-                Reply(client, "Usage: /kmh guild create <name>");
-                return;
-            }
-            string name = string.Join(" ", parts, 2, parts.Length - 2);
-            if (GuildStore.CreateGuildAndJoinAsAdmin(username, name, out string err))
-            {
-                Reply(client, $"Guild '{name}' created. You are its Admin.");
-                ServerLog.Info($"Guild: {username} created guild '{name}'");
-            }
-            else
-            {
-                Reply(client, $"Could not create guild: {err}");
-            }
+            if (!Rest(client, parts, "create <name>", out string name)) return;
+            bool ok = GuildStore.CreateGuildAndJoinAsAdmin(username, name, out string err);
+            string made = GuildStore.CurrentGuildOf(username) ?? name;
+            Outcome(client, ok, err, $"Guild '{made}' created. You are its Owner.", "Could not create guild", $"{username} created guild '{made}'");
         }
 
         private static void HandleJoin(ServerClient client, string username, string[] parts)
         {
-            if (parts.Length < 3)
-            {
-                Reply(client, "Usage: /kmh guild join <name>");
-                return;
-            }
-            string name = string.Join(" ", parts, 2, parts.Length - 2);
-            if (GuildStore.JoinGuild(username, name, out string err))
-            {
-                Reply(client, $"Joined guild '{name}'.");
-                ServerLog.Info($"Guild: {username} joined guild '{name}'");
-            }
-            else
-            {
-                Reply(client, $"Could not join: {err}");
-            }
+            if (!Rest(client, parts, "join <name>", out string name)) return;
+            bool ok = GuildStore.JoinGuild(username, name, out string err);
+            string joined = GuildStore.CurrentGuildOf(username) ?? name;
+            Outcome(client, ok, err, $"Joined guild '{joined}'.", "Could not join", $"{username} joined guild '{joined}'");
         }
 
         private static void HandleLeave(ServerClient client, string username)
         {
-            if (GuildStore.Leave(username, out string err))
-            {
-                Reply(client, "Left your guild.");
-                ServerLog.Info($"Guild: {username} left their guild");
-            }
-            else
-            {
-                Reply(client, $"Could not leave: {err}");
-            }
+            string guild = GuildStore.CurrentGuildOf(username);
+            bool ok = GuildStore.Leave(username, out string err);
+            Outcome(client, ok, err, "Left your guild.", "Could not leave", $"{username} left '{guild}'");
+            if (ok) GuildHandler.BroadcastToGuild(guild);
         }
 
         private static void HandleList(ServerClient client)
@@ -279,36 +272,27 @@ namespace KMHServerAddon.Features.Guilds.Patches
 
         private static void HandleTransfer(ServerClient client, string username, string[] parts)
         {
-            if (parts.Length < 3)
-            {
-                Reply(client, "Usage: /kmh guild transfer <username>");
-                return;
-            }
+            if (parts.Length < 3) { Reply(client, "Usage: /kmh guild transfer <username>"); return; }
             string target = parts[2];
-            if (GuildStore.TransferAdmin(username, target, out string err))
-            {
-                Reply(client, $"Ownership transferred to {target}. You are now an Admin.");
-                ServerLog.Info($"Guild: {username} transferred guild ownership to {target}");
-            }
-            else
-            {
-                Reply(client, $"Could not transfer: {err}");
-            }
+            Outcome(client, GuildStore.TransferAdmin(username, target, out string err), err,
+                    $"Ownership transferred to {target}. You are now an Admin.", "Could not transfer",
+                    $"{username} transferred guild ownership to {target}");
         }
 
+        // Ranks as GuildPermissions grants them: the creator is the Owner, and a withdrawal is capped by rank.
         private static void HandleHelp(ServerClient client)
         {
             Reply(client, "Colony Nexus guild commands:");
-            Reply(client, "  /kmh guild create <name>      - start a new guild (you become Admin)");
+            Reply(client, "  /kmh guild create <name>      - start a new guild (you become its Owner)");
             Reply(client, "  /kmh guild join <name>        - join an existing guild");
             Reply(client, "  /kmh guild leave              - leave your current guild");
-            Reply(client, "  /kmh guild transfer <user>    - hand Admin to another member");
-            Reply(client, "  /kmh guild invite <user>      - (Admin/Mod) invite a player to join");
-            Reply(client, "  /kmh guild setopen <on|off>   - (Admin) allow anyone to join without an invite");
+            Reply(client, "  /kmh guild transfer <user>    - (Owner) hand ownership to another member");
+            Reply(client, "  /kmh guild invite <user>      - (Moderator+) invite a player to join");
+            Reply(client, "  /kmh guild setopen <on|off>   - (Admin+) allow anyone to join without an invite");
             Reply(client, "  /kmh guild deposit <amount>   - contribute personal silver to the guild vault");
-            Reply(client, "  /kmh guild withdraw <amount>  - (Admin) take silver from the guild vault");
+            Reply(client, "  /kmh guild withdraw <amount>  - take silver from the guild vault (daily cap by rank)");
             Reply(client, "  /kmh guild perks              - show perk levels + next-level costs");
-            Reply(client, "  /kmh guild buyperk <key>      - (Admin) buy a perk level from the vault");
+            Reply(client, "  /kmh guild buyperk <key>      - (Admin+) buy a perk level from the vault");
             Reply(client, "  /kmh guild list               - list every guild + member count");
             Reply(client, "  /kmh guild whoami             - show your current guild");
             Reply(client, "  /kmh guild help               - show this list");

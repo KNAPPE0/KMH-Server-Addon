@@ -48,13 +48,14 @@ namespace KMHServerAddon.Features.Global
 
         public static int Count { get { lock (_lock) return File_.Bans.Count; } }
 
-        // Absent is not "nobody is banned": only an array replaces what is held.
+        // Absent (older Global) keeps what is held; an explicit null means this server may no longer hold the list.
         public static void OnHeartbeatResponse(JToken token)
         {
-            if (!(token is JArray arr)) return;
+            JArray arr = token as JArray;
+            if (arr == null && !(token != null && token.Type == JTokenType.Null)) return;
 
             List<NetworkBanEntry> fresh = new List<NetworkBanEntry>();
-            foreach (JToken t in arr)
+            foreach (JToken t in arr ?? new JArray())
             {
                 if (!(t is JObject o)) continue;
                 string id = (string)o["user_id"] ?? "";
@@ -72,6 +73,8 @@ namespace KMHServerAddon.Features.Global
             lock (_lock)
             {
                 int before = File_.Bans.Count;
+                // Every heartbeat carries the list; an unchanged one is not worth a durable write each time.
+                if (Same(File_.Bans, fresh)) return;
                 _file.Bans = fresh;
                 _file.UpdatedUtc = DateTime.UtcNow.ToString("o");
                 if (!JsonFileStore.Save(KmhDataPaths.NetworkBansFile, _file))
@@ -89,11 +92,21 @@ namespace KMHServerAddon.Features.Global
                 foreach (NetworkBanEntry b in File_.Bans)
                 {
                     if (b == null || !string.Equals(b.UserId, playerGlobalId, StringComparison.Ordinal)) continue;
-                    if (b.UntilUnix != 0 && nowUnix >= b.UntilUnix) return null;
+                    // A lapsed entry says nothing about a later one for the same player.
+                    if (b.UntilUnix != 0 && nowUnix >= b.UntilUnix) continue;
                     return b;
                 }
                 return null;
             }
+        }
+
+        private static bool Same(List<NetworkBanEntry> a, List<NetworkBanEntry> b)
+        {
+            if (a == null || b == null || a.Count != b.Count) return false;
+            for (int i = 0; i < a.Count; i++)
+                if (a[i] == null || a[i].UserId != b[i].UserId || a[i].SteamId64 != b[i].SteamId64
+                    || a[i].Reason != b[i].Reason || a[i].UntilUnix != b[i].UntilUnix) return false;
+            return true;
         }
 
         internal static void ResetForTest() { lock (_lock) _file = new NetworkBanFile(); }

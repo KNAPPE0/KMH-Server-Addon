@@ -98,5 +98,7 @@ namespace KMHServerAddon.Features.Quests.Dto
         [JsonProperty("review_state")]               public string ReviewState             { get; set; } = ReviewNotApplicable;
         [JsonProperty("review_note")]                public string ReviewNote              { get; set; } = "";
         [JsonProperty("review_submitted_utc_ticks")] public long   ReviewSubmittedUtcTicks { get; set; } = 0;
+
+        public QuestEntry ShallowClone() => (QuestEntry)MemberwiseClone();
     }
 }

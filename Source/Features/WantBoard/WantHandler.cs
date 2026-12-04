@@ -8,9 +8,9 @@ namespace KMHServerAddon.Features.WantBoard
         public static void Register()
         {
             KmhRouter.RegisterHandler(KmhProtocol.Kind.WantRequest, OnRequest);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.WantPost,    OnPost);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.WantFulfill, OnFulfill);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.WantCancel,  OnCancel);
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.WantPost,    Util.KmhTradeThrottle.Wrap("want", OnPost));
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.WantFulfill, Util.KmhTradeThrottle.Wrap("want", OnFulfill));
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.WantCancel,  Util.KmhTradeThrottle.Wrap("want", OnCancel));
         }
 
         private static void OnRequest(ServerClient client, KmhEnvelope env) => SendSnapshotTo(client);
@@ -49,7 +49,7 @@ namespace KMHServerAddon.Features.WantBoard
             bool allowDamaged = env?.GetBool("allow_damaged") ?? false;
 
             var op = new Security.KmhOpClaim("want.post", buyer, env);
-            if (!op.Begin()) { SendSnapshotTo(client); Push(client, buyer); return; }
+            if (!op.Begin()) { SendSnapshotTo(client); Treasury.TreasuryHandler.SendSnapshotTo(client); return; }
 
             (long id, string reason) = WantStore.Post(buyer, itemDef, qty, unitPrice, hours, vis,
                 minQ, reqStuff, allowComplex, allowTainted, allowDamaged, priceMilli);
@@ -57,7 +57,7 @@ namespace KMHServerAddon.Features.WantBoard
             KmhRouter.Notify(client, id > 0 ? "positive" : "negative", reason);
             if (id > 0)
             {
-                Push(client, buyer);   // silver escrowed out of the buyer's treasury
+                Treasury.TreasuryHandler.SendSnapshotTo(client);   // silver escrowed out of the buyer's treasury
                 BroadcastSnapshot();
             }
         }
@@ -71,7 +71,7 @@ namespace KMHServerAddon.Features.WantBoard
             if (id <= 0 || qty <= 0) return;
 
             var op = new Security.KmhOpClaim("want.fulfill", seller, env);
-            if (!op.Begin()) { SendSnapshotTo(client); Push(client, seller); return; }
+            if (!op.Begin()) { SendSnapshotTo(client); Treasury.TreasuryHandler.SendSnapshotTo(client); return; }
 
             WantStore.FulfillResult r = WantStore.Fulfill(seller, id, qty);
             if (!r.Ok) op.Release();
@@ -80,7 +80,7 @@ namespace KMHServerAddon.Features.WantBoard
 
             if (r.Ok)
             {
-                Push(client, seller);
+                Treasury.TreasuryHandler.SendSnapshotTo(client);
                 PushUser(r.Buyer);
                 // The buyer did not initiate this, so they are told rather than left to notice it.
                 Notifications.KmhNotify.ToUser(r.Buyer, "positive", "Want fulfilled",
@@ -99,7 +99,7 @@ namespace KMHServerAddon.Features.WantBoard
 
             (bool ok, string reason) = WantStore.Cancel(buyer, id);
             KmhRouter.Notify(client, ok ? "positive" : "negative", reason);
-            if (ok) { Push(client, buyer); BroadcastSnapshot(); }
+            if (ok) { Treasury.TreasuryHandler.SendSnapshotTo(client); BroadcastSnapshot(); }
         }
 
         public static string AdminCancel(long id)
@@ -117,10 +117,7 @@ namespace KMHServerAddon.Features.WantBoard
 
         private static string ItemName(string key) => ItemLabels.ItemLabelCache.LabelFor(key);
 
-        private static void Push(ServerClient client, string user)
-            => KmhRouter.SendTo(client, KmhProtocol.Kind.TreasurySnapshot, Treasury.TreasuryStore.GetSnapshotFor(user));
-
         private static void PushUser(string user)
-            => KmhRouter.SendToUsername(user, KmhProtocol.Kind.TreasurySnapshot, Treasury.TreasuryStore.GetSnapshotFor(user));
+            => Treasury.TreasuryHandler.PushTo(user);
     }
 }

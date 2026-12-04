@@ -218,6 +218,131 @@ namespace KMHServerAddon.Features.Roadworks
                    !ReferenceEquals(a1.Segments, a3.Segments) && a3.Segments.Count == a1.Segments.Count,
                    "a shared list that outlives a revision would hand clients a road map that no longer exists"));
 
+            string churner = "selftest_road_" + System.Guid.NewGuid().ToString("N").Substring(0, 8);
+            var ids = new List<long>();
+            try
+            {
+                long baseId = 900_000_000 + new System.Random().Next(1, 1_000_000) * 100L;
+                long segRev = RoadworksStore.SegmentsRevision;
+                for (int i = 0; i < RoadworksStore.KeepFinishedPerOwner + 3; i++)
+                {
+                    var p = new RoadProject { Id = baseId + i, OwnerUsername = churner, State = RoadProject.StateCancelled, UpdatedUtcTicks = i + 1 };
+                    RoadworksStore.InsertProjectForTest(p); ids.Add(p.Id);
+                }
+                var active = new RoadProject { Id = baseId + 99, OwnerUsername = churner, State = RoadProject.StateBuilding, UpdatedUtcTicks = 0 };
+                RoadworksStore.InsertProjectForTest(active); ids.Add(active.Id);
+                int pruned = RoadworksStore.PruneFinished();
+                bool oldestGone = RoadworksStore.ProjectForTest(baseId) == null && RoadworksStore.ProjectForTest(baseId + 2) == null;
+                bool newestKept = RoadworksStore.ProjectForTest(baseId + RoadworksStore.KeepFinishedPerOwner + 2) != null
+                               && RoadworksStore.ProjectForTest(baseId + 3) != null && RoadworksStore.ProjectForTest(active.Id) != null;
+                bool quiet = RoadworksStore.SegmentsRevision == segRev
+                          && KMHServerAddon.Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Roadworks.RoadworksHandler", "BroadcastSnapshot").Contains("get_SegmentsRevision")
+                          && KMHServerAddon.Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Roadworks.RoadworksStore", "CancelCore").Contains("PruneFinished");
+                r.Add(("Roadworks: finished projects past the kept few are pruned, and a project change is not a world-wide broadcast",
+                       pruned >= 3 && oldestGone && newestKept && quiet, $"pruned={pruned} oldestGone={oldestGone} newestAndActiveKept={newestKept} segmentsQuiet={quiet}"));
+            }
+            finally { foreach (long id in ids) RoadworksStore.RemoveForTest(id, new string[0]); }
+
+            {
+                string tag = System.Guid.NewGuid().ToString("N").Substring(0, 8);
+                string siteOwner = "selftest_rdown_" + tag, kicked = "selftest_rdkick_" + tag, other = "selftest_rdoth_" + tag;
+                const int roadTile = 987_321;
+                long baseId = 950_000_000 + new System.Random().Next(1, 1_000_000) * 10L;
+                long ownersRoad = baseId, theirs = baseId + 1, adminStopped = baseId + 2;
+                try
+                {
+                    Sites.SiteStore.InsertSiteForTest(roadTile, siteOwner, 3);
+                    foreach ((long id, string who) in new[] { (ownersRoad, siteOwner), (theirs, kicked), (adminStopped, other) })
+                        RoadworksStore.InsertProjectForTest(new RoadProject { Id = id, OwnerUsername = who, SiteTile = roadTile, State = RoadProject.StateBuilding, EscrowSilver = 100 });
+                    bool strangerRefused = !RoadworksStore.CancelProjectAsSiteAdmin(kicked, ownersRoad, Sites.SiteStore.CanAdministerTile, out _, out _);
+                    bool adminCancels = RoadworksStore.CancelProjectAsSiteAdmin(siteOwner, adminStopped, Sites.SiteStore.CanAdministerTile, out int toOther, out _)
+                                     && toOther == 100 && Treasury.TreasuryStore.GetPersonalSilver(other) == 100;
+                    RoadworksStore.CancelUnmanaged(Sites.SiteStore.CanManageTile);
+                    bool kickedStopped = RoadworksStore.ProjectForTest(theirs)?.State == RoadProject.StateCancelled
+                                      && Treasury.TreasuryStore.GetPersonalSilver(kicked) == 100
+                                      && RoadworksStore.ProjectForTest(ownersRoad)?.State == RoadProject.StateBuilding;
+                    Sites.SiteStore.RemoveSiteForTest(roadTile);
+                    RoadworksStore.CancelUnmanaged(Sites.SiteStore.CanManageTile);
+                    bool removedStopped = RoadworksStore.ProjectForTest(ownersRoad)?.State == RoadProject.StateCancelled;
+                    // The owner's own refusal reaches them; the site-admin path is only for someone else's road.
+                    string told = null;
+                    var hadOut = SubProtocol.KmhRouter.OutboundForTest;
+                    try
+                    {
+                        SubProtocol.KmhRouter.OutboundForTest = (cl, kind, data) => { if (kind == SubProtocol.KmhProtocol.Kind.Notice) told = Newtonsoft.Json.JsonConvert.SerializeObject(data); };
+                        var owner = new ServerClient(null, null, createListener: false);
+                        owner.GetData<UserFile>(new UserFile { Username = siteOwner });
+                        typeof(RoadworksHandler).GetMethod("OnCancel", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+                            .Invoke(null, new object[] { owner, new SubProtocol.KmhEnvelope(SubProtocol.KmhProtocol.Kind.RoadworksCancel, new { project_id = ownersRoad }) });
+                    }
+                    finally { SubProtocol.KmhRouter.OutboundForTest = hadOut; }
+                    removedStopped = removedStopped && told != null && told.Contains("isn't active");
+                    bool wired = KMHServerAddon.Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Sites.SiteStore", "RunRewardCycle").Contains("CancelUnmanaged")
+                              && KMHServerAddon.Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Sites.SiteStore", "Cancel").Contains("CancelUnmanaged")
+                              && KMHServerAddon.Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Roadworks.RoadworksHandler", "OnCancel").Contains("CancelProjectAsSiteAdmin");
+                    bool ok = strangerRefused && adminCancels && kickedStopped && removedStopped && wired;
+                    r.Add(("Roadworks: a road whose owner no longer manages its site is stopped and refunded, and a site's administrator may stop one",
+                           ok, $"strangerRefused={strangerRefused} adminCancelsRefundsOwner={adminCancels} kickedStopped={kickedStopped} "
+                             + $"removedSiteStopped={removedStopped} wired={wired}"));
+                }
+                finally
+                {
+                    Sites.SiteStore.RemoveSiteForTest(roadTile);
+                    foreach (long id in new[] { ownersRoad, theirs, adminStopped }) RoadworksStore.RemoveForTest(id, new string[0]);
+                    foreach (string u in new[] { siteOwner, kicked, other }) Treasury.TreasuryStore.PurgeOwnerForTest(u);
+                }
+            }
+
+            {
+                string tag = System.Guid.NewGuid().ToString("N").Substring(0, 8);
+                string admin = "selftest_rdadm_" + tag, builder = "selftest_rdbld_" + tag;
+                const int adminTile = 987_322, goneTile = 987_323;
+                long baseId = 960_000_000 + new System.Random().Next(1, 1_000_000) * 10L;
+                long adminRoad = baseId, goneRoad = baseId + 1;
+                var roadEvents = new List<KMH.Sdk.Server.Events.SiteChangedEvent>();
+                System.Action<KMH.Sdk.Server.Events.SiteChangedEvent> onSite = e => { if (e?.Reason == "road_cancelled") lock (roadEvents) roadEvents.Add(e); };
+                var hadOut = SubProtocol.KmhRouter.OutboundForTest;
+                Extensibility.KmhEventBus.Instance.SiteChanged += onSite;
+                try
+                {
+                    Sites.SiteStore.InsertSiteForTest(adminTile, admin, 3);
+                    Sites.SiteStore.InsertSiteForTest(goneTile, builder, 3);
+                    RoadworksStore.InsertProjectForTest(new RoadProject { Id = adminRoad, OwnerUsername = builder, SiteTile = adminTile, State = RoadProject.StateBuilding, EscrowSilver = 100 });
+                    RoadworksStore.InsertProjectForTest(new RoadProject { Id = goneRoad, OwnerUsername = builder, SiteTile = goneTile, State = RoadProject.StateBuilding, EscrowSilver = 50 });
+                    string adminTold = null;
+                    SubProtocol.KmhRouter.OutboundForTest = (cl, kind, data) => { if (kind == SubProtocol.KmhProtocol.Kind.Notice) adminTold = Newtonsoft.Json.JsonConvert.SerializeObject(data); };
+                    var adminClient = new ServerClient(null, null, createListener: false);
+                    adminClient.GetData<UserFile>(new UserFile { Username = admin });
+                    typeof(RoadworksHandler).GetMethod("OnCancel", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+                        .Invoke(null, new object[] { adminClient, new SubProtocol.KmhEnvelope(SubProtocol.KmhProtocol.Kind.RoadworksCancel, new { project_id = adminRoad }) });
+                    SubProtocol.KmhRouter.OutboundForTest = hadOut;
+                    int boards = RoadworksHandler.BroadcastsForTest;
+                    var removed = Sites.SiteStore.Cancel(builder, goneTile);
+                    bool boardRefreshed = removed.ok && RoadworksStore.ProjectForTest(goneRoad)?.State == RoadProject.StateCancelled
+                                       && RoadworksHandler.BroadcastsForTest > boards;
+
+                    List<string> owners;
+                    lock (roadEvents) owners = roadEvents.FindAll(e => e.Tile == adminTile || e.Tile == goneTile).ConvertAll(e => e.OwnerUsername);
+                    bool ownerNamed = owners.Count == 2 && owners.TrueForAll(o => o == builder);
+                    int notices = Notifications.NotificationStore.PeekForUser(builder).FindAll(n => n.Title == "Road project stopped").Count;
+                    bool adminWording = adminTold != null && adminTold.Contains("refunded to " + builder);
+                    r.Add(("Roadworks: a cancelled road's site event names the road's owner, whoever stopped it",
+                           ownerNamed, $"event owners=[{string.Join(", ", owners)}] (expected {builder} twice)"));
+                    r.Add(("Roadworks: a road stopped by a site administrator or by the server is announced to its owner, and the administrator is told whose silver it was",
+                           notices == 2 && adminWording, $"ownerNotices={notices} (expected 2) adminTold={adminTold ?? "nothing"}"));
+                    r.Add(("Roadworks: removing a site refreshes the roadworks board when it stops roads on it",
+                           boardRefreshed, $"siteRemoved={removed.ok} roadCancelled={RoadworksStore.ProjectForTest(goneRoad)?.State} broadcasts={RoadworksHandler.BroadcastsForTest - boards}"));
+                }
+                finally
+                {
+                    SubProtocol.KmhRouter.OutboundForTest = hadOut;
+                    Extensibility.KmhEventBus.Instance.SiteChanged -= onSite;
+                    Sites.SiteStore.RemoveSiteForTest(adminTile); Sites.SiteStore.RemoveSiteForTest(goneTile);
+                    foreach (long id in new[] { adminRoad, goneRoad }) RoadworksStore.RemoveForTest(id, new string[0]);
+                    foreach (string u in new[] { admin, builder }) { Treasury.TreasuryStore.PurgeOwnerForTest(u); Notifications.NotificationStore.ClearUser(u); }
+                }
+            }
+
             var s = new RoadNetworkState();
             r.Add(("Roadworks: a new network is empty and at revision 0",
                    s.Segments.Count == 0 && s.Projects.Count == 0 && s.Revision == 0 && s.NextProjectId == 1, ""));

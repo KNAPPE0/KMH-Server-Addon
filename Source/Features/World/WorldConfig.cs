@@ -27,11 +27,7 @@ namespace KMHServerAddon.Features.World
             return cfg;
         }
 
-        public static void EnsureGenerated()
-        {
-            if (!System.IO.File.Exists(KmhDataPaths.WorldConfigFile))
-                JsonFileStore.Save(KmhDataPaths.WorldConfigFile, new WorldConfig());
-        }
+        public static void EnsureGenerated() => JsonFileStore.SaveIfMissing(KmhDataPaths.WorldConfigFile, () => new WorldConfig());
 
         public static void Reload() => _current = LoadOrDefault();
 
@@ -48,10 +44,8 @@ namespace KMHServerAddon.Features.World
             WorldQuests ??= new WorldQuestSettings();
             Events.Clamp();
             WorldQuests.Clamp();
-            HousePoolSeed = Bound(HousePoolSeed, 0, 100_000_000);
+            HousePoolSeed = Util.KmhSafe.Clamp(HousePoolSeed, 0, 100_000_000);
         }
-
-        internal static int Bound(int v, int lo, int hi) => v < lo ? lo : (v > hi ? hi : v);
 
         public bool WeatherDefAllowed(string defName) => Events.Weather.Allowed(defName);
         public bool ObjectiveAllowed(string objective) => WorldQuests.ObjectiveAllowed(objective);

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading.Tasks;
 using Kmh.Discord.Wire;
 using KMHServerAddon.Features.ItemLabels;
+using KMHServerAddon.Features.LinkedAccounts;
 using KMHServerAddon.Util;
 using KMHServerAddon.Features.Marketplace;
 using KMHServerAddon.Features.Marketplace.Dto;
@@ -17,6 +18,10 @@ namespace KMHServerAddon.Features.Discord
     internal static class DiscordBrowseCommands
     {
         private const int PageSize = 8;
+
+        // A search scans tens of thousands of labels, so the query is cut to a label's length.
+        internal static string CapQuery(string q)
+            => q != null && q.Length > Util.KmhSafe.MaxLabelLength ? q.Substring(0, Util.KmhSafe.MaxLabelLength) : q;
 
         public static async Task<bool> TryHandleAsync(KmhDiscordMessage raw, string cmd, string[] parts)
         {
@@ -138,8 +143,8 @@ namespace KMHServerAddon.Features.Discord
 
         private static async Task HandleQuests(KmhDiscordMessage raw, string[] parts)
         {
-            string callerUser = DiscordCommandUtil.LinkedUsername(raw);
-            QuestSnapshot snap = QuestStore.BuildSnapshot(callerUser ?? "");
+            // The public view: the reply lands in a shared channel, where a guild-only quest must not appear.
+            QuestSnapshot snap = QuestStore.BuildSnapshot("");
             List<QuestEntry> rows = snap?.Quests ?? new List<QuestEntry>();
 
             List<QuestEntry> open = new List<QuestEntry>();
@@ -181,10 +186,7 @@ namespace KMHServerAddon.Features.Discord
                 }
                 if (!string.IsNullOrEmpty(q.Description))
                 {
-                    string desc = q.Description.Length > 200
-                        ? q.Description.Substring(0, 197) + "…"
-                        : q.Description;
-                    body += $"\n{DiscordText.Escape(desc)}";
+                    body += $"\n{DiscordText.Escape(Util.KmhSafe.Clip(q.Description, 200))}";
                 }
                 body += $"\n_{FormatExpiry(q.ExpiresUtcTicks)}_";
                 eb.AddField($"#{q.Id} · {title}", body, inline: false);
@@ -201,12 +203,11 @@ namespace KMHServerAddon.Features.Discord
 
         private static async Task HandleTreasury(KmhDiscordMessage raw)
         {
-            string callerUser = DiscordCommandUtil.LinkedUsername(raw);
+            await DiscordIdentity.ConfirmAsync(raw?.Author?.Id ?? 0, DiscordIdentity.Act).ConfigureAwait(false);
+            string callerUser = DiscordCommandUtil.LinkedUsername(raw, DiscordIdentity.Act);
             if (string.IsNullOrEmpty(callerUser))
             {
-                await raw.Channel.SendMessageAsync(
-                    "Link your Discord first (`!kmh-link <code>` after running `/kmh link` in-game) " +
-                    "to view your treasury.")
+                await raw.Channel.SendMessageAsync(DiscordCommandUtil.NotLinkedRefusal(DiscordIdentity.Unlinked, "to view your treasury"))
                     .ConfigureAwait(false);
                 return;
             }
@@ -239,7 +240,7 @@ namespace KMHServerAddon.Features.Discord
                 {
                     sb.Append(items[i].Value.ToString().PadLeft(6))
                       .Append("× ")
-                      .Append(ItemLabelCache.LabelFor(items[i].Key))
+                      .Append(DiscordText.InCode(ItemLabelCache.LabelFor(items[i].Key)))
                       .Append('\n');
                 }
                 if (items.Count > max) sb.Append("… and ").Append(items.Count - max).Append(" more\n");
@@ -263,10 +264,9 @@ namespace KMHServerAddon.Features.Discord
                     .ConfigureAwait(false);
                 return;
             }
-            string query = DiscordCommandUtil.JoinFrom(parts, 1).Trim();
+            string query = CapQuery(DiscordCommandUtil.JoinFrom(parts, 1).Trim());
             if (string.IsNullOrEmpty(query)) return;
 
-            string callerUser = DiscordCommandUtil.LinkedUsername(raw);
             MarketplaceSnapshot snap = MarketplaceStore.BuildSnapshot("");
             List<MarketplaceListing> hits = new List<MarketplaceListing>();
             if (snap?.Listings != null)
@@ -281,12 +281,12 @@ namespace KMHServerAddon.Features.Discord
             }
 
             KmhEmbedSpecBuilder eb = new KmhEmbedSpecBuilder()
-                .WithTitle($"Search: {query}")
+                .WithTitle($"Search: {DiscordText.SafeName(query)}")
                 .WithColor(0xFFC461);
 
             if (hits.Count == 0)
             {
-                eb.WithDescription($"_No open listings match `{query}`._");
+                eb.WithDescription($"_No open listings match `{DiscordText.InCode(query)}`._");
                 await raw.Channel.SendMessageAsync(embed: eb.Build()).ConfigureAwait(false);
                 return;
             }
@@ -317,7 +317,7 @@ namespace KMHServerAddon.Features.Discord
                     .ConfigureAwait(false);
                 return;
             }
-            string query = DiscordCommandUtil.JoinFrom(parts, 1).Trim();
+            string query = CapQuery(DiscordCommandUtil.JoinFrom(parts, 1).Trim());
             if (string.IsNullOrEmpty(query)) return;
 
             string defName = ItemLabelCache.ResolveDefNameByQuery(query, out List<string> candidates);
@@ -331,7 +331,6 @@ namespace KMHServerAddon.Features.Discord
                 defName = query.Replace(' ', '_');
             }
 
-            string callerUser = DiscordCommandUtil.LinkedUsername(raw);
             MarketplaceSnapshot snap = MarketplaceStore.BuildSnapshot("");
             List<MarketplaceListing> matches = new List<MarketplaceListing>();
             if (snap?.Listings != null)
@@ -346,7 +345,7 @@ namespace KMHServerAddon.Features.Discord
             string label = ItemLabelCache.LabelFor(defName);
             string emoji = DiscordItemIconMap.EmojiFor(defName);
             KmhEmbedSpecBuilder eb = new KmhEmbedSpecBuilder()
-                .WithTitle($"{emoji} Price compare · {label}")
+                .WithTitle($"{emoji} Price compare · {DiscordText.Escape(label)}")
                 .WithColor(0xFFC461);
 
             if (matches.Count == 0)
@@ -382,7 +381,8 @@ namespace KMHServerAddon.Features.Discord
 
         private static async Task HandleHistory(KmhDiscordMessage raw, string[] parts)
         {
-            string callerUser = DiscordCommandUtil.LinkedUsername(raw);
+            await DiscordIdentity.ConfirmAsync(raw?.Author?.Id ?? 0, DiscordIdentity.Act).ConfigureAwait(false);
+            string callerUser = DiscordCommandUtil.LinkedUsername(raw, DiscordIdentity.Act);
             if (string.IsNullOrEmpty(callerUser))
             {
                 await raw.Channel.SendMessageAsync(
@@ -415,13 +415,13 @@ namespace KMHServerAddon.Features.Discord
                 string when = TryFormatRelative(tx.UtcTicks);
                 string what = string.IsNullOrEmpty(tx.ItemDefName)
                     ? $"`{tx.Amount}s`"
-                    : $"`{tx.Amount}× {ItemLabelCache.LabelFor(tx.ItemDefName)}`";
+                    : $"`{tx.Amount}× {DiscordText.InCode(ItemLabelCache.LabelFor(tx.ItemDefName))}`";
                 string by = string.IsNullOrEmpty(tx.Username) ? "-" : tx.Username;
                 sb.Append(when).Append(" · **").Append(tx.Kind).Append("** · ").Append(what);
                 if (!string.Equals(by, callerUser, StringComparison.OrdinalIgnoreCase))
                     sb.Append(" · _by ").Append(DiscordText.Escape(by)).Append('_');
                 if (!string.IsNullOrEmpty(tx.Note))
-                    sb.Append(" · `").Append(tx.Note).Append('`');
+                    sb.Append(" · `").Append(DiscordText.InCode(tx.Note)).Append('`');
                 sb.Append('\n');
             }
             eb.WithDescription(sb.ToString());
@@ -447,47 +447,36 @@ namespace KMHServerAddon.Features.Discord
                 return;
             }
 
-            string query = parts.Length >= 2 ? DiscordCommandUtil.JoinFrom(parts, 1).Trim() : "";
+            string query = parts.Length >= 2 ? CapQuery(DiscordCommandUtil.JoinFrom(parts, 1).Trim()) : "";
             List<KeyValuePair<string, string>> sample = ItemLabelCache.Sample(query, 25);
 
             System.Text.StringBuilder sb = new System.Text.StringBuilder();
             sb.Append("```\n");
             foreach (KeyValuePair<string, string> kv in sample)
             {
-                sb.Append(kv.Key.PadRight(28)).Append("  ").Append(kv.Value).Append('\n');
+                sb.Append(DiscordText.InCode(kv.Key).PadRight(28)).Append("  ").Append(DiscordText.InCode(kv.Value)).Append('\n');
             }
             sb.Append("```");
             eb.WithDescription(sb.ToString());
             if (!string.IsNullOrEmpty(query))
-                eb.WithFooter($"Showing {sample.Count} matches for `{query}`");
+                eb.WithFooter($"Showing {sample.Count} matches for `{DiscordText.InCode(query)}`");
             else
                 eb.WithFooter($"Showing first {sample.Count} alphabetically - `!kmh-items <query>` to filter");
 
             await raw.Channel.SendMessageAsync(embed: eb.Build()).ConfigureAwait(false);
         }
 
-        private static string TryFormatRelative(long utcTicks)
+        // Discord shows <t:unix:R> in each reader's own clock; null when the ticks are not a time it can show.
+        private static string Relative(long utcTicks)
         {
-            if (utcTicks <= 0) return "(?)";
-            try
-            {
-                DateTime utc = new DateTime(utcTicks, DateTimeKind.Utc);
-                long unix    = ((DateTimeOffset)utc).ToUnixTimeSeconds();
-                return $"<t:{unix}:R>";
-            }
-            catch { return "(?)"; }
+            if (utcTicks <= 0) return null;
+            try { return $"<t:{((DateTimeOffset)new DateTime(utcTicks, DateTimeKind.Utc)).ToUnixTimeSeconds()}:R>"; }
+            catch (ArgumentOutOfRangeException) { return null; }
         }
 
+        private static string TryFormatRelative(long utcTicks) => Relative(utcTicks) ?? "(?)";
+
         private static string FormatExpiry(long utcTicks)
-        {
-            if (utcTicks <= 0) return "never expires";
-            try
-            {
-                DateTime utc = new DateTime(utcTicks, DateTimeKind.Utc);
-                long unix    = ((DateTimeOffset)utc).ToUnixTimeSeconds();
-                return $"expires <t:{unix}:R>";
-            }
-            catch { return "expires (unknown)"; }
-        }
+            => utcTicks <= 0 ? "never expires" : Relative(utcTicks) is string r ? "expires " + r : "expires (unknown)";
     }
 }

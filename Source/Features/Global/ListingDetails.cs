@@ -9,6 +9,31 @@ namespace KMHServerAddon.Features.Global
     internal static class ListingLimits
     {
         public const int Tagline = 90, Announcement = 280, Maintenance = 200, Url = 512;
+        public const int Name = 64, Region = 64, Language = 32, Languages = 8;
+
+        // Global refuses the whole push over one over-long value, so it is cut here to Global's limit.
+        public static string Cut(string s, int max)
+        {
+            s = (s ?? "").Trim();
+            if (s.Length <= max) return s;
+            int cut = char.IsHighSurrogate(s[max - 1]) ? max - 1 : max;
+            return s.Substring(0, cut).TrimEnd();
+        }
+
+        // One over-long language refuses every field, so such entries are left off.
+        public static string[] LanguagesFor(string[] raw)
+        {
+            List<string> kept = new List<string>();
+            if (raw != null)
+                foreach (string l in raw)
+                {
+                    string t = (l ?? "").Trim();
+                    if (t.Length == 0 || t.Length > Language) continue;
+                    kept.Add(t);
+                    if (kept.Count >= Languages) break;
+                }
+            return kept.ToArray();
+        }
         private static readonly Regex Digits = new Regex(@"^[0-9]{1,20}\z", RegexOptions.CultureInvariant);
         private static readonly Regex CollectionId = new Regex(@"[?&]id=([0-9]{1,20})(?:&|\z)", RegexOptions.CultureInvariant);
         private static readonly string[] DateFormats =
@@ -95,6 +120,10 @@ namespace KMHServerAddon.Features.Global
             if (!TryMaintenanceUntil(cfg.MaintenanceUntilUtc, out _))
                 Bad("LISTING-MAINTENANCE-TIME", $"MaintenanceUntilUtc '{cfg.MaintenanceUntilUtc}' is not a date and time.",
                     "Write it in UTC as 2026-10-12 18:00, or leave it blank.");
+            if ((cfg.Region ?? "").Trim().Length > Region)
+                Bad("LISTING-REGION", $"Region is longer than {Region} characters, so it is shortened on the listing.", "Use a shorter Listing.Region.");
+            if (cfg.Languages != null && Array.Exists(cfg.Languages, l => (l ?? "").Trim().Length > Language))
+                Bad("LISTING-LANGUAGE", $"A language longer than {Language} characters is left off the listing.", "Use short language codes such as en or de.");
             if (cfg.Whitelist && string.IsNullOrWhiteSpace(cfg.ApplyUrl))
                 found.Add(new GlobalFinding
                 {

@@ -45,19 +45,36 @@ namespace KMHServerAddon.Features.Enforcement
             if (client == null) return false;
             LastPush last = _lastPush.GetOrCreateValue(client);
             lock (last)
-            {
                 if (last.Hash == hash && now - last.At < RepushAfter) return false;
-                last.Hash = hash; last.At = now;
-                return true;
-            }
+            // Per user too, or every reconnect streams the whole profile again.
+            string user = client.GetData<UserFile>()?.Username;
+            if (!string.IsNullOrEmpty(user))
+                lock (_userPushLock)
+                    if (!_userPushes.Allow(user + "|" + hash, now.Ticks, PushesPerUser, PushWindowSeconds)) return false;
+            lock (last) { last.Hash = hash; last.At = now; }
+            return true;
+        }
+
+        internal const int PushesPerUser = 3, PushWindowSeconds = 600;
+        private static readonly object _userPushLock = new object();
+        private static readonly Util.KmhRateWindow _userPushes = new Util.KmhRateWindow();
+
+        // An abandoned transfer does not count, so a reconnect after a dropped push still gets the profile.
+        internal static void RefundUserPush(ServerClient client, string hash)
+        {
+            string user = client?.GetData<UserFile>()?.Username;
+            if (!string.IsNullOrEmpty(user)) lock (_userPushLock) _userPushes.RefundLast(user + "|" + hash);
         }
 
         private static void OnSetEnabled(ServerClient client, KmhEnvelope env)
         {
             if (!IsAdmin(client)) { KmhRouter.Notify(client, "negative", "Config enforcement is admin-only."); return; }
             bool enabled = env?.GetBool("enabled", false) ?? false;
-            EnforcementConfig cfg = EnforcementConfig.Current;
-            cfg.Enabled = enabled; cfg.Save();
+            if (!EnforcementConfig.Current.SetEnabled(enabled))
+            {
+                KmhRouter.Notify(client, "negative", "Could not save Enforcement.json - enforcement is unchanged.");
+                return;
+            }
             BroadcastSnapshot();
             if (!enabled) SendRestoreToAll();
             ServerLog.Info($"Enforcement {(enabled ? "ENABLED" : "DISABLED")} in-game by {client.GetData<UserFile>()?.Username}");
@@ -96,6 +113,7 @@ namespace KMHServerAddon.Features.Enforcement
         private static object BuildSnapshotPayload(ServerClient client)
         {
             EnforcementConfig cfg = EnforcementConfig.Current;
+            EnforcementProfile.Profile profile = EnforcementProfile.Current;
             bool isAdmin = client?.GetData<UserFile>()?.IsAdmin == true;
             return new
             {
@@ -104,10 +122,10 @@ namespace KMHServerAddon.Features.Enforcement
                 preserve_personal = cfg.PreservePersonalFields,
                 is_admin         = isAdmin,
                 safe_mods        = cfg.SafeMods ?? Array.Empty<string>(),
-                has_profile      = EnforcementProfile.HasProfile,
-                profile_files    = EnforcementProfile.FileCount,
-                profile_hash     = EnforcementProfile.Hash,
-                profile_revision = EnforcementProfile.Revision,
+                has_profile      = profile.Zip.Length > 0,
+                profile_files    = profile.FileCount,
+                profile_hash     = profile.Hash,
+                profile_revision = profile.Revision,
                 // ModSync rides this snapshot so a client decides and applies both in one transaction.
                 mod_order        = Mods.ModProfile.Current.Order.ToArray(),
                 mod_order_hash   = Mods.ModProfile.Current.OrderHash,
@@ -119,8 +137,6 @@ namespace KMHServerAddon.Features.Enforcement
             if (client == null) return;
             KmhRouter.SendTo(client, KmhProtocol.Kind.EnforcementSnapshot, BuildSnapshotPayload(client));
         }
-
-        internal static void BroadcastSnapshotPublic() => BroadcastSnapshot();
 
         public static void BroadcastSnapshot()
         {
@@ -136,24 +152,34 @@ namespace KMHServerAddon.Features.Enforcement
 
         public static void PushProfileTo(ServerClient client)
         {
-            if (client == null || !EnforcementProfile.HasProfile) return;
+            EnforcementProfile.Profile profile = EnforcementProfile.Current;
+            if (client == null || profile.Zip.Length == 0) return;
+            _ = PushProfileAsync(client, profile, () => Features.Transport.KmhApiServer.QueuedBytesFor(client), Features.Media.KmhMediaHandler.PaceGiveUpMs);
+        }
+
+        // Paced against the outbox like media: queued at once, a profile past the 8 MB cap dropped its player on every try.
+        internal static async System.Threading.Tasks.Task<bool> PushProfileAsync(ServerClient client, EnforcementProfile.Profile profile,
+                                                                                 Func<long> queued, int giveUpMs)
+        {
             try
             {
-                byte[] bytes = EnforcementProfile.SerializeBytes();
-                string hash  = EnforcementProfile.Hash;
+                byte[] bytes = profile.Zip;
+                string hash  = profile.Hash;
                 int chunkCount = (bytes.Length + ChunkRawBytes - 1) / ChunkRawBytes;
 
                 if (!KmhRouter.SendTo(client, KmhProtocol.Kind.EnforcementProfileBegin, new
                 {
                     hash,
-                    file_count  = EnforcementProfile.FileCount,
+                    file_count  = profile.FileCount,
                     chunk_count = chunkCount,
                     total_bytes = bytes.Length,
                 }))
-                { LogPushAbandoned(client, 0, chunkCount); return; }
+                { LogPushAbandoned(client, 0, chunkCount); RefundUserPush(client, hash); return false; }
 
                 for (int i = 0; i < chunkCount; i++)
                 {
+                    if (!await Features.Media.KmhMediaHandler.WaitForRoomAsync(queued, Features.Media.KmhMediaHandler.PaceBytes, giveUpMs).ConfigureAwait(false))
+                    { LogPushAbandoned(client, i, chunkCount); RefundUserPush(client, hash); return false; }
                     int off = i * ChunkRawBytes;
                     int len = Math.Min(ChunkRawBytes, bytes.Length - off);
                     // One refused chunk means the peer is gone; the rest would be thousands of failed writes for nothing.
@@ -163,12 +189,12 @@ namespace KMHServerAddon.Features.Enforcement
                         index = i,
                         data  = Convert.ToBase64String(bytes, off, len),
                     }))
-                    { LogPushAbandoned(client, i, chunkCount); return; }
+                    { LogPushAbandoned(client, i, chunkCount); RefundUserPush(client, hash); return false; }
                 }
 
-                KmhRouter.SendTo(client, KmhProtocol.Kind.EnforcementProfileEnd, new { hash });
+                return KmhRouter.SendTo(client, KmhProtocol.Kind.EnforcementProfileEnd, new { hash });
             }
-            catch (Exception ex) { ServerLog.Warn($"Enforcement: profile push failed: {ex.Message}"); }
+            catch (Exception ex) { ServerLog.Warn($"Enforcement: profile push failed: {ex.Message}"); return false; }
         }
 
         private static void LogPushAbandoned(ServerClient client, int sent, int total)

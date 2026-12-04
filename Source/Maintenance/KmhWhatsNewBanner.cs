@@ -7,7 +7,22 @@ namespace KMHServerAddon.Maintenance
     {
         internal static string[] LinesForTest => LinesFor("1.3.0.0");
 
-        private static readonly string[] PatchHighlights =
+        private static readonly string[] Release =
+        {
+            "New in v1.4.0:",
+            "  - Every v1.3.1 client still connects: the protocol stays at v3, so players can update the Colony Nexus mod at their own pace.",
+            "  - Fourth game speed for every player with the 1.4.0 client, on by default. FourthSpeed=false in Config/Features.json keeps it for RimWorld Together admins in development mode; 'kmh reload features' applies a change live. Server timers run on real time, so a faster game earns nothing faster.",
+            "  - Discord linking, redesigned: players link Discord once on their Colony Nexus account, and this server asks each of them in game before it uses that link. /kmh link codes keep working while LegacyCodeLinking is on. Discord Administrators are moderators only while Roles.TrustGuildAdministrators is true; an updated server keeps true, so nothing changes until you turn it off.",
+            "  - 'kmh doctor' now checks the Discord bot and every Discord id, and warns when no owner is set or when Colony Nexus players never reach the API port; 'kmh discord test' posts a test line.",
+            "  - A setup wizard: 'KMHServerAddon setup' checks, configures, backs up, restores, updates and rolls back this server. See 'Quick start' in SETUP.txt.",
+            "  - Lighter joins and refreshes: each join's boards are sent once, an open window that asks again for a board that has not changed gets a few bytes instead of the whole board, and catalogs this server already holds are not uploaded again.",
+            "  - Less work per player: a snapshot is built once per refresh for everyone who sees the same thing, and world progress is saved on a timer.",
+            "  - Value stays where it belongs: a deposit approved in time is completed even if it arrives late, exactly once; house tax that could not be credited is held for the house pool ('kmh recover retry' sends it there, 'refund' refuses it); a developers-only report is relayed only by the server it was written on.",
+            "  - Hardening and many fixes from a full review: trading, guilds, sites, Discord, backups and recovery.",
+            "  - The unused Discord icon files are no longer installed; an existing KMH-Data/Icons folder is left alone and can be deleted.",
+        };
+
+        private static readonly string[] Patch1312Highlights =
         {
             "New in v1.3.1.2:",
             "  - RimWorld Together 26.11.21.1 support: on its first start the add-on renames each player's save and each RimWorld Together guild file to the names that release looks for, so returning players keep their colony. Never start 26.11.21.1 with an older Colony Nexus.",
@@ -18,15 +33,25 @@ namespace KMHServerAddon.Maintenance
             "  - A gravship landing the server already recorded no longer disconnects the player when their game lands there again after losing its save (a crash or a dropped connection after the landing).",
             "  - A second player starting \"The Gravship\" (every such colony starts on the same orbit tile) is no longer disconnected; another player's settlement and map are still never changed.",
             "  - The site output picker offers every eligible item on large modpacks (steel, stone, wood and crops were missing), shows the skill a site of it would use, and leaves out items a site cannot be built on.",
-            "",
+        };
+
+        private static readonly string[] PatchHighlights =
+        {
             "New in v1.3.1.1:",
             "  - Enforcing servers show up in RimWorld Together's server browser again.",
             "  - A mod list Colony Nexus kept from before a reinstall is replaced on the next heartbeat.",
         };
 
-        private static readonly string[] SameSeriesNote =
+        private static readonly string[] KeptNote =
         {
-            "Your configs and data are unchanged, and every v1.3.1 client still connects.",
+            "Your configs are unchanged apart from new settings added with their defaults, and every v1.3.1 client still connects.",
+        };
+
+        // Every update to 1.4.0 moves the treasury, whatever it does to configs.
+        private static readonly string[] TreasuryNote =
+        {
+            "The treasury now keeps one file per vault, with the old Treasury.json kept beside it as a backup.",
+            "Going back to an older Colony Nexus needs 'kmh treasury-store export-legacy' first - see 'Updating to 1.4.0' in SETUP.txt.",
             "",
         };
 
@@ -40,7 +65,7 @@ namespace KMHServerAddon.Maintenance
             "  2. Your tunable configs are REGENERATED from v1.3.1 defaults, not migrated - values you set are replaced. Your originals are copied to a 'premigration-config' folder under KMH-Data-Backups first, and boot refuses to migrate at all if that copy cannot be made and verified. Global.json, Staff.json and the Discord config are never regenerated.",
             "",
             "New in v1.3.1:",
-            "  - Guild Federation (on by default): guilds on different servers join one federation, with members, a leader, weekly objectives, renown levels and small local bonuses. Nothing - no silver, items or resources - moves between servers. To work it gives this server a private Colony Nexus Global identity that is never listed; 'kmh setup info' shows what is sent, and 'kmh global disable' or Features.json GuildFederation=false turns it off.",
+            "  - Guild Federation: guilds on different servers join one federation, with members, a leader, weekly objectives, renown levels and small local bonuses. Nothing - no silver, items or resources - moves between servers. A server listed on Colony Nexus Global federates through its listing; an unlisted one needs a private Colony Nexus Global identity, which stays off until you turn it on ('KMHServerAddon setup configure', or BackendIdentity=true in Config/Global.json). 'kmh setup info' shows what is sent, and 'kmh global disable' stops it.",
             "  - The Connected Treasury (moving silver between servers) is OFF in this release, whatever your old 'Connected' setting was.",
             "  - Colony Nexus Global: run 'kmh global setup' to link an owner account and choose whether the browser lists this server. Listing is your choice; 'kmh global disable' takes you back out. Your account approves the link in a browser; the server proves itself with a signing key it generates and never sends.",
             "  - A new signing key without a new identity: 'kmh global rotate' replaces a key that still works, 'kmh global recover' one you lost or that Global refuses, and 'kmh global rebind <code>' is the operator-assisted path. SETUP.txt explains each.",
@@ -68,14 +93,18 @@ namespace KMHServerAddon.Maintenance
             "  - New commands: 'kmh roadworks', 'kmh frontier', and 'kmh worldquest deliver' to credit a delivery lost to a disconnect.",
         };
 
-        // A server already on this series saw the v1.3.1 upgrade notes; its configs are not regenerated again.
+        // Only an update from before v1.3.1 regenerates configs; from v1.3.1 on they are kept, so that warning is not repeated.
         internal static string[] LinesFor(string fromBuild)
         {
-            var cur = typeof(KmhWhatsNewBanner).Assembly.GetName().Version;
-            bool sameSeries = System.Version.TryParse(fromBuild, out var v)
-                && v.Major == cur.Major && v.Minor == cur.Minor && v.Build == cur.Build;
-            return sameSeries ? SameSeriesNote.Concat(PatchHighlights).ToArray()
-                              : PatchHighlights.Concat(new[] { "" }).Concat(Highlights).ToArray();
+            bool parsed = System.Version.TryParse(fromBuild, out var v);
+            bool kept = parsed && v >= new System.Version(1, 3, 1);
+            bool missed1312 = !parsed || v < new System.Version(1, 3, 1, 2);
+            bool missedPatch = !parsed || v < new System.Version(1, 3, 1, 1);
+            IEnumerable<string> lines = (kept ? KeptNote : new string[0]).Concat(TreasuryNote).Concat(Release);
+            if (missed1312) lines = lines.Concat(new[] { "" }).Concat(Patch1312Highlights);
+            if (missedPatch) lines = lines.Concat(new[] { "" }).Concat(PatchHighlights);
+            if (!kept) lines = lines.Concat(new[] { "" }).Concat(Highlights);
+            return lines.ToArray();
         }
 
         internal static string Title(string fromBuild) => string.IsNullOrWhiteSpace(fromBuild)

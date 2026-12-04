@@ -23,10 +23,22 @@ namespace KMHServerAddon.Features.Enforcement
         {
             switch ((flag ?? "").Trim().ToLowerInvariant())
             {
-                case "admin_bypass":      if (AdminBypass == value) return false; AdminBypass = value; Save(); return true;
-                case "preserve_personal": if (PreservePersonalFields == value) return false; PreservePersonalFields = value; Save(); return true;
+                case "admin_bypass":      return AdminBypass != value && Commit(() => AdminBypass = value);
+                case "preserve_personal": return PreservePersonalFields != value && Commit(() => PreservePersonalFields = value);
                 default: return false;
             }
+        }
+
+        public bool SetEnabled(bool on) => Commit(() => Enabled = on);
+
+        // A refused write puts every field back, so enforcement never runs on a setting the next boot forgets.
+        private bool Commit(Action change)
+        {
+            var was = (Enabled, AdminBypass, PreservePersonalFields, SafeMods);
+            change();
+            if (Save()) return true;
+            (Enabled, AdminBypass, PreservePersonalFields, SafeMods) = was;
+            return false;
         }
 
         private static EnforcementConfig _current;
@@ -44,15 +56,15 @@ namespace KMHServerAddon.Features.Enforcement
 
         public static void Reload() => _current = LoadOrDefault();
 
-        public void Save()
+        private bool Save()
         {
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(KmhDataPaths.EnforcementConfigFile));
-                JsonFileStore.Save(KmhDataPaths.EnforcementConfigFile, this);
+                if (!JsonFileStore.Save(KmhDataPaths.EnforcementConfigFile, this)) return false;
                 _current = this;
+                return true;
             }
-            catch (Exception ex) { ServerLog.Warn($"Could not save Enforcement.json: {ex.Message}"); }
+            catch (Exception ex) { ServerLog.Warn($"Could not save Enforcement.json: {ex.Message}"); return false; }
         }
 
         public bool IsSafe(string modId)
@@ -68,19 +80,14 @@ namespace KMHServerAddon.Features.Enforcement
         {
             if (string.IsNullOrWhiteSpace(modId)) return false;
             if (IsSafe(modId)) return false;
-            SafeMods = (SafeMods ?? Array.Empty<string>()).Append(modId.Trim()).ToArray();
-            Save();
-            return true;
+            return Commit(() => SafeMods = (SafeMods ?? Array.Empty<string>()).Append(modId.Trim()).ToArray());
         }
 
         public bool RemoveSafe(string modId)
         {
             if (string.IsNullOrWhiteSpace(modId) || SafeMods == null) return false;
             string[] kept = SafeMods.Where(s => !string.Equals((s ?? "").Trim(), modId.Trim(), StringComparison.OrdinalIgnoreCase)).ToArray();
-            if (kept.Length == SafeMods.Length) return false;
-            SafeMods = kept;
-            Save();
-            return true;
+            return kept.Length != SafeMods.Length && Commit(() => SafeMods = kept);
         }
 
         public static void EnsureGenerated()
@@ -89,7 +96,6 @@ namespace KMHServerAddon.Features.Enforcement
             if (File.Exists(path)) return;
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(path));
                 JsonFileStore.Save(path, BuildDefaultFile());
             }
             catch (Exception ex) { ServerLog.Warn($"Could not generate Enforcement.json: {ex.Message}"); }

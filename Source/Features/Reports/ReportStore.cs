@@ -20,7 +20,7 @@ namespace KMHServerAddon.Features.Reports
         }
         private static string Dir => _dirForTest ?? KmhDataPaths.ReportsDir;
 
-        // Read from disk once, then kept current by Add and Update, so a pass never re-reads every report.
+        // Read from disk once, then kept current by Add and Change, so a pass never re-reads every report.
         private static HashSet<string> _pending;
 
         public static List<string> PendingIds()
@@ -71,12 +71,6 @@ namespace KMHServerAddon.Features.Reports
 
         public static int PendingCount { get { lock (_lock) { EnsurePendingLocked(); return _pending.Count; } } }
 
-        public static bool Exists(string id)
-        {
-            if (!ReportText.IsReportId(id)) return false;
-            lock (_lock) return File.Exists(JsonPath(id));
-        }
-
         public static StoredReport Load(string id)
         {
             if (!ReportText.IsReportId(id)) return null;
@@ -115,14 +109,18 @@ namespace KMHServerAddon.Features.Reports
             }
         }
 
-        public static bool Update(StoredReport r)
+        // Read, changed and written under one lock, so what another writer did while the caller waited is kept.
+        public static StoredReport Change(string id, Action<StoredReport> change, Predicate<StoredReport> dropWhen = null)
         {
-            if (r == null || !ReportText.IsReportId(r.ReportId)) return false;
+            if (!ReportText.IsReportId(id)) return null;
             lock (_lock)
             {
-                if (!File.Exists(JsonPath(r.ReportId)) || !JsonFileStore.Save(JsonPath(r.ReportId), r)) return false;
+                if (!JsonFileStore.TryLoad(JsonPath(id), out StoredReport r) || r == null) return null;
+                change(r);
+                if (!JsonFileStore.Save(JsonPath(id), r)) return null;
                 TrackLocked(r);
-                return true;
+                if (dropWhen?.Invoke(r) == true) DeleteLocked(id);
+                return r;
             }
         }
 

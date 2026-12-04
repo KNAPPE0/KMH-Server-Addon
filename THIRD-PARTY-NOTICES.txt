@@ -191,17 +191,8 @@ MIT License
 https://github.com/pardeike/Harmony/blob/master/LICENSE
 
 
-System.Reactive 6.0.0, System.Interactive.Async 6.0.1, System.Linq.Async 6.0.1
-------------------------------------------------------------------------------
-Copyright (c) .NET Foundation and Contributors
-MIT License
-https://github.com/dotnet/reactive/blob/main/LICENSE
-
-Pulled in by Discord.Net.
-
-
-Microsoft.Bcl.AsyncInterfaces 6.0.0, Microsoft.Extensions.DependencyInjection.Abstractions 6.0.0
-------------------------------------------------------------------------------------------------
+Microsoft.Extensions.DependencyInjection.Abstractions 10.0.0
+------------------------------------------------------------
 Copyright (c) .NET Foundation and Contributors
 MIT License
 https://github.com/dotnet/runtime/blob/main/LICENSE.TXT
@@ -216,13 +207,6 @@ MIT License
 The self-contained zips carry the .NET runtime; its licence and third-party
 notices ship beside it as DOTNET-RUNTIME-LICENSE.TXT and
 DOTNET-RUNTIME-THIRD-PARTY-NOTICES.TXT.
-
-
-Noto Emoji (icons in KMH-Data/Icons)
-------------------------------------
-Copyright (c) Google Inc.
-Apache License 2.0 - full text in KMH-Data/Icons/LICENSE-Apache-2.0.txt
-See KMH-Data/Icons/CREDITS.txt for which icons they are.
 
 
 ==============================================================================
@@ -326,10 +310,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-System.Reactive, System.Interactive.Async, System.Linq.Async,
-Microsoft.Bcl.AsyncInterfaces, Microsoft.Extensions.DependencyInjection.Abstractions,
-System.IO.Hashing
-------------------------------------------------------------------------------------
+Microsoft.Extensions.DependencyInjection.Abstractions, System.IO.Hashing
+-----------------------------------------------------------------------
 The MIT License (MIT)
 
 Copyright (c) .NET Foundation and Contributors

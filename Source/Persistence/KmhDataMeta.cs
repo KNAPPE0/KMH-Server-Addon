@@ -196,6 +196,19 @@ namespace KMHServerAddon.Persistence
             return true;
         }
 
+        // Migration recovery only: configs rolled back to a backup need the stamp they were taken under, or the
+        // migration that rewrote them is never run again.
+        internal static bool RewindConfigSchema(int schema, out string error)
+        {
+            error = null;
+            if (schema < 0 || schema >= AppliedConfigSchema) return true;
+            int previous = AppliedConfigSchema;
+            AppliedConfigSchema = schema;
+            if (Write(_bootBuild, out error)) return true;
+            AppliedConfigSchema = previous;
+            return false;
+        }
+
         private static void Write(string build) => Write(build, out _);
 
         private static bool Write(string build, out string error)

@@ -26,11 +26,7 @@ namespace KMHServerAddon.Maintenance
         public static List<(string, bool, string)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             Check("IDEMPOTENCY: the same op id twice claims once", () =>
             {
@@ -175,14 +171,6 @@ namespace KMHServerAddon.Maintenance
             return r;
         }
 
-        private static int ItemCount(string who, string def)
-        {
-            var s = TreasuryStore.GetSnapshotFor(who);
-            if (s?.Items == null) return 0;
-            int n = 0;
-            foreach (KeyValuePair<string, int> kv in s.Items)
-                if (Util.ItemKey.Matches(kv.Key, def, "", 0)) n += kv.Value;
-            return n;
-        }
+        private static int ItemCount(string who, string def) => TreasuryStore.UnitsOfForTest(who, def);
     }
 }

@@ -14,7 +14,249 @@ namespace KMHServerAddon.Maintenance
             ConfigPrune(results);
             Report(results);
             ActivityWindowMinutes(results);
+            string hadTrustOff = Features.Discord.DiscordConfig.TrustOffByDefault;
+            try
+            {
+                DiscordAdministratorTrust(results);
+                DiscordConfigUnloadable(results);
+                DiscordTrustSafeDefault(results);
+            }
+            finally { Features.Discord.DiscordConfig.TrustOffByDefault = hadTrustOff; }
             return results;
+        }
+
+        // A1: a schema 1 file met after the install's one-time decision (repaired, or copied in) is written false and says so.
+        private static void DiscordTrustSafeDefault(List<(string, bool, string)> r)
+        {
+            string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "kmh_dcsafe_" + System.Guid.NewGuid().ToString("N").Substring(0, 8));
+            System.IO.Directory.CreateDirectory(dir);
+            string hadUnloadable = Features.Discord.DiscordConfig.UnloadableAtUpgrade;
+            try
+            {
+                string path = System.IO.Path.Combine(dir, "DiscordConfig.json");
+                bool? Trust() => (bool?)Newtonsoft.Json.Linq.JObject.Parse(System.IO.File.ReadAllText(path)).SelectToken("Roles.TrustGuildAdministrators");
+                bool Warned() => AdminCommands.KmhDoctor.Collect().Exists(d => d.Level == AdminCommands.DoctorLevel.Warning
+                    && d.Text.Contains("safe default") && d.Text.Contains("NOT moderators") && d.Fix.Contains("Roles.TrustGuildAdministrators"));
+
+                Features.Discord.DiscordConfig.TrustOffByDefault = null;
+                System.IO.File.WriteAllText(path, "{ \"Enabled\": true, \"Roles\": { \"Moderators\": [] } }");
+                bool upgraded = Features.Discord.DiscordConfig.MigrateSchemaIn(path, () => true, false);
+                bool writtenFalse = upgraded && Trust() == false;
+                bool said = Features.Discord.DiscordConfig.TrustOffByDefault != null && Warned();
+
+                // An older install keeps its trust, and a file that already says either value is left saying it, without the warning.
+                var quiet = new List<string>();
+                foreach ((string text, bool predating) in new[] { ("{ \"Roles\": { } }", true),
+                                                                  ("{ \"Roles\": { \"TrustGuildAdministrators\": false } }", false),
+                                                                  ("{ \"Roles\": { \"TrustGuildAdministrators\": true } }", false) })
+                {
+                    Features.Discord.DiscordConfig.TrustOffByDefault = null;
+                    System.IO.File.WriteAllText(path, text);
+                    Features.Discord.DiscordConfig.MigrateSchemaIn(path, () => true, predating);
+                    if (Features.Discord.DiscordConfig.TrustOffByDefault != null || Warned()) quiet.Add(text);
+                }
+                Features.Discord.DiscordConfig.TrustOffByDefault = null;
+                bool doctorQuiet = !Warned();
+
+                var report = new List<string>();
+                System.IO.File.WriteAllText(path, "{ \"Roles\": ");
+                Features.Discord.DiscordConfig.DecideTrustStepIn(path, true, report);
+                bool stepSays = report.Count == 1 && report[0].Contains("safe default");
+
+                r.Add(("Migration: a DiscordConfig.json upgraded after the install's Administrator decision gets false, the safe default, and the log and doctor say so",
+                       writtenFalse && said && quiet.Count == 0 && doctorQuiet && stepSays,
+                       $"writtenFalse={writtenFalse} warned={said} silentOtherwise={(quiet.Count == 0 ? "yes" : string.Join(" | ", quiet))} "
+                     + $"doctorQuietWhenNotSet={doctorQuiet} unloadableReportNamesDefault={stepSays}"));
+            }
+            catch (System.Exception ex) { r.Add(("Migration: a DiscordConfig.json upgraded after the install's Administrator decision gets false", false, ex.ToString())); }
+            finally
+            {
+                Features.Discord.DiscordConfig.UnloadableAtUpgrade = hadUnloadable;
+                try { System.IO.Directory.Delete(dir, true); } catch { }
+            }
+        }
+
+        // A1: a DiscordConfig.json nothing can load stays byte for byte, is reported, decides no trust and does not stop the upgrade.
+        private static void DiscordConfigUnloadable(List<(string, bool, string)> r)
+        {
+            string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "kmh_dcbad_" + System.Guid.NewGuid().ToString("N").Substring(0, 8));
+            System.IO.Directory.CreateDirectory(dir);
+            string hadUnloadable = Features.Discord.DiscordConfig.UnloadableAtUpgrade;
+            bool hadPredating = Features.Discord.DiscordConfig.PredatingInstall;
+            try
+            {
+                string path = System.IO.Path.Combine(dir, "DiscordConfig.json");
+                const string Secret = "SELFTEST-not-a-token-7f3a";
+                var files = new (string What, string Text)[]
+                {
+                    ("cut off", "{ \"SchemaVersion\": 1, \"Roles\": { \"Moderators\": [] "),
+                    ("an array", "[ 1, 2 ]"),
+                    ("wrong value type", "{ \"SchemaVersion\": 1, \"Roles\": { \"Moderators\": 5 } }"),
+                    ("Roles not an object", "{ \"Roles\": \"everyone\" }"),
+                    ("trust not a bool", "{ \"Roles\": { \"TrustGuildAdministrators\": \"yes\" } }"),
+                    ("token where Bot belongs", "{ \"Bot\": \"" + Secret + "\" }"),
+                    ("empty", ""),
+                };
+                var wrong = new List<string>();
+                var report = new List<string>();
+                foreach ((string what, string text) in files)
+                    foreach (bool predating in new[] { true, false })
+                    {
+                        System.IO.File.WriteAllText(path, text);
+                        Features.Discord.DiscordConfig.UnloadableAtUpgrade = null;
+                        report.Clear();
+                        bool bootLeft = !Features.Discord.DiscordConfig.MigrateSchemaIn(path, () => true, predating)
+                                     && System.IO.File.ReadAllText(path) == text;
+                        var step = new KmhConfigMigration.Step(Features.Discord.DiscordConfig.TrustDecidedAtSchema, "trust",
+                                                               rep => Features.Discord.DiscordConfig.DecideTrustStepIn(path, predating, rep));
+                        string failed = KmhConfigMigration.RunSteps(new[] { step }, 7, report);
+                        string why = Features.Discord.DiscordConfig.UnloadableAtUpgrade;
+                        bool stepLeft = failed == null && System.IO.File.ReadAllText(path) == text;
+                        bool said = why != null && report.Count == 1 && report[0].Contains("DiscordConfig.json does not load")
+                                 && report[0].Contains("left as it is") && report[0].Contains("Roles.TrustGuildAdministrators");
+                        bool quiet = (why ?? "").IndexOf(Secret, System.StringComparison.Ordinal) < 0
+                                  && report.TrueForAll(l => l.IndexOf(Secret, System.StringComparison.Ordinal) < 0);
+                        // What the server then runs on: the file as left, or the loader's defaults; never trusting Administrators.
+                        Features.Discord.DiscordConfig.PredatingInstall = predating;
+                        Features.Discord.DiscordConfig loaded = null;
+                        try
+                        {
+                            loaded = Persistence.JsonFileStore.FromJson<Features.Discord.DiscordConfig>(System.IO.File.ReadAllText(path));
+                            if (loaded != null && !Persistence.JsonFileStore.FileHasKey(path, "SchemaVersion")) loaded.SchemaVersion = 1;
+                        }
+                        catch { }
+                        bool untrusted = !(loaded ?? new Features.Discord.DiscordConfig()).TrustGuildAdministratorsOn;
+                        if (!(bootLeft && stepLeft && said && quiet && untrusted))
+                            wrong.Add($"{what}/{(predating ? "older" : "new")}: bootLeft={bootLeft} stepDone={failed == null} fileKept={stepLeft} reported={said} noValueQuoted={quiet} untrusted={untrusted} ({why ?? failed})");
+                    }
+
+                Features.Discord.DiscordConfig.UnloadableAtUpgrade = "at Roles, line 1, position 9";
+                string doctor = string.Join(" | ", AdminCommands.KmhDoctor.Collect()
+                    .FindAll(d => d.Text.Contains("DiscordConfig.json does not load"))
+                    .ConvertAll(d => d.Level + ": " + d.Text + " -> " + d.Fix));
+                bool doctorSays = doctor.StartsWith("Problem:", System.StringComparison.Ordinal) && doctor.Contains("at Roles, line 1, position 9")
+                               && doctor.Contains("no Discord Administrator is a moderator") && doctor.Contains("Roles.TrustGuildAdministrators");
+                Features.Discord.DiscordConfig.UnloadableAtUpgrade = null;
+                bool doctorQuiet = !AdminCommands.KmhDoctor.Collect().Exists(d => d.Text.Contains("DiscordConfig.json does not load"));
+
+                r.Add(("Migration: an unloadable DiscordConfig.json is left as it is and reported (log, migration report, doctor); the schema 8 step completes and no trust is decided",
+                       wrong.Count == 0 && doctorSays && doctorQuiet,
+                       (wrong.Count == 0 ? $"{files.Length * 2} unloadable files kept, step completed" : string.Join("; ", wrong))
+                       + $" | doctor={(doctorSays ? "reported" : "'" + doctor + "'")} doctorQuietWhenLoaded={doctorQuiet}"));
+            }
+            catch (System.Exception ex) { r.Add(("Migration: an unloadable DiscordConfig.json is left as it is and reported", false, ex.ToString())); }
+            finally
+            {
+                Features.Discord.DiscordConfig.UnloadableAtUpgrade = hadUnloadable;
+                Features.Discord.DiscordConfig.PredatingInstall = hadPredating;
+                try { System.IO.Directory.Delete(dir, true); } catch { }
+            }
+        }
+
+        // Existing installs keep trusting Discord Administrators, new ones do not, and no run ever turns trust on.
+        private static void DiscordAdministratorTrust(List<(string, bool, string)> r)
+        {
+            string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "kmh_dc_" + System.Guid.NewGuid().ToString("N").Substring(0, 8));
+            System.IO.Directory.CreateDirectory(dir);
+            try
+            {
+                string path = System.IO.Path.Combine(dir, "DiscordConfig.json");
+                Newtonsoft.Json.Linq.JObject Read() => Newtonsoft.Json.Linq.JObject.Parse(System.IO.File.ReadAllText(path));
+                bool? Trust() => (bool?)Read().SelectToken("Roles.TrustGuildAdministrators");
+
+                int backups = 0;
+                const string V1 = "{ \"SchemaVersion\": 1, \"Enabled\": true, \"Roles\": { \"Moderators\": [] } }";
+                System.IO.File.WriteAllText(path, V1);
+                bool refused = !Features.Discord.DiscordConfig.MigrateSchemaIn(path, () => false, true);
+                bool untouched = (int?)Read()["SchemaVersion"] == 1 && Trust() == null;
+                bool done = Features.Discord.DiscordConfig.MigrateSchemaIn(path, () => { backups++; return true; }, true);
+                bool kept = (int?)Read()["SchemaVersion"] == Features.Discord.DiscordConfig.CurrentSchema && Trust() == true
+                         && Read().SelectToken("Roles.Moderators") != null;
+                bool again = Features.Discord.DiscordConfig.MigrateSchemaIn(path, () => { backups++; return true; }, true);
+
+                // L9: a v1-looking file on an install that never ran an older build proves nothing and gets no trust.
+                System.IO.File.WriteAllText(path, V1);
+                Features.Discord.DiscordConfig.MigrateSchemaIn(path, () => true, false);
+                bool newInstallOff = Trust() == false;
+                System.IO.File.WriteAllText(path, "{ \"Roles\": { \"TrustGuildAdministrators\": false } }");
+                Features.Discord.DiscordConfig.MigrateSchemaIn(path, () => true, true);
+                bool explicitFalse = Trust() == false && (int?)Read()["SchemaVersion"] == Features.Discord.DiscordConfig.CurrentSchema;
+
+                Newtonsoft.Json.Linq.JObject fresh = Features.Discord.DiscordConfig.BuildDefaultFile();
+                bool newFile = (int?)fresh["SchemaVersion"] == Features.Discord.DiscordConfig.CurrentSchema
+                            && (bool?)fresh.SelectToken("Roles.TrustGuildAdministrators") == false
+                            && (bool?)fresh["LegacyCodeLinking"] == true;
+                // By the config-schema stamp: a v1.3.x install (7) and pre-stamp data (0) predate; a fresh one starts current.
+                int fresh0 = Persistence.KmhDataMeta.StartingConfigSchema(false, false, 0), preStamp = Persistence.KmhDataMeta.StartingConfigSchema(false, true, 0);
+                bool age = Features.Discord.DiscordConfig.InstallPredates(7, false) && Features.Discord.DiscordConfig.InstallPredates(preStamp, false)
+                        && !Features.Discord.DiscordConfig.InstallPredates(fresh0, false)
+                        && !Features.Discord.DiscordConfig.InstallPredates(Features.Discord.DiscordConfig.TrustDecidedAtSchema, false)
+                        && !Features.Discord.DiscordConfig.InstallPredates(Features.Discord.DiscordConfig.TrustDecidedAtSchema + 1, false)
+                        && Features.Discord.DiscordConfig.InstallPredates(KmhVersion.ConfigSchema, true);
+                bool hadPredating = Features.Discord.DiscordConfig.PredatingInstall;
+                var v1 = new Features.Discord.DiscordConfig { SchemaVersion = 1 };
+                Features.Discord.DiscordConfig.PredatingInstall = true;
+                bool v1Old = v1.TrustGuildAdministratorsOn;
+                Features.Discord.DiscordConfig.PredatingInstall = false;
+                bool v1New = v1.TrustGuildAdministratorsOn;
+                Features.Discord.DiscordConfig.PredatingInstall = hadPredating;
+                bool v1Trusts = v1Old && !v1New && !new Features.Discord.DiscordConfig().TrustGuildAdministratorsOn;
+
+                // Backfill writes the new default (false) into any file lacking it, so the upgrade has to come first.
+                string main = KmhSourceProbe.Read("Main.cs");
+                bool ordered = main == null || (main.IndexOf("DiscordConfig.MigrateSchema()", System.StringComparison.Ordinal) is int m && m > 0
+                                                && m < main.IndexOf("BackfillMissingFields(", System.StringComparison.Ordinal));
+                bool ok = refused && untouched && done && kept && again && backups == 1 && newInstallOff && explicitFalse && newFile && age && v1Trusts && ordered;
+                r.Add(("Migration: Discord config schema 2 keeps Administrator trust only for an install that ran an older build, and never writes without a backup",
+                       ok, $"refusedWithoutBackup={refused} leftAlone={untouched} upgraded={done} trustKept={kept} rerunNoop={again} backups={backups} "
+                         + $"newInstallWithV1FileOff={newInstallOff} explicitFalseKept={explicitFalse} newFileOff={newFile} installAgeRule={age} "
+                         + $"unmigratedFileTrustsOnlyOnOldInstall={v1Trusts} beforeBackfill={ordered}"));
+
+                // N2: boot 1 of an older install fails its upgrade, so the stamp may not pass the deciding step; boot 2 still
+                // decides as an older install; once written, a refreshed stamp no longer counts as new for an explicit value.
+                var report = new List<string>();
+                System.IO.File.WriteAllText(path, V1);
+                bool boot1Old = Features.Discord.DiscordConfig.InstallPredates(7, false);
+                bool earlyRefused = !Features.Discord.DiscordConfig.MigrateSchemaIn(path, () => false, boot1Old);
+                var v1Now = Persistence.JsonFileStore.TryLoad(path, out Features.Discord.DiscordConfig loaded) ? loaded : null;
+                if (v1Now != null && !Persistence.JsonFileStore.FileHasKey(path, "SchemaVersion")) v1Now.SchemaVersion = 1;
+                bool hadPredating2 = Features.Discord.DiscordConfig.PredatingInstall;
+                Features.Discord.DiscordConfig.PredatingInstall = boot1Old;
+                bool trustedMeanwhile = v1Now != null && v1Now.TrustGuildAdministratorsOn;
+                Features.Discord.DiscordConfig.PredatingInstall = hadPredating2;
+                var step = new KmhConfigMigration.Step(Features.Discord.DiscordConfig.TrustDecidedAtSchema, "trust",
+                                                       rep => Features.Discord.DiscordConfig.DecideTrustStepIn(path, boot1Old, rep));
+                string stepFailed;
+                using (Persistence.JsonFileStore.FailWritesForTest(_ => "injected: disk full"))
+                    stepFailed = KmhConfigMigration.RunSteps(new[] { step }, 7, report);
+                Persistence.JsonFileStore.ClearFailureStateForTest();
+                bool held = stepFailed != null && (int?)Read()["SchemaVersion"] == 1 && Trust() == null;
+                bool boot2Old = Features.Discord.DiscordConfig.InstallPredates(7, false);
+                string stepDone = KmhConfigMigration.RunSteps(new[] { new KmhConfigMigration.Step(Features.Discord.DiscordConfig.TrustDecidedAtSchema, "trust",
+                                                                 rep => Features.Discord.DiscordConfig.DecideTrustStepIn(path, boot2Old, rep)) }, 7, report);
+                bool decidedOld = stepDone == null && Trust() == true && (int?)Read()["SchemaVersion"] == Features.Discord.DiscordConfig.CurrentSchema;
+                bool boot3New = Features.Discord.DiscordConfig.InstallPredates(Features.Discord.DiscordConfig.TrustDecidedAtSchema, false);
+                (int rerun, string rerunFail) = Features.Discord.DiscordConfig.DecideTrustStepIn(path, boot3New, report);
+                var after = Persistence.JsonFileStore.TryLoad(path, out Features.Discord.DiscordConfig cfg2) ? cfg2 : null;
+                Features.Discord.DiscordConfig.PredatingInstall = boot3New;
+                bool stillTrusted = after != null && after.TrustGuildAdministratorsOn && rerun == 0 && rerunFail == null && Trust() == true;
+                Features.Discord.DiscordConfig.PredatingInstall = hadPredating2;
+                bool registered = KmhConfigMigration.VersionOf(Features.Discord.DiscordConfig.DecideTrustStep) == Features.Discord.DiscordConfig.TrustDecidedAtSchema
+                               && KmhVersion.ConfigSchema >= Features.Discord.DiscordConfig.TrustDecidedAtSchema;
+                List<string> decides = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Discord.DiscordConfig", "MigrateSchema");
+                List<string> applies = KmhIlReader.CallsMadeBy("KMHServerAddon.Maintenance.KmhConfigMigration", "ApplySteps");
+                bool byStamp = decides.Contains("get_AppliedConfigSchema") && !decides.Contains("get_PreviousBuildVersion")
+                            && applies.IndexOf("RunSteps") >= 0 && applies.IndexOf("RunSteps") < applies.IndexOf("StampConfigSchema")
+                            && !KmhIlReader.CallsMadeBy("KMHServerAddon.Persistence.KmhDataMeta", "ReconcileOnBoot").Contains("StampConfigSchema");
+                bool unreadableWaits = !Features.Discord.DiscordConfig.MigrateSchemaIn(path, () => true, true, stampUnreadable: true);
+                bool ok2 = boot1Old && earlyRefused && trustedMeanwhile && held && decidedOld && !boot3New && stillTrusted && registered && byStamp && unreadableWaits;
+                r.Add(("Migration: Administrator trust is decided once from the config-schema stamp; a failed first upgrade or a refreshed stamp never turns it off",
+                       ok2, $"boot1Old={boot1Old} earlyRefused={earlyRefused} trustedWhileV1={trustedMeanwhile} stampHeldBehindFailedStep={held} ({stepFailed}) "
+                          + $"boot2DecidedOld={decidedOld} boot3Fresh={!boot3New} explicitTrueKept={stillTrusted} stepAtSchema={registered} readsStampNotBuild={byStamp} "
+                          + $"unreadableStampWaits={unreadableWaits}"));
+            }
+            catch (System.Exception ex) { r.Add(("Migration: Discord config schema 2 keeps an existing install's Administrator trust", false, ex.Message)); }
+            finally { try { System.IO.Directory.Delete(dir, true); } catch { } }
         }
 
         // World.json is minutes everywhere; the one hours key left must carry the owner's value over, not the default.
@@ -37,7 +279,7 @@ namespace KMHServerAddon.Maintenance
                 r.Add(("Migration: the owner's activity window in hours becomes the same window in minutes",
                        fail == null && changed == 1 && (long?)s?["ActivityWindowMinutes"] == 1440 && s?["ActivityWindowHours"] == null
                        && (long?)s?["MinActivePlayers"] == 1 && report.Count == 1,
-                       fail ?? s?.ToString(Newtonsoft.Json.Formatting.None)));
+                       fail ?? KMHServerAddon.Util.KmhJsonText.Of(s)));
 
                 (int again, string fail2) = KmhConfigMigration.ActivityWindowToMinutesIn(path, new List<string>());
                 r.Add(("Migration: converting the activity window twice changes nothing",
@@ -53,7 +295,7 @@ namespace KMHServerAddon.Maintenance
                 (int dropped, string fail3) = KmhConfigMigration.ActivityWindowToMinutesIn(path, new List<string>());
                 r.Add(("Migration: an unreadable hours value is dropped and the default stands",
                        fail3 == null && dropped == 1 && Scaling()?["ActivityWindowHours"] == null && Scaling()?["ActivityWindowMinutes"] == null,
-                       fail3 ?? Scaling()?.ToString(Newtonsoft.Json.Formatting.None)));
+                       fail3 ?? KMHServerAddon.Util.KmhJsonText.Of(Scaling())));
 
                 System.IO.File.WriteAllText(path, "{ \"WorldQuests\": { \"Scaling\": { \"ActivityWindowMinutes\": 600 } } }");
                 (int none, string fail4) = KmhConfigMigration.ActivityWindowToMinutesIn(path, new List<string>());
@@ -179,6 +421,23 @@ namespace KMHServerAddon.Maintenance
             var negCap = KmhConfigValidator.CheckEconomy(5, 0, 0, -1);
             r.Add(("Semantics: negative deposit cap errors",
                 negCap.Exists(i => i.Severity == KmhValidationSeverity.Error && i.Where.Contains("MaxSilverDeposit")), "flagged"));
+
+            // 'kmh validate configs' had no catch, and converting a number the field cannot hold threw.
+            var huge = Newtonsoft.Json.Linq.JObject.Parse("{\"A\": 3000000000, \"B\": 123456789012345678901234567890, \"C\": 7}");
+            bool readsSafely;
+            try
+            {
+                readsSafely = KmhConfigValidator.Int(huge, "A", -1) == -1 && KmhConfigValidator.Long(huge, "B", -2) == -2
+                              && KmhConfigValidator.Int(huge, "C", -1) == 7 && KmhConfigValidator.Long(huge, "A", -2) == 3000000000L;
+            }
+            catch (Exception) { readsSafely = false; }
+            r.Add(("Semantics: a number too big for its field reads as the default instead of throwing", readsSafely, ""));
+
+            var scanned = new List<(string File, string Key)>();
+            KmhConfigKeyScan.ScanFile(Newtonsoft.Json.Linq.JObject.Parse("{\"MaxConnections\": 50, \"MaxConectionz\": 1}"),
+                                      "Transport", typeof(Features.Transport.TransportConfig), scanned);
+            r.Add(("Doctor: a legacy key the loader still honours is not called a typo; a real typo still is",
+                   scanned.Count == 1 && scanned[0].Key == "MaxConectionz", string.Join(", ", scanned.ConvertAll(s => s.Key))));
 
             var badPort = KmhConfigValidator.CheckTransport(true, 99999, 200, 6);
             var badPerIp = KmhConfigValidator.CheckTransport(true, 5099, 50, 100);
@@ -316,6 +575,7 @@ namespace KMHServerAddon.Maintenance
                 r.Add(("Journal: a writable journal opens and reads back", opened != null, err ?? "opened"));
             }
             finally { KmhMigrationJournal.Clear(); }
+            r.Add(RewindFailureKeepsFinishedMigration());
 
             int before = Persistence.KmhDataMeta.AppliedConfigSchema;
             bool stamped;
@@ -329,6 +589,33 @@ namespace KMHServerAddon.Maintenance
 
             r.Add(("Schema: re-stamping a schema already applied is a no-op, not a failure",
                    before <= 0 || Persistence.KmhDataMeta.StampConfigSchema(before, out _), $"v{before}"));
+
+            // A migration boot re-reads every config except these; each must be a real area applied later in boot.
+            var areas = new HashSet<string>();
+            foreach (AdminCommands.KmhConfigReload.Entry e in AdminCommands.KmhConfigReload.All()) areas.Add(e.Area);
+            var atBoot = new HashSet<string>(KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Comms.CommsStartup", "ApplyAtBoot"));
+            bool skipsReal = KmhMigrationRecovery.AppliedElsewhereAtBoot.IsSubsetOf(areas);
+            bool commsApplied = atBoot.IsSupersetOf(new[] { "ApplyChat", "ApplyMedia", "ApplyStaff", "ApplyFeatures" });
+            // Every IL guard leans on this: a method's calls must not include those of a sibling whose name starts like it.
+            List<string> go = KmhIlReader.CallsMadeBy("KMHServerAddon.Maintenance.KmhMigrationSelfTest+IlProbe", "Go");
+            r.Add(("IL reader: a method's lambdas are its own, never a same-prefix sibling's",
+                   go.Contains("Abs") && !go.Contains("Max"), string.Join(",", go)));
+
+            var logReads = new HashSet<string>(KmhIlReader.CallsMadeBy("KMHServerAddon.Diagnostics.ServerLog", "ToConsole"));
+            r.Add(("Boot: logging never loads Maintenance.json, which would set a damaged copy aside before validation restores it",
+                   logReads.Contains("get_Loaded") && !logReads.Contains("get_Current"), string.Join(",", logReads)));
+            List<string> boot = KmhIlReader.QualifiedCallsMadeBy("KMHServerAddon.Main_", "RunKmhBoot");
+            List<string> step = KmhIlReader.QualifiedCallsMadeBy("KMHServerAddon.Main_", "ValidateConfigsThenLoadMaintenance");
+            int validated = boot.IndexOf("Main_.ValidateConfigsThenLoadMaintenance");
+            int firstLoad = boot.FindIndex(c => c.StartsWith("MaintenanceConfig.", System.StringComparison.Ordinal));
+            r.Add(("Boot: configs are validated, a damaged one restored, before Maintenance.json is first loaded",
+                   validated >= 0 && firstLoad > validated
+                   && step.IndexOf("KmhConfigValidation.ValidateAll") >= 0 && step.IndexOf("MaintenanceConfig.Reload") > step.IndexOf("KmhConfigValidation.ValidateAll"),
+                   $"boot: validate at {validated}, first Maintenance call at {firstLoad}; step: {string.Join(",", step)}"));
+            r.Add(BootRestoresDamagedMaintenance());
+            r.Add(("Migration: configs rewritten after boot read them are re-read, except areas boot applies anyway",
+                   skipsReal && commsApplied && KmhMigrationRecovery.AppliedElsewhereAtBoot.Count == 5,
+                   $"skips={string.Join(",", KmhMigrationRecovery.AppliedElsewhereAtBoot)} known={skipsReal} applyAtBoot={string.Join(",", atBoot)}"));
 
             var ran = new List<string>();
             var steps = new List<KmhConfigMigration.Step>
@@ -398,6 +685,70 @@ namespace KMHServerAddon.Maintenance
                    queuedKept && releasedAfter, $"kept while queued={queuedKept}, prunable once the queue is gone={releasedAfter}"));
         }
 
+        // A stamp above the backup's is written only after the last step, so a rewind that cannot be written leaves a finished set.
+        private static (string, bool, string) RewindFailureKeepsFinishedMigration()
+        {
+            const string name = "Recovery: a schema rewind that cannot be written keeps the finished migration and leaves no journal to retry";
+            string id = Persistence.KmhDataMeta.InstanceId;
+            int applied = Persistence.KmhDataMeta.AppliedConfigSchema;
+            bool rolledBefore = KmhMigrationRecovery.RolledBackThisBoot;
+            string backup = System.IO.Path.Combine(Persistence.KmhDataPaths.BackupRoot,
+                "20000101-000000-selftest-rewind-" + System.Guid.NewGuid().ToString("N").Substring(0, 6));
+            try
+            {
+                string meta = System.IO.Path.Combine(backup, KmhConfigRecovery.GetRelative(Persistence.KmhDataPaths.Folder, Persistence.KmhDataPaths.MetaFile));
+                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(meta));
+                System.IO.File.WriteAllText(meta, "{ \"ConfigSchema\": 3 }");
+                if (KmhMigrationJournal.Begin(System.IO.Path.GetFileName(backup), out string err) == null) return (name, false, "journal: " + err);
+                Persistence.KmhDataMeta.ResetIdentityForTest(id, 4);
+                using (Persistence.JsonFileStore.FailWritesForTest(p => p == Persistence.KmhDataPaths.MetaFile ? "injected: read-only" : null))
+                    KmhMigrationRecovery.RecoverIfIncomplete();
+                bool cleared = KmhMigrationJournal.Read() == null;
+                int stamp = Persistence.KmhDataMeta.AppliedConfigSchema;
+                bool rolled = KmhMigrationRecovery.RolledBackThisBoot != rolledBefore;
+                return (name, cleared && stamp == 4 && !rolled, $"journal cleared={cleared}, stamp v{stamp} (was v4, backup v3), configs rolled back={rolled}");
+            }
+            finally
+            {
+                Persistence.KmhDataMeta.ResetIdentityForTest(id, applied);
+                KmhMigrationJournal.Clear();
+                try { System.IO.Directory.Delete(backup, true); } catch { }
+            }
+        }
+
+        // Boot's own step on the runner's KMH-Data; the backup sorts newest, so recovery picks it over any other copy.
+        private static (string, bool, string) BootRestoresDamagedMaintenance()
+        {
+            const string name = "Boot: a damaged Maintenance.json with a good backup is restored from it, not set aside for defaults";
+            string path = Persistence.KmhDataPaths.MaintenanceConfigFile;
+            string dir = System.IO.Path.GetDirectoryName(path);
+            string[] Siblings() => System.IO.Directory.Exists(dir) ? System.IO.Directory.GetFiles(dir, "Maintenance.json.*") : new string[0];
+            byte[] had = System.IO.File.Exists(path) ? System.IO.File.ReadAllBytes(path) : null;
+            var before = new HashSet<string>(Siblings());
+            string backup = System.IO.Path.Combine(Persistence.KmhDataPaths.BackupRoot,
+                "99991231-235959-selftest-maintenance-" + System.Guid.NewGuid().ToString("N").Substring(0, 6));
+            try
+            {
+                string copy = System.IO.Path.Combine(backup, KmhConfigRecovery.GetRelative(Persistence.KmhDataPaths.Folder, path));
+                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(copy));
+                System.IO.File.WriteAllText(copy, "{ \"BackupRetention\": 37 }");
+                System.IO.Directory.CreateDirectory(dir);
+                System.IO.File.WriteAllText(path, "{ \"BackupRetention\": 37, truncated");
+                Main_.ValidateConfigsThenLoadMaintenance();
+                bool restored = Persistence.JsonFileStore.TryLoad(path, out MaintenanceConfig onDisk) && onDisk?.BackupRetention == 37;
+                int running = MaintenanceConfig.Current.BackupRetention;
+                return (name, restored && running == 37, $"file restored={restored}, running retention={running} (backup 37, default 12)");
+            }
+            finally
+            {
+                try { System.IO.Directory.Delete(backup, true); } catch { }
+                foreach (string f in Siblings()) if (!before.Contains(f)) try { System.IO.File.Delete(f); } catch { }
+                if (had != null) System.IO.File.WriteAllBytes(path, had);
+                else try { System.IO.File.Delete(path); } catch { }
+                MaintenanceConfig.Reload();
+            }
+        }
+
         // Owners follow the banner's upgrade instructions, so a stale claim there is a real hazard.
         private static void UpgradeBanner(List<(string, bool, string)> r)
         {
@@ -425,6 +776,25 @@ namespace KMHServerAddon.Maintenance
             r.Add(("Banner: an update within v1.3.1 skips the regeneration warning that one from v1.3.0 still gets",
                    !patchWarns && patch.Contains("unchanged") && oldWarns && title.Contains("to " + KmhVersion.Display + "."),
                    $"within v1.3.1 warns={patchWarns}, from v1.3.0 warns={oldWarns}, title '{title.Trim()}'"));
+
+            // v1.4.0 keeps v1.3.1 configs: an owner on v1.3.1.1 reads this release's notes once, without the ones they already saw.
+            string fromPatch = string.Join(" | ", KmhWhatsNewBanner.LinesFor("1.3.1.1"));
+            bool current = fromPatch.Contains("New in v" + KmhVersion.Display) && fromPatch.Contains("unchanged")
+                        && fromPatch.Contains("treasury-store export-legacy") && !fromPatch.Contains("REGENERATED") && !fromPatch.Contains("New in v1.3.1.1") && patch.Contains("New in v1.3.1.1");
+            r.Add(("Banner: an update from v1.3.1.1 names this release, keeps the configs, names the way back and skips notes already shown", current,
+                   current ? "consistent" : fromPatch));
+
+            // The treasury moves on every update to 1.4.0, so the way back is named whatever the configs did.
+            bool oldTreasury = fromOld.Contains("one file per vault") && fromOld.Contains("treasury-store export-legacy");
+            r.Add(("Banner: an update from before v1.3.1 still names the treasury move and the way back", oldTreasury,
+                   oldTreasury ? "named" : fromOld));
+
+            // v1.3.1.1 to 1.4.0 skips the v1.3.1.2 banner, which carried the RWT 26.11.21.1 rename and its warning.
+            string from1312 = string.Join(" | ", KmhWhatsNewBanner.LinesFor("1.3.1.2"));
+            bool hotfix = fromPatch.Contains("New in v1.3.1.2") && fromPatch.Contains("Never start 26.11.21.1 with an older Colony Nexus")
+                       && fromOld.Contains("New in v1.3.1.2") && !from1312.Contains("New in v1.3.1.2") && !from1312.Contains("New in v1.3.1.1");
+            r.Add(("Banner: the v1.3.1.2 notes reach every update from before v1.3.1.2 and only those", hotfix,
+                   hotfix ? "consistent" : $"from 1.3.1.1: {fromPatch} || from 1.3.1.2: {from1312}"));
         }
 
         // The doctor follows the banner: an upgrade that replaced the owner's values must not say they were kept.
@@ -537,6 +907,15 @@ namespace KMHServerAddon.Maintenance
                     && g.LastMetadataRevision == 80 && retiredGone;
                 r.Add(("Migration: the v2 prune keeps what the v7 tidy moves - a v0/v1 server's listing and Global identity",
                        listingAndIdentityKept, $"{string.Join("; ", report)}; listing '{g.Listing?.Description}', id '{g.RegisteredServerId}'"));
+
+                // A prune whose file cannot be written fails its step, so the stamp stays behind it and the next boot retries.
+                System.IO.File.WriteAllText(file, "{ \"SchemaVersion\": 1, \"Retired\": 1 }");
+                (int, string) refused;
+                using (Persistence.JsonFileStore.FailWritesForTest(p => p == file ? "injected: disk full" : null))
+                    refused = KmhConfigMigration.PruneObsoleteConfigKeysIn(new[] { ("Global", file, (object)new Features.Global.GlobalConfig()) }, new List<string>());
+                Persistence.JsonFileStore.ClearFailureStateForTest();
+                r.Add(("Migration: a prune that cannot write its file fails the step instead of being stamped over",
+                       refused.Item2 != null && refused.Item2.Contains("Global"), refused.Item2 ?? "reported success"));
             }
             finally { try { System.IO.Directory.Delete(dir, true); } catch { } }
         }
@@ -566,6 +945,13 @@ namespace KMHServerAddon.Maintenance
             int again = events.RemoveAll(WorldStore.IsEndless);
             r.Add(("Migration: purge is idempotent", again == 0 && events.Count == 2,
                 $"second pass removed {again}"));
+        }
+
+        // Two methods whose names share a prefix, each with a lambda, for the IL reader check.
+        private static class IlProbe
+        {
+            internal static int Go() { Func<int> f = () => Math.Abs(DateTime.UtcNow.Second); return f(); }
+            internal static int GoLater() { Func<int> f = () => Math.Max(DateTime.UtcNow.Second, 1); return f(); }
         }
     }
 }

@@ -69,6 +69,9 @@ namespace KMHServerAddon.Maintenance
                      {
                          ("KMHServerAddon.Features.Sites.SiteHandler", "BroadcastSnapshot"),
                          ("KMHServerAddon.Features.Roadworks.RoadworksHandler", "BroadcastSnapshot"),
+                         ("KMHServerAddon.Features.World.WorldHandler", "BroadcastSnapshot"),
+                         ("KMHServerAddon.Features.LinkedAccounts.LinkedAccountsHandler", "BroadcastSnapshot"),
+                         ("KMHServerAddon.Features.Seasons.SeasonHandler", "Broadcast"),
                      })
             {
                 // One hop deep: the entry may hand off to a private batching sender; the rule is where the send goes.
@@ -78,7 +81,7 @@ namespace KMHServerAddon.Maintenance
                 bool reachesEveryone = calls.Contains("BroadcastToVerified");
                 r.Add(($"World state: {type.Split('.').Last()}.{method} reaches every verified client",
                        reachesEveryone,
-                       calls.Count == 0 ? "could not read the method body" : string.Join(", ", calls)));
+                       calls.Count == 0 ? "no broadcast call in the method body" : string.Join(", ", calls)));
             }
             return r;
         }

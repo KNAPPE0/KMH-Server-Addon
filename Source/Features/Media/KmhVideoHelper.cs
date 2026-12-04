@@ -42,8 +42,6 @@ namespace KMHServerAddon.Features.Media
             return _ffmpeg ?? "";
         }
 
-        public static void Forget() { _searched = false; _tool = null; _ffmpeg = null; }
-
         public static string MissingTools()
         {
             if (Available) return "";
@@ -148,15 +146,15 @@ namespace KMHServerAddon.Features.Media
 
         // The only link ever handed to the helper, rebuilt from the id rather than carried over from the player.
         internal static string CanonicalWatchUrl(string videoId)
+            => IsVideoId(videoId) ? "https://www.youtube.com/watch?v=" + videoId : "";
+
+        // ASCII only: a Unicode digit passes IsLetterOrDigit then maps to '_', so two ids would share one cache file.
+        internal static bool IsVideoId(string id)
         {
-            if (string.IsNullOrEmpty(videoId) || videoId.Length != 11) return "";
-            foreach (char c in videoId)
-            {
-                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-                       || c == '-' || c == '_';
-                if (!ok) return "";
-            }
-            return "https://www.youtube.com/watch?v=" + videoId;
+            if (id == null || id.Length != 11) return false;
+            foreach (char c in id)
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) return false;
+            return true;
         }
 
         // Shape only, so the self-test can prove the rules without asking the internet to resolve a name.
@@ -277,9 +275,9 @@ namespace KMHServerAddon.Features.Media
             if (!SafeWatchUrl(watchUrl, out error)) return "";
 
             string ffmpeg = Ffmpeg();
-            if (!IsSafeToolPath(ffmpeg, "ffmpeg", out error)) return "";
+            if (!IsSafeToolPath(ffmpeg, "ffmpeg", out string ffmpegWhy)) { error = ForPlayer(ffmpegWhy); return ""; }
 
-            int maxFileMB = MediaConfig.Current.Video.MaxFileMegabytes;
+            int maxFileMB = MediaConfig.Current.Video.FetchLimitMegabytes;
             Run(FetchArguments(watchUrl, maxHeight, target, ffmpeg, maxFileMB), FetchTimeoutMs, out error);
             if (error.Length > 0) return "";
             if (!File.Exists(target)) { error = $"nothing playable under {maxFileMB} MB"; return ""; }
@@ -306,7 +304,7 @@ namespace KMHServerAddon.Features.Media
         {
             error = "";
             string tool = Tool();
-            if (!IsSafeToolPath(tool, "yt-dlp", out error)) return "";
+            if (!IsSafeToolPath(tool, "yt-dlp", out string toolWhy)) { error = ForPlayer(toolWhy); return ""; }
 
             Process process = null;
             try
@@ -332,10 +330,10 @@ namespace KMHServerAddon.Features.Media
                 }
 
                 if (process.ExitCode != 0)
-                    error = Trim(stderr.Result.Length > 0 ? stderr.Result : "the video helper failed");
+                    error = ForPlayer(Trim(stderr.Result.Length > 0 ? stderr.Result : "the video helper failed"));
                 return stdout.Result;
             }
-            catch (Exception ex) { error = Trim(ex.GetBaseException().Message); return ""; }
+            catch (Exception ex) { error = ForPlayer(Trim(ex.GetBaseException().Message)); return ""; }
             finally
             {
                 if (process != null)
@@ -354,13 +352,53 @@ namespace KMHServerAddon.Features.Media
             try { p.WaitForExit(KillGraceMs); } catch { }
         }
 
+        // Tool output and .NET messages can name server folders: the owner's log gets them, the player a category.
+        internal static string ForPlayer(string raw)
+        {
+            ServerLog.Warn($"Video server: the helper failed - {raw}{OwnerHint(raw)}");
+            return PlayerReason(raw);
+        }
+
+        private static bool Has(string text, params string[] any)
+        {
+            foreach (string a in any) if (text.IndexOf(a, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        internal static string PlayerReason(string raw)
+        {
+            string t = raw ?? "";
+            if (Has(t, "sign in to confirm", "not a bot")) return "YouTube refused this server's address - Watch opens it in your browser";
+            if (Has(t, "private video", "age-restricted", "confirm your age", "video unavailable", "has been removed", "members-only", "not available in your country"))
+                return "this video is private, age-restricted or unavailable";
+            if (Has(t, "requested format", "format is not available", "signature", "nsig", "http error 403", "unable to extract"))
+                return "this server's video tools need an update - tell the server owner; Watch opens it in your browser";
+            if (Has(t, "permission denied", "exec format", "not a valid win32", "no such file", "cannot find the file", "start process", "no yt-dlp", "path "))
+                return "this server's video tools are not set up correctly - tell the server owner";
+            if (Has(t, "getaddrinfo", "name or service not known", "name resolution", "network is unreachable", "connection refused", "timed out", "unable to download webpage"))
+                return "this server could not reach YouTube just now - try again, or use Watch";
+            return "the server could not fetch it - Watch opens it in your browser";
+        }
+
+        internal static string OwnerHint(string raw)
+        {
+            string t = raw ?? "";
+            if (Has(t, "requested format", "format is not available", "signature", "nsig", "http error 403", "unable to extract"))
+                return " (yt-dlp is probably out of date: run Tools/get-media-tools with -Force, or FORCE=1 on Linux, then restart)";
+            if (Has(t, "sign in to confirm", "not a bot")) return " (YouTube is refusing this server's address, common on datacentre hosts; Colony Nexus cannot work around it)";
+            if (Has(t, "permission denied")) return " (the tool is not executable: chmod +x it, or run get-media-tools.sh with bash)";
+            if (Has(t, "exec format", "not a valid win32")) return " (the tool is built for another platform: run get-media-tools on this machine)";
+            if (Has(t, "getaddrinfo", "name or service not known", "name resolution", "network is unreachable")) return " (this server cannot reach YouTube)";
+            return "";
+        }
+
         internal static string Trim(string text)
         {
             if (string.IsNullOrEmpty(text)) return "";
             var sb = new System.Text.StringBuilder(text.Length);
             foreach (char c in text) sb.Append(char.IsControl(c) ? ' ' : c);
             string one = sb.ToString().Trim();
-            return one.Length <= 140 ? one : one.Substring(0, 137) + "…";
+            return Util.KmhSafe.Clip(one, 140);
         }
     }
 }

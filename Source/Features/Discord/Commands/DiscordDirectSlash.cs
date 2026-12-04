@@ -16,7 +16,7 @@ namespace KMHServerAddon.Features.Discord
             if (client == null || cfg == null || cfg.Bot == null || !cfg.Bot.UseSlashCommands) return;
             try
             {
-                SlashCommandProperties built = KmhSlashTree.Build();
+                SlashCommandProperties built = KmhSlashTree.Build(coordinator: false);
 
                 ulong guildId = ParseId(cfg.Bot.GuildId);
                 if (guildId != 0)
@@ -54,52 +54,29 @@ namespace KMHServerAddon.Features.Discord
             bool deferredPrivate = KmhSlashTree.IsPrivate(path);
             if (!await KmhInteractionResponder.DeferAsync(cmd, path).ConfigureAwait(false)) return;
 
-            KmhDiscordCommandResult result;
-            if (path == "servers" || path == "here")
-                result = OneServerAnswer(path);
-            else
-                result = await DiscordSlashCommands.ExecuteAsync(ToRequest(cmd, path, options)).ConfigureAwait(false);
+            // Off the gateway task: Discord.Net awaits this there, and a console run can outlast the heartbeat.
+            _ = Task.Run(() => RunDeferredAsync(cmd, path, options, deferredPrivate));
+        }
 
-            await KmhInteractionResponder.ApplyAsync(cmd, result, deferredPrivate, ServerLog.Warn).ConfigureAwait(false);
+        private static async Task RunDeferredAsync(SocketSlashCommand cmd, string path, Dictionary<string, string> options, bool deferredPrivate)
+        {
+            try
+            {
+                KmhDiscordCommandResult result;
+                if (path == "servers" || path == "here")
+                    result = OneServerAnswer(path);
+                else
+                    result = await DiscordSlashCommands.ExecuteAsync(KmhSlashTree.ToRequest(cmd, path, options, KmhDiscordIdentity.ServerId)).ConfigureAwait(false);
+
+                await KmhInteractionResponder.ApplyAsync(cmd, result, deferredPrivate, ServerLog.Warn).ConfigureAwait(false);
+            }
+            catch (Exception ex) { ServerLog.Warn($"Discord: /kmh {path} failed: {ex.GetType().Name}: {ex.Message}"); }
         }
 
         // Direct mode is a fleet of one, so these answer locally rather than pretending a coordinator exists.
         private static KmhDiscordCommandResult OneServerAnswer(string path)
             => KmhDiscordCommandResult.Text(
                 $"This bot serves one Colony Nexus server: **{KmhServerIdentity.Name}**.", ephemeral: true);
-
-        internal static KmhDiscordCommandRequest ToRequest(SocketSlashCommand cmd, string path,
-                                                           Dictionary<string, string> options)
-        {
-            KmhDiscordCommandRequest req = new KmhDiscordCommandRequest
-            {
-                RequestId   = Guid.NewGuid().ToString("N"),
-                Path        = path,
-                Options     = options ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
-                ServerId    = KmhDiscordIdentity.ServerId,
-                UserId      = cmd.User?.Id ?? 0,
-                UserName    = cmd.User?.Username ?? "",
-                UserDisplay = cmd.User?.GlobalName ?? cmd.User?.Username ?? "",
-                GuildId     = cmd.GuildId ?? 0,
-                ChannelId   = cmd.Channel?.Id ?? 0,
-                IsDirectMessage = cmd.GuildId == null,
-                Locale      = cmd.UserLocale ?? "",
-                IssuedAtUnix  = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-                ExpiresAtUnix = DateTimeOffset.UtcNow.AddMinutes(2).ToUnixTimeSeconds(),
-            };
-
-            if (cmd.User is SocketGuildUser gu)
-            {
-                req.IsGuildAdministrator = gu.GuildPermissions.Administrator;
-                foreach (SocketRole r in gu.Roles)
-                {
-                    if (r == null) continue;
-                    req.RoleIds.Add(r.Id.ToString());
-                    req.RoleNames.Add(r.Name ?? "");
-                }
-            }
-            return req;
-        }
 
         private static ulong ParseId(string s) => ulong.TryParse((s ?? "").Trim(), out ulong v) ? v : 0UL;
     }

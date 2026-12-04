@@ -33,15 +33,15 @@ namespace KMHServerAddon.AdminCommands
                 if (p == null) return "(no console available)";
 
                 Action<object, Printer.Verbosity> oMsg = p.OnMessage, oWarn = p.OnWarning, oErr = p.OnError, oTitle = p.OnTitle;
-                void Cap(object o) { if (o != null) buf.AppendLine(o.ToString()); }
+                Action<object, Printer.Verbosity> wMsg   = (o, m) => { Capture(o, m); oMsg?.Invoke(o, m); };
+                Action<object, Printer.Verbosity> wWarn  = (o, m) => { Capture(o, m); oWarn?.Invoke(o, m); };
+                Action<object, Printer.Verbosity> wErr   = (o, m) => { Capture(o, m); oErr?.Invoke(o, m); };
+                Action<object, Printer.Verbosity> wTitle = (o, m) => { Capture(o, m); oTitle?.Invoke(o, m); };
 
                 try
                 {
-                    p.OnMessage = (o, m) => { Cap(o); oMsg?.Invoke(o, m); };
-                    p.OnWarning = (o, m) => { Cap(o); oWarn?.Invoke(o, m); };
-                    p.OnError   = (o, m) => { Cap(o); oErr?.Invoke(o, m); };
-                    p.OnTitle   = (o, m) => { Cap(o); oTitle?.Invoke(o, m); };
-
+                    p.OnMessage = wMsg; p.OnWarning = wWarn; p.OnError = wErr; p.OnTitle = wTitle;
+                    _sink = buf;
                     AsRemote(() => Dispatch(commandLine.Trim()));
                 }
                 catch (Exception ex)
@@ -51,12 +51,39 @@ namespace KMHServerAddon.AdminCommands
                 }
                 finally
                 {
-                    p.OnMessage = oMsg; p.OnWarning = oWarn; p.OnError = oErr; p.OnTitle = oTitle;
+                    _sink = null;
+                    // Only our own wrappers come off, so a feed hooked during the run stays hooked.
+                    if (p.OnMessage == wMsg) p.OnMessage = oMsg;
+                    if (p.OnWarning == wWarn) p.OnWarning = oWarn;
+                    if (p.OnError == wErr) p.OnError = oErr;
+                    if (p.OnTitle == wTitle) p.OnTitle = oTitle;
                 }
             }
 
             string outp = buf.ToString().TrimEnd();
             return string.IsNullOrEmpty(outp) ? "(command produced no output)" : outp;
+        }
+
+        // Per thread: other threads' lines aren't this command's output, and a shared builder could throw in a packet handler.
+        [ThreadStatic] private static StringBuilder _sink;
+
+        internal static void Capture(object o, Printer.Verbosity v)
+        {
+            try
+            {
+                StringBuilder s = _sink;
+                if (s != null && o != null && Features.Discord.DiscordConsoleFeed.PassesVerbosity(v)) s.AppendLine(o.ToString());
+            }
+            catch { }
+        }
+
+        internal static string CaptureForTest(Action onThisThread, Action onOtherThread)
+        {
+            var buf = new StringBuilder();
+            _sink = buf;
+            try { onThisThread(); System.Threading.Tasks.Task.Run(onOtherThread).Wait(5000); }
+            finally { _sink = null; }
+            return buf.ToString();
         }
 
         // Mirrors RWT's CMD_Base.ParseCommand, which is private and so cannot be called.

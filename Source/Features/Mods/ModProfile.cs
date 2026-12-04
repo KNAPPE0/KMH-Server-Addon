@@ -81,10 +81,15 @@ namespace KMHServerAddon.Features.Mods
             Refresh();
         }
 
+        // Reading writes roles back into RWT's entries and records the baseline, so two reads at once could take KMH's
+        // own write for RWT's wish.
+        private static readonly object _readLock = new object();
+
         // Cheap enough to call on every heartbeat: RWT keeps the whole mod config in memory.
         public static ModProfileSnapshot Refresh()
         {
-            ModProfileSnapshot snap = Read();
+            ModProfileSnapshot snap;
+            lock (_readLock) snap = Read();
             lock (_lock)
             {
                 if (!_stateLoaded) { _current = snap; return snap; }
@@ -333,13 +338,7 @@ namespace KMHServerAddon.Features.Mods
                 Field(sb, e.Id); Field(sb, e.PackageId); Field(sb, e.Author);
                 sb.Append('\n');
             }
-            using (SHA256 sha = SHA256.Create())
-            {
-                byte[] h = sha.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString()));
-                StringBuilder hex = new StringBuilder(h.Length * 2);
-                foreach (byte b in h) hex.Append(b.ToString("x2"));
-                return hex.ToString();
-            }
+            return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
         }
 
         private static void Append(StringBuilder sb, string tag, List<string> names)
@@ -478,7 +477,7 @@ namespace KMHServerAddon.Features.Mods
         private static void WarnUnmatchedPolicy(ModPolicyConfig policy, ModProfileSnapshot snap)
         {
             List<string> unknown = policy.UnmatchedNames(snap);
-            if (unknown.Count == 0) return;
+            if (unknown.Count == 0 || !ShouldSayOnce("policy:" + string.Join("|", unknown))) return;
             ServerLog.Warn($"Mod profile: Config/Mods.json names {string.Join(", ", unknown.ToArray())}, which this "
                          + "server's mod list does not contain. Colony Nexus cannot add a mod to the list RimWorld Together "
                          + "checks, so these are ignored - add them in Configs/ModConfig.json first.");
@@ -487,6 +486,13 @@ namespace KMHServerAddon.Features.Mods
         private static bool? Bool(object target, string name) => Member(target, name) as bool?;
 
         private static string Str(object target, string name) => Member(target, name) as string;
+
+        internal static IDisposable ScopeForTest()
+        {
+            ModProfileSnapshot cur; ModProfileState st; bool loaded;
+            lock (_lock) { cur = _current; st = _state; loaded = _stateLoaded; }
+            return Diagnostics.KmhSelfTestResult.OnDispose(() => { lock (_lock) { _current = cur; _state = st; _stateLoaded = loaded; } });
+        }
 
         internal static void ApplyForTest(ModProfileSnapshot snap, long revision)
         {

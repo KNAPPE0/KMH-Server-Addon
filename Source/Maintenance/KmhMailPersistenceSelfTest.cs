@@ -1,18 +1,14 @@
 ﻿using System.Collections.Generic;
 using KMHServerAddon.Features.Mail;
 using KMHServerAddon.Features.Mail.Dto;
-using Newtonsoft.Json;
+using KMHServerAddon.Persistence;
 
 namespace KMHServerAddon.Maintenance
 {
-    // Uses the same serializer settings JsonFileStore does, or a field that fails to round-trip strands real goods.
+    // Through JsonFileStore's own serializer, or a field that fails to round-trip strands real goods.
     internal static class KmhMailPersistenceSelfTest
     {
-        private static readonly JsonSerializerSettings Settings = new JsonSerializerSettings
-        {
-            Formatting        = Formatting.Indented,
-            NullValueHandling = NullValueHandling.Include,
-        };
+        private static MailMessage RoundTrip(MailMessage m) => JsonFileStore.FromJson<MailMessage>(JsonFileStore.ToJson(m));
 
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
@@ -36,7 +32,7 @@ namespace KMHServerAddon.Maintenance
                 AttachState = MailStore.AttachEscrowed,
             };
 
-            MailMessage back = JsonConvert.DeserializeObject<MailMessage>(JsonConvert.SerializeObject(sent, Settings), Settings);
+            MailMessage back = RoundTrip(sent);
 
             bool core = back != null && back.Id == 42 && back.FromUsername == "alice" && back.ToUsername == "bob"
                      && back.Body == "line1\nline2" && back.AttachState == MailStore.AttachEscrowed;
@@ -63,7 +59,7 @@ namespace KMHServerAddon.Maintenance
 
             // A message with no attachment must not resurrect one from nulls.
             var plain = new MailMessage { Id = 7, FromUsername = "a", ToUsername = "b", Subject = "hi", AttachState = MailStore.AttachNone };
-            MailMessage plainBack = JsonConvert.DeserializeObject<MailMessage>(JsonConvert.SerializeObject(plain, Settings), Settings);
+            MailMessage plainBack = RoundTrip(plain);
             r.Add(("Mail persist: plain message stays attachment-free", !MailStore.HasAttachment(plainBack), ""));
 
             return r;

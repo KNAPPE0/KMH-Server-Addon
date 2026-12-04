@@ -19,7 +19,6 @@ namespace KMHServerAddon.Policy
         {
             value = null; error = null;
             Dictionary<string, object> defaults = KmhProfiles.Defaults(system);
-            if (!KmhProfiles.IsKnown(KmhProfiles.Balanced)) { error = "policy system unavailable"; return false; }
             if (!defaults.ContainsKey(key)) { error = $"unknown policy key '{key}'"; return false; }
 
             object def = defaults[key];
@@ -39,7 +38,8 @@ namespace KMHServerAddon.Policy
                     if (long.TryParse(raw, out long l)) { value = l; return true; }
                     error = "expected a whole number"; return false;
                 case double _:
-                    if (double.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double dv))
+                    if (double.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double dv)
+                        && double.IsFinite(dv))
                     { value = dv; return true; }
                     error = "expected a number"; return false;
                 default:   // string
@@ -85,24 +85,27 @@ namespace KMHServerAddon.Policy
             foreach (KeyValuePair<string, Dictionary<string, object>> sys in shape.Systems)
             {
                 if (sys.Value == null) continue;
+                // Invariant: on a host whose culture writes 2,5 the coercion's invariant parse dropped the override.
                 foreach (KeyValuePair<string, object> kv in sys.Value)
-                    Set(sys.Key, kv.Key, kv.Value?.ToString(), out _);   // Set re-coerces + validates
+                    Set(sys.Key, kv.Key, System.Convert.ToString(kv.Value, System.Globalization.CultureInfo.InvariantCulture), out _);
             }
         }
 
         // Written only while an override exists: an empty Policies.json tells owners there is something to edit.
-        public static void SaveToDisk()
+        public static bool SaveToDisk()
         {
             string path = Persistence.KmhDataPaths.PoliciesFile;
             if (_overrides.Count == 0)
             {
                 // Only a file this process read as empty is removed; an unreadable one is left for the owner to inspect.
                 if (_loadedEmpty && System.IO.File.Exists(path))
-                    try { System.IO.File.Delete(path); } catch (System.IO.IOException) { } catch (System.UnauthorizedAccessException) { }
-                return;
+                    try { System.IO.File.Delete(path); } catch (System.IO.IOException) { return false; } catch (System.UnauthorizedAccessException) { return false; }
+                return true;
             }
-            Persistence.JsonFileStore.Save(path, new FileShape { Systems = new Dictionary<string, Dictionary<string, object>>(_overrides) });
+            if (!Persistence.JsonFileStore.Save(path, new FileShape { Systems = new Dictionary<string, Dictionary<string, object>>(_overrides) }))
+                return false;
             _loadedEmpty = true;
+            return true;
         }
 
         private static bool _loadedEmpty = true;

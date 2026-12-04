@@ -22,7 +22,7 @@ namespace KMHServerAddon.Maintenance
                 if (result == null) { error = "deserialized to null"; return false; }
                 return true;
             }
-            catch (Exception ex) { error = ex.Message; return false; }
+            catch (Exception ex) { error = Util.KmhJsonText.SafeError(ex); return false; }
         }
 
         // A missing file is not a failure, because boot generates it with safe defaults.

@@ -99,7 +99,7 @@ namespace KMHServerAddon.Diagnostics
 
                 if (!_sessions.TryGetValue(client, out UserState s))
                 {
-                    string dir = Path.Combine(KmhDataPaths.Folder, "Debug");
+                    string dir = KmhDataPaths.DebugDir;
                     Directory.CreateDirectory(dir);
                     TrimFolder(dir, MaxFolderBytes);
                     // The client's own session id, so its local log and this one name the same run.
@@ -109,7 +109,7 @@ namespace KMHServerAddon.Diagnostics
                     s = new UserState { Path = Path.Combine(dir, $"{Sanitize(user)}_{stamp}.txt") };
                     _sessions.Add(client, s);
                     File.AppendAllText(s.Path,
-                        $"# Colony Nexus client debug log for {user} - session opened {DateTime.UtcNow:o} (server {KmhServerIdentity.Name}, build {SubProtocol.KmhProtocol.BuildVersion}, client session {(string.IsNullOrEmpty(sessionId) ? "unknown" : sessionId)}){Environment.NewLine}");
+                        $"# Colony Nexus client debug log for {user} - session opened {DateTime.UtcNow:o} (server {KmhServerIdentity.Name}, build {SubProtocol.KmhProtocol.BuildVersion}, client session {(string.IsNullOrEmpty(sessionId) ? "unknown" : KmhLogText.OneLine(sessionId, MaxSessionIdChars))}){Environment.NewLine}");
                     ServerLog.Info($"Client debug log: receiving from {user} -> {Path.GetFileName(s.Path)}");
                 }
 
@@ -167,7 +167,7 @@ namespace KMHServerAddon.Diagnostics
         {
             try
             {
-                string dir = Path.Combine(KmhDataPaths.Folder, "Debug");
+                string dir = KmhDataPaths.DebugDir;
                 if (!Directory.Exists(dir)) return;
                 DateTime cutoff = DateTime.UtcNow.AddDays(-PruneOlderDays);
                 foreach (string f in Directory.GetFiles(dir, "*.txt"))

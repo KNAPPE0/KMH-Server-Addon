@@ -79,10 +79,6 @@ namespace KMHServerAddon.Features.Reports
         internal static string FrequencyLabel(string s)
             => s == ReportFrequencies.Always ? "Every time" : s == ReportFrequencies.Sometimes ? "Sometimes" : s == ReportFrequencies.Once ? "Once" : "not said";
 
-        private static string Cap(string s, int max)
-        {
-            s = (s ?? "").Trim();
-            return s.Length <= max ? s : s.Substring(0, max) + "…";
-        }
+        private static string Cap(string s, int max) => Util.KmhSafe.Clip((s ?? "").Trim(), max);
     }
 }

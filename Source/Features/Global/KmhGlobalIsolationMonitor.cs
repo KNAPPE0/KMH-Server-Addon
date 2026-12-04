@@ -55,7 +55,17 @@ namespace KMHServerAddon.Features.Global
             }
         }
 
-        internal static void ResetForTest() { Interlocked.Exchange(ref _escaped, 0); _escapedHosts.Clear(); }
+        // Puts the count and hosts back as they were: a probe's own escape must neither stay nor erase a real one before it.
+        internal static IDisposable ScopeForTest()
+        {
+            long count = Escaped;
+            var hosts = new System.Collections.Generic.List<string>(_escapedHosts.Keys);
+            return Diagnostics.KmhSelfTestResult.OnDispose(() =>
+            {
+                Interlocked.Exchange(ref _escaped, count);
+                foreach (string h in _escapedHosts.Keys) if (!hosts.Contains(h)) _escapedHosts.TryRemove(h, out _);
+            });
+        }
 
         internal static bool IsGlobalTarget(Uri uri)
         {

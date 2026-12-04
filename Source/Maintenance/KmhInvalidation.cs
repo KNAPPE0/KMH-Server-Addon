@@ -13,7 +13,6 @@ namespace KMHServerAddon.Maintenance
         internal static void AuctionsAnnounced()    => _auctionsDirty = false;
 
         internal static bool MarketplacePending => _marketplaceDirty;
-        internal static bool AuctionsPending    => _auctionsDirty;
 
         // The broadcasts clear their own marks, so a drain that pushes nothing is the steady state.
         internal static void Drain()
@@ -37,11 +36,7 @@ namespace KMHServerAddon.Maintenance
             if (e == null || e.IsGuildOwned || string.IsNullOrEmpty(e.OwnerKey)) return;
             string user = Features.Treasury.TreasuryStore.UsernameOfOwnerKey(e.OwnerKey);
             if (string.IsNullOrEmpty(user)) return;
-            try
-            {
-                SubProtocol.KmhRouter.SendToUsername(user, SubProtocol.KmhProtocol.Kind.TreasurySnapshot,
-                                                     Features.Treasury.TreasuryStore.GetSnapshotFor(user));
-            }
+            try { Features.Treasury.TreasuryHandler.PushTo(user); }
             catch (System.Exception ex)
             {
                 Diagnostics.ServerLog.Verbose($"Invalidation: could not push a treasury snapshot to '{user}': {ex.Message}");

@@ -5,7 +5,7 @@ namespace KMHServerAddon.Features.Enforcement
     // A ticket belongs to one authenticated connection. The caller serializes policy changes with this session.
     internal sealed class EnforcementAdmissionSession
     {
-        internal enum Phase { AwaitingHello, AwaitingVerification, Verified, Released, Failed }
+        internal enum Phase { AwaitingHello, AwaitingVerification, Released, Failed }
         internal readonly object Sync = new object();
         internal readonly string Id = Guid.NewGuid().ToString("N");
         internal readonly string ServerId;
@@ -39,12 +39,14 @@ namespace KMHServerAddon.Features.Enforcement
             {
                 if (State != Phase.AwaitingVerification || !active || id != Id || serverId != ServerId
                     || hash != ProfileHash || generation != Generation) return false;
-                State = Phase.Verified;
                 State = Phase.Released;
                 return true;
             }
         }
 
         internal void Fail() { lock (Sync) State = Phase.Failed; }
+
+        // Only a session still waiting can time out; one already refused or released has nothing left to expire.
+        internal bool Pending { get { lock (Sync) return State == Phase.AwaitingHello || State == Phase.AwaitingVerification; } }
     }
 }

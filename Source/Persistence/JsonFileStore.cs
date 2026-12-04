@@ -16,9 +16,18 @@ namespace KMHServerAddon.Persistence
             NullValueHandling = NullValueHandling.Include,
         };
 
+        // For large stores nobody edits by hand: indentation was 30-45% of their bytes and of every save.
+        private static readonly JsonSerializerSettings CompactSettings = new JsonSerializerSettings
+        {
+            Formatting        = Formatting.None,
+            NullValueHandling = NullValueHandling.Include,
+        };
+
         // One gate per canonical path, case-insensitive so different casings of the same file still serialize.
         private static readonly ConcurrentDictionary<string, object> SaveGates
             = new ConcurrentDictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly System.Text.UTF8Encoding Utf8NoBom = new System.Text.UTF8Encoding(false);
 
         private static long _saveSequence;
         private static readonly ConcurrentDictionary<string, long> LastWrittenSeq
@@ -49,14 +58,15 @@ namespace KMHServerAddon.Persistence
                 Unquarantined[path] = 0;
                 ServerLog.Error($"Persistence: {Path.GetFileName(path)} could not be READ ({ex.GetType().Name}: {ex.Message}). "
                               + "It was left in place and saving to it is blocked - close whatever holds it, then restart.");
-                NoteDamage(path, null, $"it could not be read ({ex.GetType().Name})");
+                // The file is intact: a DAMAGED.txt would outlive the lock and ask for a needless restore.
+                if (IrreplaceableFor(path) != null) ReadBlocked[path] = ex.GetType().Name;
                 return false;
             }
 
             try
             {
                 if (moves != null && moves.Count > 0 && JToken.Parse(json) is JObject doc && ApplyMoves(doc, moves) > 0)
-                    json = doc.ToString(Formatting.None);
+                    json = Util.KmhJsonText.Of(doc);
                 value = JsonConvert.DeserializeObject<T>(json, Settings);
                 if (value != null) return true;
 
@@ -71,9 +81,10 @@ namespace KMHServerAddon.Persistence
             }
             catch (Exception ex)
             {
-                ServerLog.Error($"Persistence: {Path.GetFileName(path)} is CORRUPT and could not be parsed ({ex.Message}). " +
+                string why = Util.KmhJsonText.SafeError(ex);
+                ServerLog.Error($"Persistence: {Path.GetFileName(path)} is CORRUPT and could not be parsed ({why}). " +
                                 "Backing it up and starting this file from defaults - your other data is unaffected.");
-                NoteDamage(path, TryBackupCorrupt(path), ex.Message);
+                NoteDamage(path, TryBackupCorrupt(path), why);
                 return false;
             }
         }
@@ -128,9 +139,23 @@ namespace KMHServerAddon.Persistence
         internal static string DamageMarkerOverrideForTest;
         internal static Func<string, bool> IrreplaceableOverrideForTest;
 
+        private static readonly ConcurrentDictionary<string, string> ReadBlocked
+            = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        internal static void ClearReadBlockedForTest() => ReadBlocked.Clear();
+
+        // For a store read by hand: an intact file or folder this boot could not read, reported as TryLoad reports one.
+        internal static void NoteReadBlocked(string path, string why) => ReadBlocked[path] = why ?? "unreadable";
+
         internal static bool DamageReported(out string why)
         {
             why = null;
+            if (!ReadBlocked.IsEmpty)
+            {
+                why = "KMH-Data could not be read this boot (" + string.Join(", ", System.Linq.Enumerable.Select(ReadBlocked.Keys, Path.GetFileName))
+                    + ") - another program holds it open. The file is intact: do NOT restore it; close whatever holds it, then restart";
+                return true;
+            }
             try { if (!File.Exists(DamageMarkerPath)) return false; } catch { return false; }
             why = "KMH-Data is damaged - see " + DamageMarkerPath + ". Restore the listed file(s) from KMH-Data-Backups, "
                 + "then delete DAMAGED.txt and restart";
@@ -140,17 +165,23 @@ namespace KMHServerAddon.Persistence
         // Null for a file that rebuilds itself, or one KMH does not track.
         internal static string IrreplaceableLabel(string path)
         {
+            if (KmhDataPaths.IsTreasuryStorePath(path)) return "Treasury";
             foreach (KmhDataPaths.DataFile f in KmhDataPaths.KnownDataFiles)
                 if (!f.Regenerable && string.Equals(Path.GetFullPath(f.Path), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase))
                     return f.Label;
             return null;
         }
 
-        private static void NoteDamage(string path, string movedTo, string what)
-        {
-            string label = IrreplaceableOverrideForTest != null
+        internal static void NoteStoreDamage(string path, string what) => NoteDamage(path, null, what);
+
+        private static string IrreplaceableFor(string path)
+            => IrreplaceableOverrideForTest != null
                 ? (IrreplaceableOverrideForTest(path) ? "selftest store" : null)
                 : IrreplaceableLabel(path);
+
+        private static void NoteDamage(string path, string movedTo, string what)
+        {
+            string label = IrreplaceableFor(path);
             if (label == null) return;
             try
             {
@@ -210,28 +241,30 @@ namespace KMHServerAddon.Persistence
         public static bool Save<T>(string path, T value) where T : class
             => Save(path, value, NextSequence());
 
+        // Seeds a default only when the file is absent, so an owner's edited config is never overwritten.
+        public static void SaveIfMissing<T>(string path, Func<T> make) where T : class
+        {
+            if (!File.Exists(path)) Save(path, make());
+        }
+
         public static bool Save<T>(string path, T value, long sequence) where T : class
+            => Save(path, value, sequence, Settings);
+
+        // Never for a file whose bytes are compared with a later serialization, which would read every one as changed.
+        public static bool SaveCompact<T>(string path, T value, long sequence) where T : class
+            => Save(path, value, sequence, CompactSettings);
+
+        private static bool Save<T>(string path, T value, long sequence, JsonSerializerSettings settings) where T : class
         {
             if (string.IsNullOrEmpty(path) || value == null) return false;
-
-            // The refusal has to be able to end on its own, or a freeze outlives the disk problem that caused it.
-            if (Unquarantined.ContainsKey(path))
-            {
-                if (File.Exists(path))
-                {
-                    NoteSaveFailed(path, "the file could not be read or moved aside at load - refusing to overwrite the only copy");
-                    return false;
-                }
-                Unquarantined.TryRemove(path, out _);
-                ServerLog.Info($"Persistence: {Path.GetFileName(path)} was moved aside - saving is allowed again.");
-            }
+            if (GuardsOnlyCopy(path, null)) return false;
 
             // Serialized outside the per-path lock: it is the slow part and touches no file. A store hands over a deep
             // copy taken under its own lock (KmhDeepCopy), so nothing changes underneath the serializer.
             StoreStats stats = StatsFor(path);
             long started = System.Diagnostics.Stopwatch.GetTimestamp();
             string json;
-            try { json = JsonConvert.SerializeObject(value, Settings); }
+            try { json = JsonConvert.SerializeObject(value, settings); }
             // Counted like a failed write, or nothing retries the store and nothing clears a freeze it caused.
             catch (InvalidOperationException ex)
             {
@@ -250,10 +283,75 @@ namespace KMHServerAddon.Persistence
                 return false;
             }
             long serialized = System.Diagnostics.Stopwatch.GetTimestamp();
-            stats.NoteSerialize(serialized - started, json.Length);
+            stats.NoteSerialize(serialized - started);
+            return WriteDurable(path, json, sequence, stats, serialized);
+        }
 
+        // For a caller that serialized already, to compare with disk first; written exactly as Save writes.
+        public static bool SaveText(string path, string text, long sequence, string healthKey = null)
+        {
+            if (string.IsNullOrEmpty(path) || text == null) return false;
+            if (GuardsOnlyCopy(path, healthKey)) return false;
+            return WriteDurable(path, text, sequence, StatsFor(healthKey ?? path), System.Diagnostics.Stopwatch.GetTimestamp(), healthKey);
+        }
+
+        // True while a file that could not be quarantined at load is still there; the refusal ends once it is moved
+        // aside, or a freeze would outlive the disk problem that caused it.
+        private static bool GuardsOnlyCopy(string path, string healthKey)
+        {
+            if (!Unquarantined.ContainsKey(path)) return false;
+            if (File.Exists(path))
+            {
+                NoteSaveFailed(healthKey ?? path, "the file could not be read or moved aside at load - refusing to overwrite the only copy");
+                return true;
+            }
+            if (Unquarantined.TryRemove(path, out _)) ServerLog.Info($"Persistence: {Path.GetFileName(path)} was moved aside - saving is allowed again.");
+            return false;
+        }
+
+        public static bool DeleteDurable(string path, string healthKey = null)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
             object gate = SaveGates.GetOrAdd(path, _ => new object());
             string failure = null;
+            lock (gate)
+            {
+                try
+                {
+                    string injected = _failWrites?.Invoke(path);
+                    if (injected != null) throw new IOException(injected);
+                    if (File.Exists(path)) File.Delete(path);
+                    LastWrittenSeq.TryRemove(path, out _);
+                }
+                catch (Exception ex) { failure = ex.Message; }
+            }
+            if (failure == null) { NoteSaveOk(healthKey ?? path); return true; }
+            NoteSaveFailed(healthKey ?? path, failure);
+            return false;
+        }
+
+        // For content-named files a sweep deleted: one entry per name ever written would otherwise last the whole run.
+        // A writer already holding the old gate can only rewrite the same bytes, so dropping it here cannot tear a file.
+        internal static void ForgetDeleted(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            if (!SaveGates.TryGetValue(path, out object gate)) { LastWrittenSeq.TryRemove(path, out _); return; }
+            lock (gate)
+            {
+                if (File.Exists(path)) return;
+                LastWrittenSeq.TryRemove(path, out _);
+                SaveGates.TryRemove(new KeyValuePair<string, object>(path, gate));
+            }
+        }
+
+        internal static bool TracksPathForTest(string path) => SaveGates.ContainsKey(path) || LastWrittenSeq.ContainsKey(path);
+
+        // healthKey groups a store's files, so a later write of any of them clears an earlier failure.
+        private static bool WriteDurable(string path, string json, long sequence, StoreStats stats, long serialized, string healthKey = null)
+        {
+            object gate = SaveGates.GetOrAdd(path, _ => new object());
+            string failure = null;
+            long written = 0;
             lock (gate)
             {
                 // A newer snapshot already persisted; letting this older one through would undo it.
@@ -273,9 +371,10 @@ namespace KMHServerAddon.Persistence
                     // disk never received, and the file comes back as zeros.
                     using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
                     {
-                        byte[] bytes = new System.Text.UTF8Encoding(false).GetBytes(json);
+                        byte[] bytes = Utf8NoBom.GetBytes(json);
                         fs.Write(bytes, 0, bytes.Length);
                         fs.Flush(flushToDisk: true);
+                        written = bytes.Length;
                     }
                     // An OS-level rename, so a crash mid-save never leaves the canonical file half-written or absent.
                     File.Move(tmp, path, overwrite: true);
@@ -287,12 +386,12 @@ namespace KMHServerAddon.Persistence
             // Outside the per-path lock, so this never takes a second lock while holding one.
             if (failure == null)
             {
-                stats.NoteWrite(System.Diagnostics.Stopwatch.GetTimestamp() - serialized);
-                NoteSaveOk(path);
+                stats.NoteWrite(System.Diagnostics.Stopwatch.GetTimestamp() - serialized, written);
+                NoteSaveOk(healthKey ?? path);
                 return true;
             }
             System.Threading.Interlocked.Increment(ref stats.Failures);
-            NoteSaveFailed(path, failure);
+            NoteSaveFailed(healthKey ?? path, failure);
             return false;
         }
 
@@ -300,22 +399,24 @@ namespace KMHServerAddon.Persistence
         // Saves that failed because a store handed over a live object; must stay 0.
         public static long LiveObjectRaces => System.Threading.Interlocked.Read(ref _liveObjectRaces);
 
+        // Saves, bytes and write time count completed writes only; a caller that serialized its own text has no serialize count.
         internal sealed class StoreStats
         {
             public string File = "";
-            public long Saves, Bytes, MaxBytes, SerializeTicks, MaxSerializeTicks, WriteTicks, MaxWriteTicks, Failures, Superseded, Coalesced;
+            public long Saves, Bytes, MaxBytes, Serializes, SerializeTicks, MaxSerializeTicks, WriteTicks, MaxWriteTicks, Failures, Superseded, Coalesced;
 
-            public void NoteSerialize(long ticks, long chars)
+            public void NoteSerialize(long ticks)
             {
-                System.Threading.Interlocked.Increment(ref Saves);
-                System.Threading.Interlocked.Add(ref Bytes, chars);
+                System.Threading.Interlocked.Increment(ref Serializes);
                 System.Threading.Interlocked.Add(ref SerializeTicks, ticks);
-                Max(ref MaxBytes, chars);
                 Max(ref MaxSerializeTicks, ticks);
             }
 
-            public void NoteWrite(long ticks)
+            public void NoteWrite(long ticks, long bytes)
             {
+                System.Threading.Interlocked.Increment(ref Saves);
+                System.Threading.Interlocked.Add(ref Bytes, bytes);
+                Max(ref MaxBytes, bytes);
                 System.Threading.Interlocked.Add(ref WriteTicks, ticks);
                 Max(ref MaxWriteTicks, ticks);
             }
@@ -356,27 +457,55 @@ namespace KMHServerAddon.Persistence
         public static bool AnyStoreUnwritable => !SaveFailures.IsEmpty && Degraded();
 
         // Retry on the FIRST failure: the freeze waits for repeats, but a memory-only change is already at risk.
-        public static bool AnyStoreUnsaved => !SaveFailures.IsEmpty;
+        // Value stores only, as the freeze counts them: a failing status or report file puts no value at risk.
+        public static bool AnyStoreUnsaved => AnyStoreToRetry;
 
         // One line a support report can quote instead of a reader inferring health from scattered retry warnings.
         public static string DescribeHealth()
         {
-            int unwritable = 0, unsaved = 0;
+            int unwritable = 0, unsaved = 0, advisory = 0;
             foreach (KeyValuePair<string, int> kv in SaveFailures)
             {
+                if (Advisory(kv.Key)) { advisory++; continue; }
                 unsaved++;
                 if (kv.Value >= DegradedAfterConsecutiveFailures) unwritable++;
             }
-            return unsaved == 0
+            string stores = unsaved == 0
                 ? "Persistence: all stores written"
                 : $"Persistence: {unwritable} unwritable, {unsaved} unsaved/retrying";
+            return advisory == 0 ? stores : stores + $" ({advisory} status/report/extension file(s) not written)";
         }
 
         private static bool Degraded()
         {
             foreach (KeyValuePair<string, int> kv in SaveFailures)
-                if (kv.Value >= DegradedAfterConsecutiveFailures) return true;
+                if (kv.Value >= DegradedAfterConsecutiveFailures && !Advisory(kv.Key)) return true;
             return false;
+        }
+
+        // The status export, the write probe, extension files and player reports hold no KMH value, so failing one must
+        // not freeze the economy; FlushAll writes none of them, so the retry job leaves them to their own next save.
+        internal static bool Advisory(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            if (Path.GetFileName(path).StartsWith(".kmh-selftest", StringComparison.OrdinalIgnoreCase)) return true;
+            try
+            {
+                string full = Path.GetFullPath(path);
+                return string.Equals(full, Path.GetFullPath(KmhDataPaths.StatusFile), StringComparison.OrdinalIgnoreCase)
+                    || full.StartsWith(Path.GetFullPath(KmhDataPaths.ExtensionsDir) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                    || full.StartsWith(Path.GetFullPath(KmhDataPaths.ReportsDir) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        public static bool AnyStoreToRetry
+        {
+            get
+            {
+                foreach (string path in SaveFailures.Keys) if (!Advisory(path)) return true;
+                return false;
+            }
         }
 
         private static void NoteSaveOk(string path)
@@ -432,7 +561,7 @@ namespace KMHServerAddon.Persistence
             }
             catch (Exception ex)
             {
-                ServerLog.Warn($"Persistence: could not update {Path.GetFileName(path)} with new settings: {ex.Message}");
+                ServerLog.Warn($"Persistence: could not update {Path.GetFileName(path)} with new settings: {Util.KmhJsonText.SafeError(ex)}");
                 return 0;
             }
         }
@@ -456,6 +585,7 @@ namespace KMHServerAddon.Persistence
         }
 
         // Pruning an alias discards the owner's value before the migration step that reads it runs.
+        // -1 when the pruned file could not be written, so a migration step fails rather than stamp over unpruned keys.
         public static int PruneUnknownFields(string path, object defaults, ICollection<string> aliases = null)
         {
             if (string.IsNullOrEmpty(path) || defaults == null || !File.Exists(path)) return 0;
@@ -464,14 +594,14 @@ namespace KMHServerAddon.Persistence
                 string pruned = PruneUnknownJson(File.ReadAllText(path), defaults, aliases, out List<string> removed);
                 if (removed.Count > 0)
                 {
-                    Save(path, JObject.Parse(pruned));
+                    if (!Save(path, JObject.Parse(pruned))) return -1;
                     ServerLog.Info($"Persistence: removed obsolete settings from {Path.GetFileName(path)} (backed up on boot): {string.Join(", ", removed)}");
                 }
                 return removed.Count;
             }
             catch (Exception ex)
             {
-                ServerLog.Warn($"Persistence: could not prune obsolete settings from {Path.GetFileName(path)}: {ex.Message}");
+                ServerLog.Warn($"Persistence: could not prune obsolete settings from {Path.GetFileName(path)}: {Util.KmhJsonText.SafeError(ex)}");
                 return 0;
             }
         }

@@ -114,7 +114,5 @@ namespace KMHServerAddon.Features.Discord
         public static string Qty(long n) => n.ToString("N0", CultureInfo.InvariantCulture);
 
         public static string Hhmm(DateTime utc) => utc.ToString("HH:mm", CultureInfo.InvariantCulture);
-
-        public static string Day(DateTime utc) => utc.ToString("d MMM yyyy", CultureInfo.InvariantCulture);
     }
 }

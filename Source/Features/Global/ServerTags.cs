@@ -17,13 +17,6 @@ namespace KMHServerAddon.Features.Global
             "notset", "unknown", "none",
         };
 
-        // Shown to owners so servers meaning the same thing pick one spelling; free text still works.
-        public static readonly string[] Suggested =
-        {
-            "vanilla", "modded", "pve", "pvp", "roleplay", "hardcore", "casual",
-            "public", "whitelist", "18plus", "newbie-friendly", "long-term",
-        };
-
         public static string[] Normalize(string[] raw)
         {
             List<string> outList = new List<string>();

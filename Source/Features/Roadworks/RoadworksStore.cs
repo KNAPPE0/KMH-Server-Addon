@@ -17,9 +17,12 @@ namespace KMHServerAddon.Features.Roadworks
             new Dictionary<string, RoadSegment>(StringComparer.Ordinal);
         private static readonly Dictionary<long, RoadProject> _projects = new Dictionary<long, RoadProject>();
         private static long _revision = 0;
+        // Segment changes only, so a project change goes to its owner instead of the whole server.
+        private static long _segmentsRevision = 0;
         private static long _nextProjectId = 1;
 
         public static long Revision { get { lock (_lock) return _revision; } }
+        public static long SegmentsRevision { get { lock (_lock) return _segmentsRevision; } }
         public static int SegmentCount { get { lock (_lock) return _segments.Count; } }
 
         // Wealth, audit and save-reset all read this, so they cannot disagree about what is still reserved.
@@ -78,7 +81,7 @@ namespace KMHServerAddon.Features.Roadworks
         // Costs a connected client one extra snapshot, which is what lets a suite prove the shared list is not stale.
         internal static void BumpRevisionForTest() { lock (_lock) _revision++; }
         internal static void InsertProjectForTest(RoadProject p) { lock (_lock) _projects[p.Id] = p; }
-        internal static void InsertSegmentForTest(RoadSegment s) { lock (_lock) _segments[RoadKeys.For(s)] = s; }
+        internal static void InsertSegmentForTest(RoadSegment s) { lock (_lock) { _segments[RoadKeys.For(s)] = s; _segmentsRevision++; } }
         internal static RoadProject ProjectForTest(long id) { lock (_lock) return _projects.TryGetValue(id, out RoadProject p) ? p : null; }
         internal static void RemoveForTest(long projectId, IEnumerable<string> segmentKeys)
         {
@@ -86,6 +89,7 @@ namespace KMHServerAddon.Features.Roadworks
             {
                 _projects.Remove(projectId);
                 foreach (string k in segmentKeys) if (k != null) _segments.Remove(k);
+                _segmentsRevision++;
             }
         }
 
@@ -156,7 +160,7 @@ namespace KMHServerAddon.Features.Roadworks
             if (string.IsNullOrEmpty(username)) return outp;
             lock (_lock)
                 foreach (RoadProject p in _projects.Values)
-                    if (string.Equals(p.OwnerUsername, username, StringComparison.OrdinalIgnoreCase)) outp.Add(p);
+                    if (string.Equals(p.OwnerUsername, username, StringComparison.OrdinalIgnoreCase)) outp.Add(p.ShallowClone());
             return outp;
         }
 
@@ -340,8 +344,93 @@ namespace KMHServerAddon.Features.Roadworks
             return false;
         }
 
+        internal const int KeepFinishedPerOwner = 10;
+
+        // Only once its funding row is settled and nothing is owed, so boot recovery never meets a row with no project.
+        internal static int PruneFinished()
+        {
+            var candidates = new List<(long Id, string StartTx)>();
+            lock (_lock)
+            {
+                var byOwner = new Dictionary<string, List<RoadProject>>(StringComparer.OrdinalIgnoreCase);
+                foreach (RoadProject p in _projects.Values)
+                {
+                    if (p == null || p.State == RoadProject.StateBuilding) continue;
+                    string o = p.OwnerUsername ?? "";
+                    if (!byOwner.TryGetValue(o, out List<RoadProject> list)) byOwner[o] = list = new List<RoadProject>();
+                    list.Add(p);
+                }
+                foreach (List<RoadProject> list in byOwner.Values)
+                {
+                    if (list.Count <= KeepFinishedPerOwner) continue;
+                    list.Sort((a, b) => b.UpdatedUtcTicks.CompareTo(a.UpdatedUtcTicks));
+                    for (int i = KeepFinishedPerOwner; i < list.Count; i++)
+                        if (!_owed.HoldsLocked($"road:{list[i].Id}:")) candidates.Add((list[i].Id, list[i].StartTxId));
+                }
+            }
+            if (candidates.Count == 0) return 0;
+            var settled = new List<long>();
+            foreach ((long id, string tx) in candidates)
+            {
+                Transactions.KmhTransaction row = string.IsNullOrEmpty(tx) ? null : Transactions.KmhTransactionRepository.Get(tx);
+                if (row == null || Transactions.KmhTxStateMachine.IsTerminal(row.State)) settled.Add(id);
+            }
+            int n = 0;
+            lock (_lock)
+            {
+                foreach (long id in settled)
+                    if (_projects.TryGetValue(id, out RoadProject p) && p.State != RoadProject.StateBuilding && !_owed.HoldsLocked($"road:{id}:"))
+                    { _projects.Remove(id); n++; }
+                if (n > 0) _revision++;
+            }
+            if (n > 0) SaveToDisk();
+            return n;
+        }
+
         // Completed segments stay; unspent escrow returns, owed in the same save that cancels.
         public static bool CancelProject(string username, long projectId, out int refunded, out string reason)
+            => CancelCore(projectId, username, username, out refunded, out reason);
+
+        public static bool Owns(string username, long projectId)
+        {
+            lock (_lock)
+                return _projects.TryGetValue(projectId, out RoadProject p) && string.Equals(p.OwnerUsername, username, StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static string OwnerOf(long projectId)
+        {
+            lock (_lock) return _projects.TryGetValue(projectId, out RoadProject p) ? p.OwnerUsername : null;
+        }
+
+        public static bool CancelProjectAsSiteAdmin(string admin, long projectId, Func<int, string, bool> mayAdminister,
+                                                    out int refunded, out string reason)
+        {
+            refunded = 0;
+            int tile;
+            lock (_lock) tile = _projects.TryGetValue(projectId, out RoadProject p) ? p.SiteTile : int.MinValue;
+            if (tile == int.MinValue) { reason = "No such project."; return false; }
+            if (!mayAdminister(tile, admin)) { reason = "That isn't your project."; return false; }
+            return CancelCore(projectId, null, admin, out refunded, out reason, $"by {admin}, who runs its site");
+        }
+
+        // A kicked member's road, or one on a removed site, would keep taking the site's output and project slots.
+        internal static int CancelUnmanaged(Func<int, string, bool> mayManage)
+        {
+            var active = new List<(long Id, int Tile, string Owner)>();
+            lock (_lock)
+                foreach (RoadProject p in _projects.Values)
+                    if (p != null && p.State == RoadProject.StateBuilding) active.Add((p.Id, p.SiteTile, p.OwnerUsername));
+            int n = 0;
+            foreach ((long id, int tile, string owner) in active)
+                if (!mayManage(tile, owner) && CancelCore(id, null, "the server (its owner no longer manages that site)", out _, out _,
+                                                          "because its site was removed or you no longer manage it")) n++;
+            return n;
+        }
+
+        // requiredOwner null: the caller checked its own right. The refund always goes to the owner, who is told why when
+        // someone else stopped it.
+        private static bool CancelCore(long projectId, string requiredOwner, string by, out int refunded, out string reason,
+                                       string stoppedWhy = null)
         {
             refunded = 0; reason = null;
             RoadProject p;
@@ -349,7 +438,7 @@ namespace KMHServerAddon.Features.Roadworks
             lock (_lock)
             {
                 if (!_projects.TryGetValue(projectId, out p)) { reason = "No such project."; return false; }
-                if (!string.Equals(p.OwnerUsername, username, StringComparison.OrdinalIgnoreCase))
+                if (requiredOwner != null && !string.Equals(p.OwnerUsername, requiredOwner, StringComparison.OrdinalIgnoreCase))
                 { reason = "That isn't your project."; return false; }
                 if (p.State != RoadProject.StateBuilding) { reason = "That project isn't active."; return false; }
                 refunded = Math.Max(0, p.EscrowSilver - p.EscrowSilverSpent);
@@ -359,7 +448,7 @@ namespace KMHServerAddon.Features.Roadworks
                 _revision++;
                 marker = _owed.RecordLocked(new Transactions.KmhOwedPayout
                 {
-                    Marker = $"road:{p.Id}:{p.CreatedUtcTicks}:cancel", User = username, Silver = refunded,
+                    Marker = $"road:{p.Id}:{p.CreatedUtcTicks}:cancel", User = p.OwnerUsername, Silver = refunded,
                     Note = $"roadworks project #{projectId} cancelled - unbuilt segments refunded",
                 });
                 // Durable with its refund owed, or the restart reopens the project with escrow the owner already has.
@@ -374,8 +463,12 @@ namespace KMHServerAddon.Features.Roadworks
                 }
             }
             _owed.Settle(marker);
-            RaiseSiteChanged(p.SiteTile, username, "road_cancelled");
-            Diagnostics.ServerLog.Info($"Roadworks: project #{projectId} cancelled by {username}; {refunded} silver returned, completed segments kept.");
+            PruneFinished();
+            RaiseSiteChanged(p.SiteTile, p.OwnerUsername, "road_cancelled");
+            Diagnostics.ServerLog.Info($"Roadworks: project #{projectId} of {p.OwnerUsername} cancelled by {by}; {refunded} silver returned to {p.OwnerUsername}, completed segments kept.");
+            if (stoppedWhy != null && !string.Equals(by, p.OwnerUsername, StringComparison.OrdinalIgnoreCase))
+                Notifications.KmhNotify.ToUser(p.OwnerUsername, "neutral", "Road project stopped",
+                    $"Your road project #{projectId} was stopped {stoppedWhy} - {Util.SilverFmt.Format(refunded)} silver returned to your treasury; finished road stays.");
             return true;
         }
 
@@ -389,16 +482,6 @@ namespace KMHServerAddon.Features.Roadworks
             return tiles;
         }
 
-        // Lowest id first, so a work cycle splits deterministically rather than however the dictionary yields.
-        internal static List<long> ActiveProjectIdsForSite(int siteTile)
-        {
-            var ids = new List<long>();
-            lock (_lock)
-                foreach (RoadProject p in _projects.Values)
-                    if (p != null && p.SiteTile == siteTile && p.State == RoadProject.StateBuilding) ids.Add(p.Id);
-            ids.Sort();
-            return ids;
-        }
 
         // Roadworks holds player silver, so an owner must be able to see and unstick it without a game client.
         internal static List<RoadProject> AllProjectsForApi()
@@ -444,7 +527,7 @@ namespace KMHServerAddon.Features.Roadworks
             }
             if (p.CurrentSegment + 1 >= p.Route.Count) p.State = RoadProject.StateComplete;
             p.UpdatedUtcTicks = now;
-            if (completed > 0) _revision++;
+            if (completed > 0) { _revision++; _segmentsRevision++; }
             return completed;
         }
 
@@ -462,8 +545,9 @@ namespace KMHServerAddon.Features.Roadworks
             }
             // Only sections that are on disk count toward a federation.
             if (completed > 0 && SaveToDisk())
-                Global.Federation.FederationService.RecordGuildWork("road", owner, completed);
+                Global.Federation.FederationService.RecordForPlayer("road", owner, completed);
             RefundFinished();
+            PruneFinished();
             return completed;
         }
 
@@ -480,6 +564,8 @@ namespace KMHServerAddon.Features.Roadworks
                 foreach (RoadProject p in _projects.Values)
                     if (p != null && p.SiteTile == siteTile && p.State == RoadProject.StateBuilding) active.Add(p);
                 if (active.Count == 0) return true;
+                // Oldest first: a pruned project's slot is reused, so dictionary order would let a newer one take a shared stretch.
+                active.Sort((x, y) => x.Id.CompareTo(y.Id));
                 var before = active.ConvertAll(p => p.ShallowClone());
                 var segmentsBefore = new HashSet<string>(_segments.Keys, StringComparer.Ordinal);
                 long now = DateTime.UtcNow.Ticks;
@@ -495,16 +581,15 @@ namespace KMHServerAddon.Features.Roadworks
                     foreach (RoadProject b in before) _projects[b.Id] = b;
                     foreach (string k in new List<string>(_segments.Keys)) if (!segmentsBefore.Contains(k)) _segments.Remove(k);
                     _appliedWork.Remove(marker);
-                    _revision++;
+                    _revision++; _segmentsRevision++;
                     return false;
                 }
             }
-            foreach ((string owner, int n) in worked) Global.Federation.FederationService.RecordGuildWork("road", owner, n);
+            foreach ((string owner, int n) in worked) Global.Federation.FederationService.RecordForPlayer("road", owner, n);
             RefundFinished();
+            PruneFinished();
             return true;
         }
-
-        internal static bool WorkAppliedForTest(string marker) { lock (_lock) return marker != null && _appliedWork.ContainsKey(marker); }
 
         // A segment someone else built first, or a price change mid-project, leaves escrow the project never spent.
         // The refund is owed in the same save that marks it spent, so a restart neither drops nor repeats it.
@@ -559,7 +644,6 @@ namespace KMHServerAddon.Features.Roadworks
         // The caller saves: a reset writes this down as one of its steps.
         internal static int DropOwedFor(string user) { lock (_lock) return _owed.DropForLocked(user); }
 
-        internal static int OwedCountForTest => _owed.Count;
         internal static (long Silver, int Units) UnpaidOwedForTest(string user) => _owed.UnpaidTotals(user);
         internal static Action<string> AtPayoutPhaseForTest { set => _owed.AtPhaseForTest = value; }
 
@@ -576,17 +660,8 @@ namespace KMHServerAddon.Features.Roadworks
 
         public static void ClearForNewSeason()
         {
-            lock (_lock) { _segments.Clear(); _projects.Clear(); _owed.ClearLocked(); _appliedWork.Clear(); _revision++; _nextProjectId = 1; }
+            lock (_lock) { _segments.Clear(); _projects.Clear(); _owed.ClearLocked(); _appliedWork.Clear(); _revision++; _segmentsRevision++; _nextProjectId = 1; }
             SaveToDisk();
-        }
-
-        public static bool HasProjects(string username)
-        {
-            if (string.IsNullOrEmpty(username)) return false;
-            lock (_lock)
-                foreach (RoadProject p in _projects.Values)
-                    if (string.Equals(p.OwnerUsername, username, StringComparison.OrdinalIgnoreCase)) return true;
-            return false;
         }
 
         // Single source for both the dry run and the commit, or the preview understates what is lost.
@@ -601,6 +676,15 @@ namespace KMHServerAddon.Features.Roadworks
                 ids.Add(p.Id);
             }
             return (ids, burned);
+        }
+
+        public static bool HasProjects(string username)
+        {
+            if (string.IsNullOrEmpty(username)) return false;
+            lock (_lock)
+                foreach (RoadProject p in _projects.Values)
+                    if (string.Equals(p.OwnerUsername, username, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
         }
 
         // Anti-shelter: a save-reset burns reserved escrow with the vault. Completed roads stay - infrastructure.
@@ -641,9 +725,11 @@ namespace KMHServerAddon.Features.Roadworks
                         if (k != null) _segments[k] = seg;
                     }
                 if (s.Projects != null)
-                    foreach (RoadProject p in s.Projects) if (p != null && p.Id > 0) _projects[p.Id] = p;
+                    foreach (RoadProject p in s.Projects)
+                        if (p != null && p.Id > 0) _projects[p.Id] = KmhLoadRepair.Defaults(p);
                 // A loaded revision is not this run's counter, so the shared segment list cannot be trusted across it.
                 _revision = s.Revision;
+                _segmentsRevision++;
                 _sharedSegmentsRevision = -1;
                 _nextProjectId = Math.Max(1, s.NextProjectId);
                 foreach (RoadProject p in _projects.Values) if (p.Id >= _nextProjectId) _nextProjectId = p.Id + 1;

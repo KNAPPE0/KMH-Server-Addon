@@ -49,6 +49,9 @@ namespace KMHServerAddon.Maintenance
         private static MaintenanceConfig _current;
         public static MaintenanceConfig Current => _current ?? (_current = LoadOrDefault());
 
+        // Never loads: logging reads this, and loading sets a damaged file aside before boot's validation can restore it.
+        internal static MaintenanceConfig Loaded => _current;
+
         public static MaintenanceConfig LoadOrDefault()
         {
             MaintenanceConfig cfg = JsonFileStore.TryLoad(KmhDataPaths.MaintenanceConfigFile, out MaintenanceConfig loaded) && loaded != null
@@ -57,24 +60,16 @@ namespace KMHServerAddon.Maintenance
             return cfg;
         }
 
-        public static void EnsureGenerated()
-        {
-            if (!System.IO.File.Exists(KmhDataPaths.MaintenanceConfigFile))
-                JsonFileStore.Save(KmhDataPaths.MaintenanceConfigFile, new MaintenanceConfig());
-        }
+        public static void EnsureGenerated() => JsonFileStore.SaveIfMissing(KmhDataPaths.MaintenanceConfigFile, () => new MaintenanceConfig());
 
         public static void Reload() => _current = LoadOrDefault();
 
         private void Clamp()
         {
-            if (BackupRetention < 0)   BackupRetention = 0;
-            if (BackupRetention > 500) BackupRetention = 500;
-            if (BackupEveryHours < 0)   BackupEveryHours = 0;
-            if (BackupEveryHours > 168) BackupEveryHours = 168;
-            if (SnapshotRetentionDays < 0)    SnapshotRetentionDays = 0;
-            if (SnapshotRetentionDays > 3650) SnapshotRetentionDays = 3650;
-            if (SnapshotMaxPerPlayer < 0)     SnapshotMaxPerPlayer = 0;
-            if (SnapshotMaxPerPlayer > 100000) SnapshotMaxPerPlayer = 100000;
+            BackupRetention       = Util.KmhSafe.Clamp(BackupRetention, 0, 500);
+            BackupEveryHours      = Util.KmhSafe.Clamp(BackupEveryHours, 0, 168);
+            SnapshotRetentionDays = Util.KmhSafe.Clamp(SnapshotRetentionDays, 0, 3650);
+            SnapshotMaxPerPlayer  = Util.KmhSafe.Clamp(SnapshotMaxPerPlayer, 0, 100000);
         }
     }
 }

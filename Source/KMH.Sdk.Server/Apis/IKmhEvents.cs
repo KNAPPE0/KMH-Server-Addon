@@ -4,6 +4,8 @@ using KMH.Sdk.Server.Events;
 namespace KMH.Sdk.Server.Apis
 {
     /// <summary>Subscribes to KMH lifecycle/feature events; handlers run synchronously, throw-safe, and should queue long work.</summary>
+    /// <remarks>Throw-safe covers a handler that throws before it returns. An <c>async void</c> handler returns at its first
+    /// await, so a later exception escapes to the thread pool and can stop the server: catch inside it.</remarks>
     public interface IKmhEvents
     {
         event Action<PlayerJoinedEvent> PlayerJoined;

@@ -98,7 +98,7 @@ namespace KMHServerAddon.Features.Discord
             {
                 f.BackupOk = b.Ok;
                 string when = $"{b.AtUtc.ToString("d MMM HH:mm", CultureInfo.InvariantCulture)} UTC ({DiscordText.SafeName(b.Reason)})";
-                f.Backup = b.Ok ? when + " · OK" : when + " · FAILED: " + DiscordText.SafeName(Short(b.Detail));
+                f.Backup = b.Ok ? when + " · OK" : when + " · FAILED: " + DiscordText.SafeName(Util.KmhSafe.Clip((b.Detail ?? "").Trim(), 160));
             }
 
             f.Global = DescribeGlobal();
@@ -127,12 +127,6 @@ namespace KMHServerAddon.Features.Discord
                 return $"{Global.KmhGlobalRegistrar.State.ToString().ToLowerInvariant()} · {beat}";
             }
             catch (Exception) { return "unknown"; }
-        }
-
-        private static string Short(string s)
-        {
-            s = (s ?? "").Trim();
-            return s.Length <= 160 ? s : s.Substring(0, 159) + "…";
         }
     }
 }

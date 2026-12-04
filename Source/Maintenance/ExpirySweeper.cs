@@ -25,6 +25,15 @@ namespace KMHServerAddon.Maintenance
             // FlushAll only covers `kmh save`, backups and exit, so without this a crash costs every message since boot.
             KmhScheduler.Register("chat-save", SweepInterval, Features.Chat.ChatStore.SaveIfDirty,
                                   KmhJobKind.Infrastructure, SweepInterval);
+            KmhScheduler.Register("notices-save", SweepInterval, Features.Notifications.NotificationStore.SaveIfAcked,
+                                  KmhJobKind.Infrastructure, SweepInterval);
+            KmhScheduler.Register("world-save", Features.World.WorldStore.TallySaveInterval, Features.World.WorldStore.SaveIfTallied,
+                                  KmhJobKind.Infrastructure, Features.World.WorldStore.TallySaveInterval);
+            // Writes and names a vault change no commit saved, instead of leaving it to the next restart's flush.
+            KmhScheduler.Register("treasury-check", TimeSpan.FromMinutes(5), () => Features.Treasury.TreasuryStore.CheckPersisted(),
+                                  KmhJobKind.Infrastructure, TimeSpan.FromMinutes(5));
+            KmhScheduler.Register("treasury-blob-sweep", TimeSpan.FromHours(6), () => Features.Treasury.TreasuryStore.SweepUnusedBlobs(),
+                                  KmhJobKind.Infrastructure, TimeSpan.FromHours(1));
             KmhScheduler.Register("playerstats-save", Features.PlayerStats.PlayerStatsStore.SaveInterval,
                                   Features.PlayerStats.PlayerStatsStore.SaveIfDirty, KmhJobKind.Infrastructure,
                                   Features.PlayerStats.PlayerStatsStore.SaveInterval);
@@ -36,10 +45,8 @@ namespace KMHServerAddon.Maintenance
                                       KmhJobKind.Infrastructure);
         }
 
-        public static void Stop() => KmhScheduler.Stop();
-
         // One failed save is enough to retry: the freeze threshold would leave a transient failure unscheduled in memory.
-        internal static bool ShouldRetrySaves => Persistence.JsonFileStore.AnyStoreUnsaved;
+        internal static bool ShouldRetrySaves => Persistence.JsonFileStore.AnyStoreToRetry;
 
         // Value moves are what would have saved the store, so without this retry the freeze outlives the disk problem.
         private static void RetryUnwritableStores()
@@ -58,7 +65,9 @@ namespace KMHServerAddon.Maintenance
         {
             // A timer coming due is not permission to move value: these stay due for a later tick rather than pay through
             // the freeze. Counted for the whole set, so a reset or backup that closes the gate waits for the tick to end.
+            // Every notice these raise is written once at the end of the set, then delivered.
             using (KmhValueOps.Scope op = KmhValueOps.Begin(KmhIngress.Scheduler, out _))
+            using (Features.Notifications.KmhNotify.GatherOnThisThread())
             {
                 if (op != null)
                 {
@@ -103,7 +112,7 @@ namespace KMHServerAddon.Maintenance
                     marketplaceChanged = true;
                     ServerLog.Info($"ExpirySweeper: marketplace listing #{id} expired (refunded to {sellerUsername})");
                     PushTreasuryTo(sellerUsername);
-                    string def = (itemKey ?? "").Split('|')[0];
+                    string def = Util.ItemKey.DefOf(itemKey);
                     string what = returned > 0 ? $"{returned}x {Features.ItemLabels.ItemLabelCache.LabelFor(def) ?? def}" : "nothing left to return";
                     Features.Notifications.KmhNotify.ToUser(sellerUsername, "neutral", "Listing expired",
                         $"Your marketplace listing #{id} expired - {what} went back to your treasury.");
@@ -126,6 +135,15 @@ namespace KMHServerAddon.Maintenance
                     $"Quest #{id} waited too long for its poster's review and is open again. Nothing was paid; an admin can settle it.");
                 Features.Notifications.KmhNotify.ToUser(poster, "neutral", "Quest reopened",
                     $"You did not review quest #{id} in time, so it is open again and your bounty is still escrowed.");
+            }
+            foreach (var (id, claimer, poster) in Features.Quests.QuestStore.ReleaseStaleClaims(now))
+            {
+                questsChanged = true;
+                ServerLog.Info($"ExpirySweeper: quest #{id} was claimed by {claimer} too long with nothing submitted - reopened.");
+                Features.Notifications.KmhNotify.ToUser(claimer, "neutral", "Quest claim released",
+                    $"You held quest #{id} for {Features.Quests.QuestsConfig.Current.ClaimTimeoutHours}h without submitting it, so it is open again.");
+                Features.Notifications.KmhNotify.ToUser(poster, "neutral", "Quest reopened",
+                    $"Quest #{id} was claimed but never delivered, so it is open again and your bounty is still escrowed.");
             }
             List<long> expiredQuests = Features.Quests.QuestStore.CollectExpiredOpenIds(now);
             foreach (long id in expiredQuests)
@@ -186,7 +204,7 @@ namespace KMHServerAddon.Maintenance
             if (wantsChanged) Features.WantBoard.WantHandler.BroadcastSnapshot();
         }
 
-        // Online owners will still save and confirm, so only an abandoned deposit is allowed to time out.
+        // Only a deposit abandoned for weeks reverts by age: its offline owner may have saved the goods out of the colony.
         private static void RevertStalePendingDeposits()
         {
             HashSet<string> online = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -197,8 +215,7 @@ namespace KMHServerAddon.Maintenance
                 if (!string.IsNullOrEmpty(u)) online.Add(u);
             }
             int revertedPending = Features.Treasury.TreasuryStore.SweepStalePendingDeposits(
-                Features.Economy.EconomyConfig.Current.Treasury.PendingTimeoutMinutes,
-                u => online.Contains(u));
+                Features.Treasury.TreasuryStore.StalePendingMinutes(), u => online.Contains(u));
             if (revertedPending > 0)
                 ServerLog.Info($"ExpirySweeper: reverted {revertedPending} stale pending deposit(s) (unconfirmed past timeout).");
         }
@@ -209,12 +226,6 @@ namespace KMHServerAddon.Maintenance
             Features.Mail.MailHandler.SweepUnclaimedAttachments(now);
         }
 
-        private static void PushTreasuryTo(string username)
-        {
-            if (string.IsNullOrEmpty(username)) return;
-            Features.Treasury.Dto.TreasurySnapshot snapshot =
-                Features.Treasury.TreasuryStore.GetSnapshotFor(username);
-            KmhRouter.SendToUsername(username, KmhProtocol.Kind.TreasurySnapshot, snapshot);
-        }
+        private static void PushTreasuryTo(string username) => Features.Treasury.TreasuryHandler.PushTo(username);
     }
 }

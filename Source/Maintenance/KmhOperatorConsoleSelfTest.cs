@@ -11,11 +11,8 @@ namespace KMHServerAddon.Maintenance
         public static List<(string, bool, string)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            using IDisposable secretsScope = KmhRedact.SecretsScopeForTest();
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             Check("Console tail: a reader that has seen up to N gets only what came after", () =>
             {
@@ -137,6 +134,42 @@ namespace KMHServerAddon.Maintenance
                     return (ok, ok ? "unchanged for a server that never opted in" : "the promise was weakened for everyone");
                 }
                 finally { GlobalConfig.ApplyForTest(prev); }
+            });
+
+            Check("Console and diagnostics: a reply that did not reach Global is resent on a later beat, and only until it lands", () =>
+            {
+                GlobalConfig cfg = GlobalConfig.Current;
+                bool hadConsole = cfg.AllowOperatorConsole;
+                try
+                {
+                    cfg.AllowOperatorConsole = false;
+                    KmhOperatorConsole.ResetForTest();
+                    int posts = 0; bool land = false;
+                    KmhOperatorConsole.PostForTest = (s, declined) =>
+                    {
+                        posts++;
+                        return System.Threading.Tasks.Task.FromResult(new GlobalCallResult { Ok = land, Status = land ? 200 : 0 });
+                    };
+                    long until = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 600;
+                    for (int i = 0; i < 2; i++) KmhOperatorConsole.OnHeartbeatResponseAsync(null, "sess-a", until, 0, default).GetAwaiter().GetResult();
+                    land = true;
+                    for (int i = 0; i < 3; i++) KmhOperatorConsole.OnHeartbeatResponseAsync(null, "sess-a", until, 0, default).GetAwaiter().GetResult();
+                    bool console = posts == 3;
+
+                    KmhDiagnosticsResponder.ResetForTest();
+                    int dposts = 0; bool dland = false;
+                    KmhDiagnosticsResponder.PostForTest = (id, allowed) =>
+                    {
+                        dposts++;
+                        return System.Threading.Tasks.Task.FromResult(new GlobalCallResult { Ok = false, Status = dland ? 404 : 502 });
+                    };
+                    for (int i = 0; i < 2; i++) { KmhDiagnosticsResponder.OnHeartbeatResponse("rq-1"); KmhDiagnosticsResponder.LastSendForTest?.Wait(5000); }
+                    dland = true;
+                    for (int i = 0; i < 3; i++) { KmhDiagnosticsResponder.OnHeartbeatResponse("rq-1"); KmhDiagnosticsResponder.LastSendForTest?.Wait(5000); }
+                    bool diagnostics = dposts == 3;
+                    return (console && diagnostics, $"console posts={posts} (want 3), diagnostics posts={dposts} (want 3)");
+                }
+                finally { cfg.AllowOperatorConsole = hadConsole; KmhOperatorConsole.ResetForTest(); KmhDiagnosticsResponder.ResetForTest(); }
             });
 
             Check("Console: the status payload is parseable and answers what an operator asks first", () =>

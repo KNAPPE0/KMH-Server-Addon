@@ -13,7 +13,14 @@ namespace KMHServerAddon.Features.Delivery
             string username = client?.GetData<UserFile>()?.Username;
             string id = env?.GetString("delivery_id") ?? "";
             if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(id)) return;
-            if (DeliveryStore.Ack(username, id)) Transactions.KmhTransactionRepository.ConfirmDelivered(id);
+            Settle(username, id);
+        }
+
+        // A re-ack of a delivery already landed still closes a ledger row a crash left open between the two saves.
+        internal static void Settle(string username, string id)
+        {
+            if (DeliveryStore.Ack(username, id) || DeliveryStore.AckedBy(username, id))
+                Transactions.KmhTransactionRepository.ConfirmDelivered(id);
             else Diagnostics.ServerLog.Verbose($"Delivery: ignored an ack for '{id}' from {username} (unknown, not theirs, or already settled).");
         }
 

@@ -30,17 +30,16 @@ namespace KMHServerAddon.Features.Global
         {
             get
             {
-                ECDsa key = Load();
-                return key == null ? "" : KmhGlobalSigning.ExportPublicKey(key);
+                lock (_lock) { ECDsa key = Load(); return key == null ? "" : KmhGlobalSigning.ExportPublicKey(key); }
             }
         }
 
         public static string Fingerprint => KmhGlobalSigning.Fingerprint(PublicKey);
 
+        // Under the lock PromoteStaged disposes the cached key in, or a heartbeat signing meanwhile hits a disposed key.
         public static string Sign(byte[] canonical)
         {
-            ECDsa key = Load();
-            return key == null ? "" : KmhGlobalSigning.Sign(key, canonical);
+            lock (_lock) { ECDsa key = Load(); return key == null ? "" : KmhGlobalSigning.Sign(key, canonical); }
         }
 
         public static ECDsa Load()
@@ -138,7 +137,7 @@ namespace KMHServerAddon.Features.Global
 
         public static string StagedPublicKey => LoadStaged() is ECDsa k ? KmhGlobalSigning.ExportPublicKey(k) : "";
         public static string StagedFingerprint => KmhGlobalSigning.Fingerprint(StagedPublicKey);
-        public static string SignStaged(byte[] canonical) => LoadStaged() is ECDsa k ? KmhGlobalSigning.Sign(k, canonical) : "";
+        public static string SignStaged(byte[] canonical) { lock (_lock) return LoadStaged() is ECDsa k ? KmhGlobalSigning.Sign(k, canonical) : ""; }
 
         // One rename swaps the staged key in and keeps the outgoing one beside it; at no point is there no key file.
         public static bool PromoteStaged()
@@ -209,8 +208,11 @@ namespace KMHServerAddon.Features.Global
                 if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) RestrictWindows(path);
                 else File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             }
-            catch (Exception ex) { ServerLog.Warn($"Global: could not restrict permissions on the signing key: {ex.Message}"); }
+            catch (Exception ex) { ServerLog.Warn($"Could not restrict permissions on {Path.GetFileName(path)}: {ex.Message}"); }
         }
+
+        // Set by the Windows service host: the account that installed the service keeps access to what the service limits.
+        internal const string ServiceOwnerVariable = "KMH_SERVICE_OWNER_SID";
 
         // On a shared host the inherited ACL lets other accounts read the key, so inheritance is broken.
         [System.Runtime.Versioning.SupportedOSPlatform("windows")]
@@ -220,6 +222,17 @@ namespace KMHServerAddon.Features.Global
             System.Security.AccessControl.FileSecurity acl = info.GetAccessControl();
             using (System.Security.Principal.WindowsIdentity me = System.Security.Principal.WindowsIdentity.GetCurrent())
             {
+                var allowed = new System.Collections.Generic.List<System.Security.Principal.SecurityIdentifier> { me.User };
+                if (ServiceOwner() is System.Security.Principal.SecurityIdentifier owner && !owner.Equals(me.User)) allowed.Add(owner);
+
+                // Already limited to these accounts, as setup leaves a service's files: a service may not rewrite it.
+                var rules = new System.Collections.Generic.List<System.Security.AccessControl.FileSystemAccessRule>();
+                foreach (System.Security.AccessControl.FileSystemAccessRule r in
+                         acl.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier))) rules.Add(r);
+                if (acl.AreAccessRulesProtected && rules.Exists(r => me.User.Equals(r.IdentityReference))
+                    && rules.TrueForAll(r => r.AccessControlType == System.Security.AccessControl.AccessControlType.Allow && allowed.Contains((System.Security.Principal.SecurityIdentifier)r.IdentityReference)))
+                    return;
+
                 acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
                 foreach (System.Security.AccessControl.FileSystemAccessRule existing in
                          acl.GetAccessRules(true, false, typeof(System.Security.Principal.SecurityIdentifier)))
@@ -227,11 +240,26 @@ namespace KMHServerAddon.Features.Global
 
                 // No SetOwner: under an admin account taking ownership needs a privilege a normal process lacks,
                 // which would fail the whole restriction; the access list alone limits the key.
-                acl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
-                    me.User, System.Security.AccessControl.FileSystemRights.FullControl,
-                    System.Security.AccessControl.AccessControlType.Allow));
+                foreach (System.Security.Principal.SecurityIdentifier sid in allowed)
+                    acl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                        sid, System.Security.AccessControl.FileSystemRights.FullControl,
+                        System.Security.AccessControl.AccessControlType.Allow));
             }
             info.SetAccessControl(acl);
+        }
+
+        // A user account only: a group here would open the key to everyone in it.
+        [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+        private static System.Security.Principal.SecurityIdentifier ServiceOwner()
+        {
+            string value = Environment.GetEnvironmentVariable(ServiceOwnerVariable);
+            if (string.IsNullOrWhiteSpace(value)) return null;
+            try
+            {
+                var sid = new System.Security.Principal.SecurityIdentifier(value.Trim());
+                return sid.IsAccountSid() ? sid : null;
+            }
+            catch (ArgumentException) { return null; }
         }
 
         internal static void ResetForTest()

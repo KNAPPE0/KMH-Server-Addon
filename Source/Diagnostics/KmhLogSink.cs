@@ -8,8 +8,6 @@ using KMHServerAddon.Persistence;
 
 namespace KMHServerAddon.Diagnostics
 {
-    // Where a line is worth reading - a separate question from how important it is.
-    internal enum KmhLogTo { Console = 1, File = 2, Both = 3 }
 
     // Economy threads only ever enqueue - a slow disk must not hold up a settlement - and the queue is bounded.
     internal static class KmhLogSink

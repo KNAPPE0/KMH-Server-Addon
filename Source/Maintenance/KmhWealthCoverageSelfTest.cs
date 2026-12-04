@@ -82,16 +82,16 @@ namespace KMHServerAddon.Maintenance
 
             r.Add(("Wealth: a non-member gets no share of a guild vault", Share(vault, new long[] { 500 }, -1) == 0,
                    "outsider"));
+
+            // A tally driven below zero by a withdrawal must not shrink the total and inflate everyone else's share.
+            long[] negative = { Share(vault, new long[] { -500, 300 }, 0), Share(vault, new long[] { -500, 300 }, 1) };
+            r.Add(("Wealth: a negative contribution counts as none, never inflating the others above the vault",
+                   negative[0] == 0 && negative[1] == vault, $"{negative[0]} + {negative[1]} of {vault}"));
             return r;
         }
 
-        // Mirrors GuildStore.VaultShareFor without touching the live store; the rule, not the storage, is what can drift.
-        private static long Share(long vault, long[] contributions, int me)
-        {
-            if (me < 0 || vault <= 0 || contributions.Length == 0) return 0;
-            long total = contributions.Sum();
-            return total > 0 ? (long)(vault * ((double)contributions[me] / total)) : vault / contributions.Length;
-        }
+        // The production rule itself, so the checks cannot drift from what VaultShareFor charges.
+        private static long Share(long vault, long[] contributions, int me) => Features.Guilds.GuildStore.ShareOf(vault, contributions, me);
 
         private static IEnumerable<(string, bool, string)> StandingsTotalRules()
         {

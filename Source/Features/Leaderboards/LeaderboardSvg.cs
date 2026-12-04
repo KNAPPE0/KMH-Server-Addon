@@ -301,15 +301,18 @@ namespace KMHServerAddon.Features.Leaderboards
             return em * size * (bold ? 1.06 : 1.0);
         }
 
-        internal static string Fit(string s, int maxWidth, int size, bool bold)
+        internal static string Fit(string s, int maxWidth, int size, bool bold) => FitBy(s, maxWidth, x => Width(x, size, bold));
+
+        // Cut by whole text elements until the measured width fits; the PNG renderer measures in its real font.
+        internal static string FitBy(string s, int maxWidth, Func<string, double> width)
         {
             s = (s ?? "").Replace('\n', ' ').Replace('\r', ' ').Trim();
-            if (Width(s, size, bold) <= maxWidth) return s;
+            if (width(s) <= maxWidth) return s;
             var t = new StringInfo(s);
             for (int n = t.LengthInTextElements - 1; n > 0; n--)
             {
                 string cut = t.SubstringByTextElements(0, n).TrimEnd() + "…";
-                if (Width(cut, size, bold) <= maxWidth) return cut;
+                if (width(cut) <= maxWidth) return cut;
             }
             return "…";
         }

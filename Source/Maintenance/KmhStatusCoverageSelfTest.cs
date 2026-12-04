@@ -25,6 +25,7 @@ namespace KMHServerAddon.Maintenance
             ["GuildFederation"]   = "FederatedGuilds",
             ["ConnectedTreasury"] = "ConnectedPending",
             ["Reports"]           = "ReportsHeld",
+            ["FourthSpeed"]       = "DisabledFeatures",
         };
 
         public static List<(string Name, bool Ok, string Detail)> Run()

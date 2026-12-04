@@ -32,6 +32,24 @@ namespace KMHServerAddon.Util
             return true;
         }
 
+        public bool WouldAllow(string user, long nowTicks, int maxPerWindow, int windowSeconds)
+        {
+            if (string.IsNullOrEmpty(user)) return true;
+            if (maxPerWindow <= 0) return false;
+            if (!_stamps.TryGetValue(user, out List<long> stamps)) return true;
+            long windowStart = nowTicks - TimeSpan.FromSeconds(Math.Max(1, windowSeconds)).Ticks;
+            int live = 0;
+            foreach (long t in stamps) if (t >= windowStart) live++;
+            return live < maxPerWindow;
+        }
+
+        // Gives back the latest slot only, so an abandoned action is not charged but the window still counts.
+        public void RefundLast(string user)
+        {
+            if (string.IsNullOrEmpty(user) || !_stamps.TryGetValue(user, out List<long> stamps) || stamps.Count == 0) return;
+            stamps.RemoveAt(stamps.Count - 1);
+        }
+
         private void Sweep(long nowTicks)
         {
             _calls = 0;

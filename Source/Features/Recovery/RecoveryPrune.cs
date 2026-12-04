@@ -20,26 +20,9 @@ namespace KMHServerAddon.Features.Recovery
 
         // Drops from the front, so "keep the newest" holds only while the list stays in oldest-first order.
         public static int PruneResolved(List<RecoveryRecord> records, int maxResolved)
-        {
-            if (records == null) return 0;
-            if (maxResolved < 0) maxResolved = 0;
+            => Util.KmhRetention.Remove(records, Util.KmhRetention.Oldest(records, IsPrunable, maxResolved));
 
-            // Only finished records are prunable: a delivering one is the sole evidence that value may or may not have arrived.
-            int resolved = 0;
-            foreach (RecoveryRecord r in records) if (IsPrunable(r)) resolved++;
-
-            int toDrop = resolved - maxResolved;
-            if (toDrop <= 0) return 0;
-
-            int removed = 0;
-            for (int i = 0; i < records.Count && removed < toDrop; )
-            {
-                if (IsPrunable(records[i])) { records.RemoveAt(i); removed++; }
-                else i++;
-            }
-            return removed;
-        }
-
+        // Only finished records: a delivering one is the sole evidence that value may or may not have arrived.
         private static bool IsPrunable(RecoveryRecord r) => r != null && !IsHeld(r) && !IsDelivering(r);
     }
 }

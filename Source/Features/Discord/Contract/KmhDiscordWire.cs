@@ -70,9 +70,6 @@ namespace Kmh.Discord.Wire
         // 0 means no timestamp at all, which is different from the epoch.
         [JsonProperty("ts")]           public long   TimestampUnix { get; set; }
         [JsonProperty("fields")]       public List<KmhEmbedField> Fields { get; set; } = new List<KmhEmbedField>();
-
-        // An icon shipped with KMH, resolved to a real file by whichever side actually talks to Discord.
-        [JsonProperty("icon")]         public string IconFileName { get; set; }
     }
 
     public sealed class KmhButtonSpec
@@ -183,7 +180,6 @@ namespace Kmh.Discord.Wire
 
         [JsonProperty("role_op")]      public string RoleOp { get; set; }
         [JsonProperty("role_name")]    public string RoleName { get; set; }
-        [JsonProperty("role_color")]   public uint   RoleColorRgb { get; set; }
         [JsonProperty("role_id")]      public ulong  RoleId { get; set; }
         [JsonProperty("target_user")]  public ulong  TargetUserId { get; set; }
     }
@@ -245,6 +241,7 @@ namespace Kmh.Discord.Wire
         [JsonProperty("author_id")]      public ulong  AuthorId { get; set; }
         [JsonProperty("author_name")]    public string AuthorName { get; set; } = "";
         [JsonProperty("author_display")] public string AuthorDisplay { get; set; } = "";
+        [JsonProperty("author_discriminator")] public string AuthorDiscriminator { get; set; } = "";
         [JsonProperty("author_bot")]     public bool   AuthorIsBot { get; set; }
         [JsonProperty("author_webhook")] public bool   AuthorIsWebhook { get; set; }
 
@@ -296,5 +293,7 @@ namespace Kmh.Discord.Wire
         public const string NoSuchChannel  = "KMH-DSC-412";
         public const string Unsupported    = "KMH-DSC-501";
         public const string Ambiguous      = "KMH-DSC-300";
+        // The text every coordinator build sends for a message that is gone or was never the bot's.
+        public const string MessageGone    = "not our message";
     }
 }

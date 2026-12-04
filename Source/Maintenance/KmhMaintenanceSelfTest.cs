@@ -72,10 +72,13 @@ namespace KMHServerAddon.Maintenance
                            : $"idle={openWhenIdle}, discord={discordStops}, scheduler={schedulerStops}, client={clientStops}, recovery={recoveryRuns}"));
 
             // Feature enablement is a separate question from admission, and player ingress owes both answers.
-            bool featureOffRefused = !KmhAdmission.AllowsPlayerFeature(KmhIngress.Discord, "definitely_not_a_feature", out _)
-                                   || Features.FeaturesConfig.Current.IsEnabled("definitely_not_a_feature");
-            r.Add(("Maintenance: a disabled feature refuses player ingress too", featureOffRefused,
-                   "feature policy and mutation admission stay separate"));
+            // Connected Treasury ships off, so it is a feature known to be disabled here; an enabled one still passes.
+            string offWhy = "";
+            bool featureOffRefused = !Features.FeaturesConfig.Current.IsEnabled("connected")
+                                   && !KmhAdmission.AllowsPlayerFeature(KmhIngress.Discord, "connected", out offWhy)
+                                   && offWhy.Contains("turned off")
+                                   && (!Features.FeaturesConfig.Current.IsEnabled("treasury") || KmhAdmission.AllowsPlayerFeature(KmhIngress.Discord, "treasury", out _));
+            r.Add(("Maintenance: a disabled feature refuses player ingress too", featureOffRefused, offWhy ?? ""));
 
             KmhMaintenanceGate.Release();
             bool inertWhenOff = !KmhMaintenanceGate.ShouldBlock(K.MarketplaceBuy) && !KmhMaintenanceGate.IsActive;
@@ -103,6 +106,18 @@ namespace KMHServerAddon.Maintenance
             bool ownLifted = !KmhMaintenanceGate.IsActive;
             r.Add(("Maintenance: 'maintenance off' lifts only its own 'on', never a reset's hold", heldThroughOff && stillHeld && ownLifted,
                    $"resetHoldSurvivesOff={heldThroughOff} afterOnOff={stillHeld} ownOnLifted={ownLifted}"));
+
+            // The operator's pause names itself over a backup's, 'on' twice is one pause, and the backup's name returns after.
+            KmhMaintenanceGate.Enter(KmhMaintenanceReason.Backup);
+            AdminCommands.KmhServerCommands.Dispatch(new[] { "maintenance", "on" }, true, "selftest", said.Add);
+            AdminCommands.KmhServerCommands.Dispatch(new[] { "maintenance", "on" }, true, "selftest", said.Add);
+            bool ownerNamed = KmhMaintenanceGate.Reason == KmhMaintenanceReason.OwnerMaintenance;
+            AdminCommands.KmhServerCommands.Dispatch(new[] { "maintenance", "off" }, true, "selftest", said.Add);
+            bool backupNamed = KmhMaintenanceGate.IsActive && KmhMaintenanceGate.Reason == KmhMaintenanceReason.Backup;
+            KmhMaintenanceGate.Release();
+            bool clear = !KmhMaintenanceGate.IsActive;
+            r.Add(("Maintenance: the owner's pause names itself during a backup, and one 'off' answers any number of 'on'",
+                   ownerNamed && backupNamed && clear, $"ownerNamed={ownerNamed} backupNamedAfterOff={backupNamed} clear={clear}"));
 
             // Degradation is a condition, not a scope, so an unrelated Release must not cancel it.
             bool freezeOn = MaintenanceConfig.Current.FreezeEconomyOnPersistenceFailure;

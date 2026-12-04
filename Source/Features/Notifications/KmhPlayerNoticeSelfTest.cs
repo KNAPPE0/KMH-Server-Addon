@@ -228,6 +228,26 @@ namespace KMHServerAddon.Features.Notifications
                 }
             });
 
+            Check(r, "Marketplace notices: a sale bought from Discord tells the seller as an in-game one does", () =>
+            {
+                string seller = User("ds"), buyer = User("db");
+                try
+                {
+                    if (!TreasuryStore.DepositItem(seller, "Steel", 12, "seed") || !TreasuryStore.DepositSilver(buyer, 1000, "seed")) return (false, "seed");
+                    long id = MarketplaceStore.Post(seller, "Steel", 12, 10, "public", 1);
+                    Marketplace.Dto.MarketplaceListing listing = id == 0 ? null : Discord.DiscordTradeCommands.Visible(buyer, id);
+                    if (listing == null) return (false, "post refused or not visible");
+                    string reply = Discord.DiscordTradeCommands.Purchase(buyer, listing, 5, "selftest");
+                    bool ok = reply.StartsWith("Bought", StringComparison.Ordinal) && Queued(seller, "Marketplace sale") != null;
+                    return (ok, $"reply: '{reply}'; seller has: {Titles(seller)}");
+                }
+                finally
+                {
+                    MarketplaceStore.AdminPurgeSeller(seller, dryRun: false);
+                    Drop(seller, buyer);
+                }
+            });
+
             Check(r, "Expiry notices: an expired listing tells the seller what went back to their treasury", () =>
             {
                 string seller = User("s");
@@ -320,15 +340,16 @@ namespace KMHServerAddon.Features.Notifications
                     if (!TreasuryStore.BeginPendingGuildDonation(donor, g, 50, txn, out string why)) return (false, "donate: " + why);
                     ServerClient co = Session(owner), cd = Session(donor);
                     var seen = new Dictionary<ServerClient, long>();
+                    var built = new HashSet<object>(ReferenceEqualityComparer.Instance); int sends = 0;
                     GuildHandler.OnlineForTest = () => new[] { co, cd };
                     KmhRouter.OutboundForTest = (cl, kind, data) =>
                     {
-                        if (kind == KmhProtocol.Kind.GuildSnapshot && data is GuildSnapshotEnvelope e && e.Guild != null) seen[cl] = e.Guild.GuildSilver;
+                        if (kind == KmhProtocol.Kind.GuildSnapshot && data is GuildSnapshotEnvelope e && e.Guild != null) { seen[cl] = e.Guild.GuildSilver; built.Add(e); sends++; }
                     };
                     int committed = TreasuryStore.ConfirmDeposits(donor, new[] { txn });
                     bool ok = committed == 1 && seen.TryGetValue(co, out long toOwner) && toOwner == 50
-                              && seen.TryGetValue(cd, out long toDonor) && toDonor == 50;
-                    return (ok, $"committed={committed} pushed to owner={(seen.ContainsKey(co) ? seen[co].ToString() : "none")} donor={(seen.ContainsKey(cd) ? seen[cd].ToString() : "none")}");
+                              && seen.TryGetValue(cd, out long toDonor) && toDonor == 50 && built.Count > 0 && sends == 2 * built.Count;
+                    return (ok, $"committed={committed} pushed to owner={(seen.ContainsKey(co) ? seen[co].ToString() : "none")} donor={(seen.ContainsKey(cd) ? seen[cd].ToString() : "none")} builds={built.Count} sends={sends}");
                 }
                 finally
                 {

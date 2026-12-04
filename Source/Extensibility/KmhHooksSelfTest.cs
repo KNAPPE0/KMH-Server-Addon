@@ -46,8 +46,30 @@ namespace KMHServerAddon.Extensibility
                    last != null && last.Contains("+3 more"), last ?? "(nothing reported)"));
 
             r.Add(("Hooks: blank deny reason safe", KmhHookVerdict.Deny("  ").Reason.Length > 0, ""));
+            r.Add(ExtensionSavesStayAdvisory());
 
             return r;
+        }
+
+        // An extension's file holds no KMH value: its failing saves are logged, never a reason to refuse every value move.
+        private static (string, bool, string) ExtensionSavesStayAdvisory()
+        {
+            var storage = new ExtensionStorageImpl("kmh-selftest-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            string control = System.IO.Path.Combine(Persistence.KmhDataPaths.Folder, "selftest-freeze-control.json");
+            bool extFroze, kmhFroze;
+            try
+            {
+                using (Persistence.JsonFileStore.FailWritesForTest(_ => "selftest: disk full"))
+                {
+                    for (int i = 0; i < 5; i++) storage.Save("state.json", new Dictionary<string, int> { ["n"] = i });
+                    extFroze = Persistence.JsonFileStore.AnyStoreUnwritable;
+                    for (int i = 0; i < 5; i++) Persistence.JsonFileStore.Save(control, new Dictionary<string, int> { ["n"] = i });
+                    kmhFroze = Persistence.JsonFileStore.AnyStoreUnwritable;
+                }
+            }
+            finally { try { System.IO.Directory.Delete(storage.RootPath, true); } catch { } }
+            return ("Extensions: a failing extension save never freezes the economy; a KMH store's does",
+                    !extFroze && kmhFroze, $"extension={extFroze} kmhStore={kmhFroze}");
         }
     }
 }

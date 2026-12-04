@@ -116,7 +116,7 @@ namespace KMHServerAddon.Features.Global.Federation
                 string marker = Features.Treasury.TreasuryStore.OneTimeRewardPrefix + o.Id;
                 // The vault marker, committed with the items, is the record: the link's list is lost on leave/rejoin
                 // and may miss a crash between the two. The marker cap is safe: views only carry this week's few objectives.
-                if (Features.Treasury.TreasuryStore.HasGuildMarker(link.LocalGuild, marker))
+                if (Features.Treasury.TreasuryStore.KnowsGuildTxnMarker(link.LocalGuild, marker))
                 {
                     FederatedGuildStore.MarkRewarded(link.LinkId, o.Id);
                     continue;

@@ -1,5 +1,5 @@
 ﻿using KMHServerAddon.Persistence;
-using Newtonsoft.Json;
+using KMHServerAddon.Util;
 
 namespace KMHServerAddon.Features.Quests
 {
@@ -19,6 +19,8 @@ namespace KMHServerAddon.Features.Quests
         public int AutoVerifyMaxBountySilver { get; set; } = 250;
         // An unreviewed submission reopens unpaid after this, so escrow is never held for ever; 0 = wait indefinitely.
         public int ReviewTimeoutHours { get; set; } = 72;
+        // A claim with nothing submitted reopens as an abandon after this, so nobody sits on a bounty; 0 = never.
+        public int ClaimTimeoutHours { get; set; } = 72;
 
         private static QuestsConfig _current;
         public static QuestsConfig Current => _current ?? (_current = LoadOrDefault());
@@ -32,22 +34,17 @@ namespace KMHServerAddon.Features.Quests
             QuestsConfig cfg =
                 JsonFileStore.TryLoad(KmhDataPaths.QuestsConfigFile, out QuestsConfig loaded) && loaded != null
                     ? loaded : new QuestsConfig();
-            cfg.MaxOpenPerUser      = Clamp(cfg.MaxOpenPerUser, 1, 1000);
-            cfg.MaxTitleLength      = Clamp(cfg.MaxTitleLength, 8, 200);
-            cfg.MaxDescriptionLength = Clamp(cfg.MaxDescriptionLength, 16, 8000);
-            cfg.MaxBountyItems      = Clamp(cfg.MaxBountyItems, 1, 200);
-            cfg.AutoVerifyMinClaimSeconds = Clamp(cfg.AutoVerifyMinClaimSeconds, 0, 3600);
-            cfg.AutoVerifyMaxBountySilver = Clamp(cfg.AutoVerifyMaxBountySilver, 0, 10_000_000);
-            cfg.ReviewTimeoutHours        = Clamp(cfg.ReviewTimeoutHours, 0, 24 * 90);
+            cfg.MaxOpenPerUser      = KmhSafe.Clamp(cfg.MaxOpenPerUser, 1, 1000);
+            cfg.MaxTitleLength      = KmhSafe.Clamp(cfg.MaxTitleLength, 8, 200);
+            cfg.MaxDescriptionLength = KmhSafe.Clamp(cfg.MaxDescriptionLength, 16, 8000);
+            cfg.MaxBountyItems      = KmhSafe.Clamp(cfg.MaxBountyItems, 1, 200);
+            cfg.AutoVerifyMinClaimSeconds = KmhSafe.Clamp(cfg.AutoVerifyMinClaimSeconds, 0, 3600);
+            cfg.AutoVerifyMaxBountySilver = KmhSafe.Clamp(cfg.AutoVerifyMaxBountySilver, 0, 10_000_000);
+            cfg.ReviewTimeoutHours        = KmhSafe.Clamp(cfg.ReviewTimeoutHours, 0, 24 * 90);
+            cfg.ClaimTimeoutHours         = KmhSafe.Clamp(cfg.ClaimTimeoutHours, 0, 24 * 90);
             return cfg;
         }
 
-        public static void EnsureGenerated()
-        {
-            if (!System.IO.File.Exists(KmhDataPaths.QuestsConfigFile))
-                JsonFileStore.Save(KmhDataPaths.QuestsConfigFile, new QuestsConfig());
-        }
-
-        private static int Clamp(int v, int lo, int hi) => v < lo ? lo : (v > hi ? hi : v);
+        public static void EnsureGenerated() => JsonFileStore.SaveIfMissing(KmhDataPaths.QuestsConfigFile, () => new QuestsConfig());
     }
 }

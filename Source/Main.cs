@@ -162,6 +162,7 @@ namespace KMHServerAddon
 
                 // Before backup, scan and load, so the whole boot sees the restored data rather than half of it.
                 Persistence.KmhDataRestore.ApplyPendingRestore();
+                ValidateConfigsThenLoadMaintenance();
 
                 // All of this runs BEFORE any store loads, so it sees the pristine on-disk state.
                 Maintenance.MaintenanceConfig.EnsureGenerated();
@@ -189,8 +190,6 @@ namespace KMHServerAddon
                 Features.Global.GlobalConfig.EnsureGenerated();
                 Features.FeaturesConfig.EnsureGenerated();
 
-                Features.Discord.DiscordIconAssets.Provision();
-
                 ServerLog.Info(Persistence.KmhDataMeta.ReconcileOnBoot());
                 ServerLog.Info($"Colony Nexus server identity: '{KmhServerIdentity.Name}' (id {KmhServerIdentity.Id})");
                 // Scanned even when the report is off: the backup step below must know whether the data is trustworthy.
@@ -214,15 +213,14 @@ namespace KMHServerAddon
                 }
                 else if (maint.BackupOnBoot)
                 {
-                    if (Persistence.KmhDataBackup.TryCreate("boot", out string backupDir, out string backupErr))
-                    {
-                        int pruned = Persistence.KmhDataBackup.Prune(maint.BackupRetention);
-                        ServerLog.Info($"Boot backup: {System.IO.Path.GetFileName(backupDir)}" +
-                                       (pruned > 0 ? $" ({pruned} old backup(s) pruned)" : ""));
-                    }
+                    // The copy prunes to the retention itself.
+                    if (Persistence.KmhDataBackup.TryCreate(Persistence.KmhDataBackup.BootReason, out string backupDir, out string backupErr))
+                        ServerLog.Info($"Boot backup: {System.IO.Path.GetFileName(backupDir)}");
                     else ServerLog.Verbose($"Boot backup skipped: {backupErr}");
                 }
 
+                // A boot that dies before the last store loads must not save the unloaded ones as empty.
+                Maintenance.KmhDataFlush.HoldUntilLoaded();
                 RegisterShutdownFlush();
 
                 Features.Media.KmhVideoCache.Start();
@@ -230,10 +228,15 @@ namespace KMHServerAddon
 
                 // Move a legacy (pre-mode) Economy.json to the recommended Balanced BEFORE backfill would lock in Standard.
                 bool economyModeMigrated = Features.Economy.EconomyConfig.MigrateLegacyModeToBalanced();
+                // Before backfill too: it would write the new Administrator default into an existing file.
+                bool discordSchemaCurrent = Features.Discord.DiscordConfig.MigrateSchema();
                 // One canonical list, or a config reaches the validator but not the backfill and its new fields stay hidden.
                 int fieldsBackfilled = 0;
                 foreach ((string _, string cfgPath, object cfgDefaults) in Maintenance.KmhConfigValidation.ConfigTargets())
+                {
+                    if (!discordSchemaCurrent && cfgPath == Persistence.KmhDataPaths.DiscordConfigFile) continue;
                     fieldsBackfilled += Persistence.JsonFileStore.BackfillMissingFields(cfgPath, cfgDefaults);
+                }
                 Features.Chat.ChatConfig.MergeShippedImageHosts();
 
                 // Reloaded AFTER every config write, or the banner and access checks run on a pre-rewrite cache.
@@ -288,6 +291,7 @@ namespace KMHServerAddon
                 Features.Discord.DiscordUserState.LoadFromDisk();
                 Policy.KmhPolicyStore.LoadFromDisk();
                 Transactions.KmhTransactionRepository.LoadFromDisk();
+                Maintenance.KmhDataFlush.StoresLoaded();
 
                 // Not over a store a damaged file emptied: restoring it is the fix, and recovery would have nothing to replay.
                 if (Maintenance.KmhBootRecovery.ShouldRun())
@@ -350,8 +354,11 @@ namespace KMHServerAddon
                 }
                 finally { Maintenance.KmhMaintenanceGate.Release(); }
 
-                // A migration rewrites Economy.json after the reload above, so re-read or it lands only next boot.
-                if (Maintenance.KmhConfigMigration.RanThisBoot) Features.Economy.EconomyConfig.Reload();
+                // A migration or a rollback rewrote config files boot had already read; re-read them, or this run keeps the
+                // old copies (the API would bind the old port). Comms areas are applied just below, Discord starts later.
+                if (Maintenance.KmhConfigMigration.RanThisBoot || Maintenance.KmhMigrationRecovery.RolledBackThisBoot)
+                    foreach (AdminCommands.KmhConfigReload.Entry e in AdminCommands.KmhConfigReload.All())
+                        if (e.Reload != null && !Maintenance.KmhMigrationRecovery.AppliedElsewhereAtBoot.Contains(e.Area)) e.Reload();
 
                 // Applied only once every config rewrite is done, or a cache holds the pre-rewrite copy all run.
                 Features.Comms.CommsPush.Wire();
@@ -367,7 +374,8 @@ namespace KMHServerAddon
                     Build             = KmhVersion.Build,
                     FreshInstall      = Persistence.KmhDataMeta.IsFreshInstall,
                     ConfigSchemaFrom  = cfgSchemaFrom,
-                    ConfigSchemaTo    = KmhVersion.ConfigSchema,
+                    // What is on disk now: a blocked or failed migration did not reach the build's schema.
+                    ConfigSchemaTo    = Persistence.KmhDataMeta.AppliedConfigSchema,
                     DataSchema        = KmhVersion.DataSchema,
                     FieldsBackfilled  = fieldsBackfilled,
                     Regenerated       = Maintenance.KmhConfigRegeneration.Regenerated.Count,
@@ -375,7 +383,8 @@ namespace KMHServerAddon
                     Steps             = Maintenance.KmhConfigMigration.Report,
                 });
 
-                string ecoMode = Features.Economy.EconomyConfig.Current.EconomyMode ?? "Standard";
+                // The mode in force: an empty or unknown EconomyMode runs Balanced, not Standard.
+                string ecoMode = Features.Economy.EconomyConfig.Current.ResolvePolicy().Mode;
                 bool wealth = Features.FeaturesConfig.Current.Wealth;
                 if (string.Equals(ecoMode, "Standard", StringComparison.OrdinalIgnoreCase))
                     ServerLog.Warn("Economy: Treasury is in Remote/Standard mode - allows off-map wealth storage and may reduce raid pressure. " +
@@ -407,11 +416,11 @@ namespace KMHServerAddon
                 EnsureFile(Persistence.KmhDataPaths.LinkedAccountsFile,   () => Features.LinkedAccounts.LinkedAccountsStore.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.PlayerStatsFile,      () => Features.PlayerStats.PlayerStatsStore.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.ColonistsFile,        () => Features.PlayerStats.PlayerStatsStore.SaveColonistsToDisk());
-                EnsureFile(Persistence.KmhDataPaths.TreasuryFile,         () => Features.Treasury.TreasuryStore.SaveToDisk());
+                EnsureFile(Persistence.KmhDataPaths.TreasuryMetaFile,     () => Features.Treasury.TreasuryStore.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.MarketplaceFile,      () => Features.Marketplace.MarketplaceStore.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.QuestsFile,           () => Features.Quests.QuestStore.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.GuildsFile,           () => Features.Guilds.GuildStore.SaveToDisk());
-                EnsureFile(Persistence.KmhDataPaths.ReputationFile,       Features.Reputation.ReputationStore.SaveToDisk);
+                EnsureFile(Persistence.KmhDataPaths.ReputationFile,       () => Features.Reputation.ReputationStore.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.SitesFile,            () => Features.Sites.SiteStore.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.WorldFile,            () => Features.World.WorldStore.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.AuctionsFile,         () => Features.Auctions.AuctionStore.SaveToDisk());
@@ -421,14 +430,14 @@ namespace KMHServerAddon
                 EnsureFile(Persistence.KmhDataPaths.FederatedGuildsFile, () => Features.Global.Guilds.FederatedGuildStore.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.FederationOutboxFile, () => Features.Global.Federation.FederationOutbox.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.NotificationsFile,    () => Features.Notifications.NotificationStore.SaveToDisk());
-                EnsureFile(Persistence.KmhDataPaths.ItemLabelsFile,       Features.ItemLabels.ItemLabelCache.SaveToDisk);
-                EnsureFile(Persistence.KmhDataPaths.DiscordUserStateFile, Features.Discord.DiscordUserState.SaveToDisk);
+                EnsureFile(Persistence.KmhDataPaths.ItemLabelsFile,       () => Features.ItemLabels.ItemLabelCache.SaveToDisk());
+                EnsureFile(Persistence.KmhDataPaths.DiscordUserStateFile, () => Features.Discord.DiscordUserState.SaveToDisk());
                 // Materialized so the next boot's scan finds a canonical empty file instead of reporting it missing.
                 EnsureFile(Persistence.KmhDataPaths.RoadworksFile,        () => Features.Roadworks.RoadworksStore.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.FrontierDirectorFile, () => Features.Frontier.KmhWorldDirector.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.MailFile,             () => Features.Mail.MailStore.SaveToDisk());
-                EnsureFile(Persistence.KmhDataPaths.ChatFile,             Features.Chat.ChatStore.SaveToDisk);
-                EnsureFile(Persistence.KmhDataPaths.ChatModerationFile,   Features.Chat.ChatModerationStore.SaveToDisk);
+                EnsureFile(Persistence.KmhDataPaths.ChatFile,             () => Features.Chat.ChatStore.SaveToDisk());
+                EnsureFile(Persistence.KmhDataPaths.ChatModerationFile,   () => Features.Chat.ChatModerationStore.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.SeasonsFile,          () => Features.Seasons.SeasonStore.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.DeliveryFile,         () => Features.Delivery.DeliveryStore.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.GuildContributionsFile, () => Features.Guilds.Contributions.KmhGuildContributionLedger.SaveToDisk());
@@ -464,6 +473,8 @@ namespace KMHServerAddon
 
                 Extensibility.ExtensionLoader.DiscoverAndLoad();
 
+                Features.Quests.QuestStore.AfterUpgrade(Persistence.KmhDataMeta.PreviousBuildVersion, System.DateTime.UtcNow.Ticks);
+
                 // Last: value moves must not act on half-loaded state, nor on a store an unreadable file left empty.
                 if (Persistence.JsonFileStore.DamageReported(out string damage)) Maintenance.KmhReadiness.Failed(damage);
                 Maintenance.KmhReadiness.Ready();
@@ -497,6 +508,14 @@ namespace KMHServerAddon
         private static bool _shutdownFlushHooked;
 
         // Every exit but one leaves the journal in place: an uncommitted journal is what makes the next boot roll back.
+        // Before any config is read: a loader sets a damaged file aside, and validation would take it for never generated.
+        internal static void ValidateConfigsThenLoadMaintenance()
+        {
+            Maintenance.KmhConfigValidation.ValidateAll(recover: true);
+            // The restore's safety backup read Maintenance.json from the data it replaced; the run uses the restored one.
+            Maintenance.MaintenanceConfig.Reload();
+        }
+
         private static void RunConfigMigration(Maintenance.KmhConfigMigrationPlan plan)
         {
             Maintenance.KmhMigrationJournal journal =
@@ -531,6 +550,9 @@ namespace KMHServerAddon
                 };
             }
             catch (System.Exception ex) { ServerLog.Verbose($"Could not register shutdown flush: {ex.Message}"); }
+
+            try { Maintenance.KmhShutdown.HookStopSignals(Maintenance.KmhShutdown.Begin); }
+            catch (System.Exception ex) { ServerLog.Warn($"Could not hook stop signals - a stop will not save: {ex.Message}"); }
         }
     }
 }

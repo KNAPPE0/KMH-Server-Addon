@@ -25,14 +25,22 @@ namespace KMHServerAddon.Features.Global
             return state.PendingLinkExpiresUnix <= 0 || nowUnix < state.PendingLinkExpiresUnix;
         }
 
+        private static readonly object _loopLock = new object();
+
+        // Token taken before the task runs: read inside it, a Stop in between faulted the task or handed two pollers one token.
         public static void Start()
         {
             Stop();
             GlobalSetupState state = GlobalSetupState.Current_;
             if (!ShouldWaitFor(state, DateTimeOffset.UtcNow.ToUnixTimeSeconds())) return;
 
-            _cts = new CancellationTokenSource();
-            _loop = Task.Run(() => WaitAsync(_cts.Token));
+            lock (_loopLock)
+            {
+                if (_cts != null) return;
+                _cts = new CancellationTokenSource();
+                CancellationToken ct = _cts.Token;
+                _loop = Task.Run(() => WaitAsync(ct));
+            }
 
             long left = state.PendingLinkExpiresUnix - DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             ServerLog.Info(left > 0
@@ -44,12 +52,19 @@ namespace KMHServerAddon.Features.Global
 
         public static void Stop()
         {
-            try { _cts?.Cancel(); } catch (Exception) { }
-            _cts = null;
-            _loop = null;
+            lock (_loopLock)
+            {
+                try { _cts?.Cancel(); } catch (Exception) { }
+                _cts = null;
+                _loop = null;
+            }
         }
 
         private static string Minutes(long seconds) => $"{Math.Max(1, seconds / 60 + 1)} minute(s)";
+
+        // Only our own stop ends the wait; a timed-out Global call is just a failed poll.
+        internal static bool EndsWait(Exception ex, CancellationToken ct)
+            => ex is OperationCanceledException && ct.IsCancellationRequested;
 
         private static async Task WaitAsync(CancellationToken ct)
         {
@@ -71,7 +86,7 @@ namespace KMHServerAddon.Features.Global
                 }
 
                 try { await StepAsync(ct).ConfigureAwait(false); }
-                catch (OperationCanceledException) { return; }
+                catch (Exception ex) when (EndsWait(ex, ct)) { return; }
                 catch (Exception ex)
                 {
                     // A Global outage must not end the wait: the code is good until it expires.

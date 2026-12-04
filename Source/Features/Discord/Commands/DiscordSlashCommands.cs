@@ -130,8 +130,20 @@ namespace KMHServerAddon.Features.Discord
 
             string body = names.Count == 0
                 ? "_Nobody is online right now._"
-                : string.Join("\n", names.Select(n => "• " + n));
+                : string.Join("\n", names.Select(n => "• " + DiscordText.SafeName(n)));
             return KmhDiscordCommandResult.Embed(Brand(cfg, $"Players online ({names.Count})", body).Build());
+        }
+
+        // Staff are the owner's appointments, and a loopback address is the owner's own console or tunnel.
+        internal static string StaffBanRefusal(string player, string ip, bool callerIsGuildAdmin, Features.Identity.StaffConfig staff)
+        {
+            if (!string.IsNullOrEmpty(ip) && System.Net.IPAddress.TryParse(Features.Moderation.BanStore.HostOnly(ip), out System.Net.IPAddress addr)
+                && System.Net.IPAddress.IsLoopback(addr))
+                return "That address is this machine's own loopback - banning it would lock out the owner. Use a name ban.";
+            if (callerIsGuildAdmin) return null;
+            string role = Features.Identity.StaffRegistry.Resolve(player, staff, rwtAdmin: false);
+            return role == Features.Identity.StaffRoles.None ? null
+                 : $"`{player}` is server staff ({role}). Only a Discord administrator can ban staff, and only where Roles.TrustGuildAdministrators is on.";
         }
 
         // Admin channel only, like the console: a public ban names the player, and an address ban their address.
@@ -154,10 +166,12 @@ namespace KMHServerAddon.Features.Discord
             if (alsoAddress && string.IsNullOrEmpty(ip))
                 return KmhDiscordCommandResult.Error(
                     $"`{player}` isn't online, so there is no address to ban. Use `/kmh ban {player}` for a name ban.");
+            string staffRefusal = StaffBanRefusal(player, ip, TrustsAdministrator(req, cfg), Features.Identity.StaffConfig.Current);
+            if (staffRefusal != null) return KmhDiscordCommandResult.Error(staffRefusal);
 
             bool added = Features.Moderation.BanStore.Add(new Features.Moderation.BanEntry
             {
-                Username = player, Ip = ip, Reason = reason,
+                Username = player, GlobalId = Features.Global.KmhKnownIdentities.IdFor(player), Ip = ip, Reason = reason,
                 By = req.UserName ?? "discord", AtUnix = now, ExpiresUnix = expires,
             }, out bool saved);
             if (!added) return KmhDiscordCommandResult.Error("Nothing to ban - give a player name.");
@@ -264,7 +278,8 @@ namespace KMHServerAddon.Features.Discord
             // The image where this process holds the gateway; the coordinator carries no files, so it gets the rows.
             Leaderboards.LeaderboardEngine.Inputs inputs = Leaderboards.LeaderboardEngine.Live();
             Leaderboards.LeaderboardBoardDto b = Leaderboards.LeaderboardEngine.Build(Leaderboards.LeaderboardCatalog.Find(key), inputs);
-            return DiscordLeaderboardPoster.CommandResult(b, cfg, inputs, files: !DiscordCoordinatorLink.Active)
+            bool picture = !DiscordCoordinatorLink.Active && DiscordLeaderboardPoster.MaySendImage(req.UserId, DateTime.UtcNow.Ticks);
+            return DiscordLeaderboardPoster.CommandResult(b, cfg, inputs, files: picture)
                 ?? KmhDiscordCommandResult.Error("Nobody is on that board yet - a zero ranks nobody.");
         }
 
@@ -273,7 +288,7 @@ namespace KMHServerAddon.Features.Discord
             string query = req.Option("player", "").Trim();
             if (query.Length == 0)
             {
-                query = LinkedAccountsStore.FindUsernameByDiscordId(req.UserId);   // id-only; no impersonable display fallback
+                query = DiscordIdentity.PlayerFor(req.UserId, DiscordIdentity.Display);   // id-only; no impersonable display fallback
                 if (string.IsNullOrEmpty(query))
                     return KmhDiscordCommandResult.Error("Give a player name, or link your account (`!kmh-link`) to use it bare.");
             }
@@ -281,8 +296,8 @@ namespace KMHServerAddon.Features.Discord
             KmhEmbedSpec card = DiscordLeaderboardBuilder.BuildPlayerCard(query, out List<string> matches);
             if (card == null)
                 return KmhDiscordCommandResult.Error(matches != null && matches.Count > 0
-                    ? $"Multiple players match \"{query}\": {string.Join(", ", matches)}"
-                    : $"No player named \"{query}\" has been seen on this server.");
+                    ? $"Multiple players match \"{DiscordText.SafeName(query)}\": {string.Join(", ", matches.ConvertAll(DiscordText.SafeName))}"
+                    : $"No player named \"{DiscordText.SafeName(query)}\" has been seen on this server.");
             return KmhDiscordCommandResult.Embed(card);
         }
 
@@ -297,6 +312,10 @@ namespace KMHServerAddon.Features.Discord
             Leaderboards.LeaderboardBoardDto b = Leaderboards.LeaderboardEngine.Build(
                 Leaderboards.LeaderboardCatalog.Find(DiscordLeaderboardBuilder.PostedSort(inputs)), inputs);
             if (b == null || b.Rows.Count == 0) return Task.FromResult(KmhDiscordCommandResult.Error("No leaderboard data yet."));
+            // Through the coordinator nothing can be edited live, so each finished day is posted once instead.
+            if (!DiscordBridge.CanEdit)
+                return Task.FromResult(KmhDiscordCommandResult.Text(
+                    "Through the coordinator each day's leaderboard is posted once, when the day ends. Use /kmh leaderboard show to see it now.", ephemeral: true));
             DiscordLive.RefreshBoardsNow();
             return Task.FromResult(KmhDiscordCommandResult.Text("Updating today's leaderboard now.", ephemeral: true));
         }
@@ -310,7 +329,7 @@ namespace KMHServerAddon.Features.Discord
             if (search)
             {
                 string q = req.Option("query", "").Trim();
-                title = $"Marketplace · \"{q}\"";
+                title = $"Marketplace · \"{DiscordText.SafeName(q)}\"";
                 rows = rows.Where(l =>
                         ItemLabelCache.LabelFor(l.ItemDefName).IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0
                      || (l.ItemDefName ?? "").IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0
@@ -333,7 +352,7 @@ namespace KMHServerAddon.Features.Discord
 
             const int pageSize = 8;
             int totalPages = Math.Max(1, (rows.Count + pageSize - 1) / pageSize);
-            int page = (int)Clamp(req.OptionInt("page", 1), 1, totalPages);
+            int page = (int)KmhSafe.Clamp(req.OptionInt("page", 1), 1, totalPages);
             int skip = (page - 1) * pageSize;
             int end  = Math.Min(skip + pageSize, rows.Count);
             for (int i = skip; i < end; i++)
@@ -468,8 +487,9 @@ namespace KMHServerAddon.Features.Discord
                 string c = chunks[i];
                 if (i == KmhDiscordProtocol.MaxFollowups - 1 && chunks.Count > KmhDiscordProtocol.MaxFollowups)
                     c += "\n…(truncated)";
-                if (i == 0) result.Content = $"```\n{c}\n```";
-                else result.Followups.Add(new KmhDiscordFollowup { Content = $"```\n{c}\n```", Ephemeral = true });
+                // Fence-safe: console output can carry ``` and would otherwise end the block early.
+                if (i == 0) result.Content = DiscordConsoleFeed.Block(c);
+                else result.Followups.Add(new KmhDiscordFollowup { Content = DiscordConsoleFeed.Block(c), Ephemeral = true });
             }
             return result;
         }
@@ -508,9 +528,13 @@ namespace KMHServerAddon.Features.Discord
         internal static bool IsMod(KmhDiscordCommandRequest req, DiscordConfig cfg)
         {
             if (!InOwnServer(req, cfg)) return false;
-            if (req.IsGuildAdministrator) return true;
+            if (TrustsAdministrator(req, cfg)) return true;
             return HasAnyRole(cfg.Roles?.Moderators, req);
         }
+
+        // Discord's Administrator flag counts only where the owner said so; nothing from Global ever reaches this.
+        internal static bool TrustsAdministrator(KmhDiscordCommandRequest req, DiscordConfig cfg)
+            => req != null && cfg != null && req.IsGuildAdministrator && cfg.TrustGuildAdministratorsOn;
 
         // Never Console.Allow's switch, either way; the Admin channel is required since a ban names the player and IP.
         private static KmhDiscordCommandResult RequireModeration(KmhDiscordCommandRequest req, DiscordConfig cfg)
@@ -525,7 +549,7 @@ namespace KMHServerAddon.Features.Discord
             if (req.ChannelId != wantChannel || !InOwnServer(req, cfg))
                 return KmhDiscordCommandResult.Error("Moderation commands must be used in the Admin channel.");
 
-            if (req.IsGuildAdministrator) return null;
+            if (TrustsAdministrator(req, cfg)) return null;
             if (HasAnyRole(cfg.Roles?.Moderators, req)) return null;
             if (HasAnyRole(cfg.Roles?.ConsoleAccess, req)) return null;
             return KmhDiscordCommandResult.Error("That command needs a moderator role.");
@@ -599,7 +623,5 @@ namespace KMHServerAddon.Features.Discord
             if (sb.Length > 0) chunks.Add(sb.ToString().TrimEnd('\n'));
             return chunks;
         }
-
-        private static long Clamp(long v, long lo, long hi) => v < lo ? lo : (v > hi ? hi : v);
     }
 }

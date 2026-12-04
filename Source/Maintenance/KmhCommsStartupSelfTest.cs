@@ -161,9 +161,11 @@ namespace KMHServerAddon.Maintenance
             string startupSrc = ReadSource(Path.Combine("Features", "Comms", "CommsStartup.cs"));
             if (startupSrc != null)
             {
+                // Called by the boot path, not merely declared beside it.
+                List<string> boot = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Comms.CommsStartup", "ApplyAtBoot");
                 r.Add(("startup: chat, staff and media are all applied by the shared boot path",
-                       startupSrc.Contains("ApplyChat") && startupSrc.Contains("ApplyStaff")
-                       && startupSrc.Contains("ApplyMedia"), ""));
+                       boot.Contains("ApplyChat") && boot.Contains("ApplyStaff") && boot.Contains("ApplyMedia"),
+                       string.Join(",", boot.FindAll(n => n.StartsWith("Apply", StringComparison.Ordinal)))));
                 // Each apply drops the cached config first, or boot keeps whatever was read before the migration rewrote it.
                 r.Add(("startup: applying drops the cached config so the file is genuinely re-read",
                        startupSrc.Contains("Chat.ChatConfig.Reload()")
@@ -180,13 +182,14 @@ namespace KMHServerAddon.Maintenance
                        startupSrc.Contains("BeginBatch") && startupSrc.Contains("EndBatch")
                        && startupSrc.Contains("_batchDepth > 0) { _batchWanted = true; return; }"), ""));
 
-            string cmdSrc = ReadSource(Path.Combine("AdminCommands", "KmhServerCommands.cs"));
+            // Comments stripped: one names BeginBatch on the line above the real call.
+            string cmdSrc = KmhSourceProbe.Code(ReadSource(Path.Combine("AdminCommands", "KmhServerCommands.cs")));
             if (cmdSrc != null)
             {
-                int begin = cmdSrc.IndexOf("CommsStartup.BeginBatch", System.StringComparison.Ordinal);
-                int end   = cmdSrc.IndexOf("CommsStartup.EndBatch", System.StringComparison.Ordinal);
+                int begin = cmdSrc.IndexOf("CommsStartup.BeginBatch();", System.StringComparison.Ordinal);
+                int end   = cmdSrc.IndexOf("finally { Features.Comms.CommsStartup.EndBatch(); }", System.StringComparison.Ordinal);
                 r.Add(("startup: `reload all` opens and closes a batch around every area it reloads",
-                       begin > 0 && end > begin, $"begin@{begin} end@{end}"));
+                       begin > 0 && end > begin, $"begin@{begin} end-in-finally@{end}"));
             }
 
             // Reload must route through the same apply rather than keeping its own copy of the logic.
@@ -230,7 +233,56 @@ namespace KMHServerAddon.Maintenance
                                            && Features.Comms.CommsStartup.ReadyUtc != System.DateTime.MinValue),
                    unavailable ?? ""));
 
+            FourthSpeed(r);
             return r;
+        }
+
+        // The switch reaches players only through the hello, so the real hello is captured rather than the config read.
+        private static void FourthSpeed(List<(string, bool, string)> r)
+        {
+            string path = Path.Combine(Path.GetTempPath(), "kmh-features-" + System.Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                File.WriteAllText(path, "{ \"SchemaVersion\": 1, \"Chat\": true, \"Reports\": true }");
+                bool loaded = JsonFileStore.TryLoad(path, out Features.FeaturesConfig old) && old != null;
+                r.Add(("fourth speed: a new server and a Features.json written before the switch existed both have it on",
+                       new Features.FeaturesConfig().FourthSpeed && loaded && old.FourthSpeed,
+                       $"new {new Features.FeaturesConfig().FourthSpeed}, older file loaded {loaded} -> {old?.FourthSpeed}"));
+            }
+            finally { try { File.Delete(path); } catch (IOException) { } }
+
+            Features.FeaturesConfig cfg = Features.FeaturesConfig.Current;
+            bool had = cfg.FourthSpeed;
+            var hadOut = SubProtocol.KmhRouter.OutboundForTest;
+            try
+            {
+                var sent = new List<(ServerClient client, string kind, object data)>();
+                SubProtocol.KmhRouter.OutboundForTest = (c, k, d) => sent.Add((c, k, d));
+                (string Disabled, string Caps) Hello(bool on)
+                {
+                    cfg.FourthSpeed = on;
+                    sent.Clear();
+                    ServerClient c = KmhSecurityMinorSelfTest.Client("selftest_4x_" + System.Guid.NewGuid().ToString("N").Substring(0, 8));
+                    Features.Enforcement.EnforcementAdmission.AdmitUnheldForTest(c);
+                    SubProtocol.KmhHandshakeHandler.SendHelloTo(c);
+                    var hello = sent.Find(s => s.kind == SubProtocol.KmhProtocol.Kind.Hello);
+                    if (hello.data == null) return (null, null);
+                    Newtonsoft.Json.Linq.JObject o = Newtonsoft.Json.Linq.JObject.FromObject(hello.data);
+                    return ((string)o["disabled"], (string)o["capabilities"]);
+                }
+                bool Lists(string csv, string token) => csv != null && System.Array.IndexOf(csv.Split(','), token) >= 0;
+
+                (string onDisabled, string onCaps) = Hello(true);
+                r.Add(("fourth speed: with the switch on the hello advertises fourth_speed and does not list it as disabled",
+                       Lists(onCaps, "fourth_speed") && onDisabled != null && !Lists(onDisabled, "fourth_speed") && cfg.IsEnabled("fourth_speed"),
+                       $"disabled='{onDisabled}', capabilities='{onCaps}'"));
+
+                (string offDisabled, string offCaps) = Hello(false);
+                r.Add(("fourth speed: FourthSpeed=false lists fourth_speed as disabled and still advertises it, so a client can say why",
+                       Lists(offDisabled, "fourth_speed") && Lists(offCaps, "fourth_speed") && !cfg.IsEnabled("fourth_speed"),
+                       $"disabled='{offDisabled}', capabilities='{offCaps}', IsEnabled={cfg.IsEnabled("fourth_speed")}"));
+            }
+            finally { cfg.FourthSpeed = had; SubProtocol.KmhRouter.OutboundForTest = hadOut; }
         }
 
         // Everything `kmh reload all` would do for Communications, through the same entry points.
@@ -245,9 +297,8 @@ namespace KMHServerAddon.Maintenance
         private static bool ReadsFromDiskAfterApply()
         {
             string path = KmhDataPaths.ChatConfigFile;
-            if (!File.Exists(path)) return true;   // nothing on disk to prove it against
-
-            string original = File.ReadAllText(path);
+            // The runner never generates configs, so the file is written for the check and removed after.
+            string original = File.Exists(path) ? File.ReadAllText(path) : null;
             try
             {
                 Features.Chat.ChatConfig probe = Features.Chat.ChatConfig.LoadOrDefault();
@@ -262,7 +313,7 @@ namespace KMHServerAddon.Maintenance
             catch { return false; }
             finally
             {
-                try { File.WriteAllText(path, original); } catch { }
+                try { if (original != null) File.WriteAllText(path, original); else File.Delete(path); } catch { }
                 Features.Comms.CommsStartup.ApplyChat(push: false);
             }
         }

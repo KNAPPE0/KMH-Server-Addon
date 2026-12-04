@@ -28,11 +28,11 @@ namespace KMHServerAddon.Items
             "Implant","Skull","Egg", // fertilized eggs carry state
             "Techprint","Techprof","SubpersonaCore","AIPersonaCore","Ammo","Shell_","Neurotrainer","Psytrainer",
             // No bare "Eltex": the raw mineral is a plain stackable; eltex gear is caught by Apparel_/Weapon_/MeleeWeapon_.
-            "Gene_","Endogene","GeneRemover","Xenogerm","MechSerum",
+            "Gene_","Endogene","GeneRemover","MechSerum",
             "Shield","_Belt","Warhead","Missile","Rocket_","Nuclear","Plutonium","FuelRod","Reactor","PowerCore",
             "Permit","NamePlate","Artifact","Psylink","Orbital","Tornado","Targeter",
             "Subcore","SignalChip","Powerfocus","Nanostructuring","Hemogen","Wastepack","Archite","Transponder",
-            "Shard","Bioferrite","LabyrinthMatter","Harbinger","Gauranlen","Seed","MechSerum","VoidNode","Tusk",
+            "Shard","Bioferrite","LabyrinthMatter","Harbinger","Gauranlen","Seed","VoidNode","Tusk",
         };
 
         // True when def+count fully represents the item, so it can be stored and moved compactly.
@@ -53,7 +53,7 @@ namespace KMHServerAddon.Items
 
         // As an item, silver would skip the silver deposit's fee and the treasury's silver cap.
         public static bool IsSilverDef(string defName)
-            => string.Equals((defName ?? "").Split('|')[0].Trim(), "Silver", StringComparison.OrdinalIgnoreCase);
+            => string.Equals(Util.ItemKey.DefOf(defName).Trim(), "Silver", StringComparison.OrdinalIgnoreCase);
 
         public const string SilverAsItemRefusal =
             "Silver goes into the treasury as silver, not as an item - use the silver deposit (it applies the deposit fee and your treasury cap).";
@@ -91,6 +91,30 @@ namespace KMHServerAddon.Items
 
         public static long GetTrustedMarketValue(string defName) => ItemLabelCache.BaseValue(defName);
 
+        // Off-map wealth for escrow and raid totals, always at the server's figure; a full key prices as its def.
+        public static long ValueOf(string itemKey, long count) => GetTrustedMarketValue(itemKey) * count;
+
+        public static long ValueOfItems(Dictionary<string, int> items)
+        {
+            long v = 0;
+            if (items != null) foreach (KeyValuePair<string, int> kv in items) v += ValueOf(kv.Key, kv.Value);
+            return v;
+        }
+
+        public static long ValueOfPayloads(List<KmhThingPayload> payloads)
+        {
+            long v = 0;
+            if (payloads != null) foreach (KmhThingPayload p in payloads) v += ValueOf(p?.DefName, Math.Max(1, p?.StackCount ?? 1));
+            return v;
+        }
+
+        // An escrowed lot: its payloads, or the compact def by quantity when it holds none.
+        public static long LotValue(List<KmhThingPayload> payloads, string itemKey, long qty)
+        {
+            long v = ValueOfPayloads(payloads);
+            return v <= 0 && qty > 0 ? ValueOf(itemKey, qty) : v;
+        }
+
         // Never the client's figure: it sets site build cost, so an under-report buys a cheap site. Mutators must refuse 0.
         public static float TrustedMarketValueOrZero(string defName, float reported, out bool suspicious)
         {
@@ -103,7 +127,7 @@ namespace KMHServerAddon.Items
         public static int ValidateClientSkill(int reported, out bool advisory)
         {
             advisory = true;
-            return reported < 0 ? 0 : (reported > 20 ? 20 : reported);
+            return Util.KmhSafe.Clamp(reported, 0, 20);
         }
 
         // Wire contract: must match the client's KmhThingCapture.Fingerprint exactly.
@@ -155,7 +179,12 @@ namespace KMHServerAddon.Items
         }
 
         // Wear is deliberately not part of identity, or equal food stacks would splinter into one entry per freshness.
+        // The rest of a saved state is: a meal's ingredients kept only from the first stack would come back clean.
         public static bool CanMergeFungible(KmhThingPayload a, KmhThingPayload b)
+            => SameFungibleKind(a, b) && SameMergeState(a.ScribeXml, b.ScribeXml);
+
+        // A deposit's record keeps no blob, so finding the stack it merged into can only ask what kind of item it was.
+        public static bool SameFungibleKind(KmhThingPayload a, KmhThingPayload b)
         {
             if (a == null || b == null || !a.Mergeable || !b.Mergeable) return false;
             return string.Equals(a.DefName, b.DefName, StringComparison.OrdinalIgnoreCase)
@@ -163,6 +192,22 @@ namespace KMHServerAddon.Items
                 && a.Quality == b.Quality
                 && a.Tainted == b.Tainted;
         }
+
+        // What a merge sums or averages (count, health, rot) and what only places one stack (id, position, map, forbidden).
+        private static readonly System.Text.RegularExpressions.Regex PerStackElement = new System.Text.RegularExpressions.Regex(
+            @"<(id|pos|map|stackCount|health|rotProg|forbidden)>[^<]*</\1>", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<string, string> MergeStates
+            = new System.Runtime.CompilerServices.ConditionalWeakTable<string, string>();
+
+        internal static bool SameMergeState(string a, string b)
+        {
+            bool blobA = !string.IsNullOrEmpty(a), blobB = !string.IsNullOrEmpty(b);
+            if (!blobA || !blobB) return blobA == blobB;
+            return ReferenceEquals(a, b) || MergeStates.GetValue(a, MergeStateOf) == MergeStates.GetValue(b, MergeStateOf);
+        }
+
+        private static string MergeStateOf(string xml) => Hash(PerStackElement.Replace(xml, ""));
 
         // Wear is weight-averaged by count, so a merged stack is neither refreshed to fresh nor over-rotted.
         public static void MergeFungible(KmhThingPayload target, KmhThingPayload incoming)
@@ -205,7 +250,8 @@ namespace KMHServerAddon.Items
             string stuff = (string)t.Element("stuff");
             if (stuff != null && !string.Equals(stuff, p.StuffDefName ?? "", StringComparison.Ordinal)) { why = "its saved material differs"; return false; }
             string quality = (string)t.Element("quality");
-            if (quality != null && QualityIndex(quality) != p.Quality) { why = "its saved quality differs"; return false; }
+            int savedQuality = quality == null ? -1 : Util.ItemKey.QualityIndexOf(quality.Trim());
+            if (quality != null && (savedQuality == 0 || savedQuality != p.Quality)) { why = "its saved quality differs"; return false; }
             if (int.TryParse((string)t.Element("health"), out int hp) && p.HitPoints >= 0 && hp != p.HitPoints
                 && !(p.Mergeable && SyncBlobHealth(p)))
             { why = "its saved condition differs"; return false; }
@@ -261,16 +307,6 @@ namespace KMHServerAddon.Items
                 return System.Xml.Linq.XDocument.Load(reader);
         }
 
-        // RimWorld's QualityCategory names, in order, as the payload's 1..7.
-        private static readonly string[] QualityNames = { "Awful", "Poor", "Normal", "Good", "Excellent", "Masterwork", "Legendary" };
-
-        private static int QualityIndex(string name)
-        {
-            for (int i = 0; i < QualityNames.Length; i++)
-                if (string.Equals(QualityNames[i], (name ?? "").Trim(), StringComparison.OrdinalIgnoreCase)) return i + 1;
-            return -1;
-        }
-
         public static bool ValidatePayload(KmhThingPayload p)
         {
             if (p == null || string.IsNullOrEmpty(p.DefName)) return false;
@@ -316,18 +352,22 @@ namespace KMHServerAddon.Items
             if (p.Legacy) bits.Add("legacy");
             else if (string.Equals(p.Fidelity, KmhThingPayload.FidelityMetadata, StringComparison.OrdinalIgnoreCase)) bits.Add("partial");
             string state = bits.Count > 0 ? " (" + string.Join(", ", bits) + ")" : "";
-            return $"{p.StackCount}x {(string.IsNullOrEmpty(p.DisplayLabel) ? p.DefName : p.DisplayLabel)}{state}";
+            return $"{p.StackCount}x {LabelForNote(string.IsNullOrEmpty(p.DisplayLabel) ? p.DefName : p.DisplayLabel)}{state}";
         }
 
-        private static string Hash(string s)
+        // Depositor-written and drawn as rich text on boards, so kept short and markup-free.
+        internal const int MaxNoteLabel = 96;
+        internal static string LabelForNote(string label)
         {
-            using (SHA256 sha = SHA256.Create())
+            var sb = new StringBuilder(Math.Min((label ?? "").Length, MaxNoteLabel + 1));
+            foreach (char c in label ?? "")
             {
-                byte[] h = sha.ComputeHash(Encoding.UTF8.GetBytes(s ?? ""));
-                StringBuilder sb = new StringBuilder(h.Length * 2);
-                foreach (byte b in h) sb.Append(b.ToString("x2"));
-                return sb.ToString();
+                if (sb.Length > MaxNoteLabel) break;
+                sb.Append(c == '<' ? '(' : c == '>' ? ')' : char.IsControl(c) ? ' ' : c);
             }
+            return Util.KmhSafe.Cap(sb.ToString(), MaxNoteLabel);
         }
+
+        private static string Hash(string s) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(s ?? "")));
     }
 }

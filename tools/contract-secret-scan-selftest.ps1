@@ -4,10 +4,14 @@ $ErrorActionPreference = 'Stop'
 $repo    = Split-Path -Parent $PSScriptRoot
 $client  = Join-Path (Split-Path -Parent $repo) 'KMH-Patch'
 $check   = Join-Path $PSScriptRoot 'protocol-contract-check.ps1'
-$probe   = Join-Path $client 'Source\Features\Discord\_S77Probe.cs'
+# Probes go into a copy: a file planted in the real client tree would land in any build or mutant run started meanwhile.
+$copy    = Join-Path ([IO.Path]::GetTempPath()) ("kmh-s77-" + [guid]::NewGuid().ToString('N'))
+robocopy (Join-Path $client 'Source') (Join-Path $copy 'Source') /E /XD bin obj /NJH /NJS /NFL /NDL /NP | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "could not copy the client source ($LASTEXITCODE)" }
+$probe   = Join-Path $copy 'Source\Features\Discord\_S77Probe.cs'
 
-function Run77 {
-    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $check 2>&1 | Out-String
+function Run77([string]$root = $copy) {
+    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $check -ClientRoot $root 2>&1 | Out-String
     $sec = ($out -split '77\. The client never carries a Discord secret')[1]
     if ($null -eq $sec) { return 'SECTION-MISSING' }
     if ($sec -match 'client source looks like it carries a Discord credential') { return 'FAIL' }
@@ -58,10 +62,10 @@ internal static class S77Probe
     $results['real bot token'] = Run77
 }
 finally {
-    Remove-Item $probe -Force -ErrorAction SilentlyContinue
+    Remove-Item $copy -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-$results['real client tree'] = Run77
+$results['real client tree'] = Run77 $client
 
 $expected = @{
     'comments only'     = 'PASS'

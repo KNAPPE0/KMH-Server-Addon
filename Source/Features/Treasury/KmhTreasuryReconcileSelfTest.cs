@@ -42,20 +42,23 @@ namespace KMHServerAddon.Features.Treasury
             r.Add(("Pending: the refusal names the backlog and what clears it",
                    refused && why != null && why.Contains("waiting for your game to save"), why ?? "(none)"));
 
-            // The gate must sit in preflight, before the client removes anything.
-            string src = Maintenance.KmhSourceProbe.Read(System.IO.Path.Combine("Features", "Treasury", "TreasuryHandler.cs"));
-            if (src == null)
-                r.Add(Diagnostics.KmhSelfTestResult.Skipped("Pending: the backlog gate runs before any goods are removed", "no source tree beside this build"));
-            else
-            {
-                int gate   = src.IndexOf("TooManyUnconfirmed(username, out string backlog)", StringComparison.Ordinal);
-                int check  = src.IndexOf("static bool CheckDepositAllowed", StringComparison.Ordinal);
-                int begin  = src.IndexOf("BeginPendingDeposit", StringComparison.Ordinal);
-                r.Add(("Pending: the backlog gate runs before any goods are removed",
-                       gate > check && gate < begin, $"gate@{gate} check@{check} begin@{begin}"));
-                r.Add(("Pending: an over-cap refusal never parks goods in recovery",
-                       !src.Contains("HoldRejectedDeposit(client, username, amount, null, backlog)"), ""));
-            }
+            // The gate must sit in preflight, the approval asked before the client removes anything: driven through it.
+            bool silverRefused = !TreasuryHandler.SilverPreflightForTest(user, 1, out string silverWhy);
+            bool itemRefused = !TreasuryHandler.ItemPreflightForTest(user, "Steel", 1, false, out string itemWhy, out _);
+            r.Add(("Pending: the backlog gate refuses at preflight, before any goods are removed",
+                   silverRefused && itemRefused && silverWhy == why && itemWhy == why, $"silver='{silverWhy}' item='{itemWhy}'"));
+
+            // Approved before the cap filled: the client has already taken the silver out, so it is booked, not refused.
+            var session = new ServerClient(null, null, createListener: false);
+            session.GetData<UserFile>(new UserFile { Username = user });
+            string token = TreasuryHandler.IssuePreflightForTest(session, user, "silver", 5, "", 0);
+            int openBefore = TreasuryStore.UnconfirmedDepositCount(user);
+            TreasuryHandler.DepositSilverForTest(session, SubProtocol.KmhEnvelope.ParseForTest(new
+                { amount = 5, txn_id = "kmh-selftest-approved-" + Guid.NewGuid().ToString("N").Substring(0, 8), deposit_token = token }));
+            int openAfter = TreasuryStore.UnconfirmedDepositCount(user);
+            TreasuryHandler.ReapPreflightForTest();
+            r.Add(("Pending: a deposit approved before the cap filled is booked when it arrives at the cap",
+                   !string.IsNullOrEmpty(token) && openAfter == openBefore + 1, $"open {openBefore} -> {openAfter}"));
 
             TreasuryStore.DiscardPendingForTest(user);
             r.Add(("Pending: the self-test leaves no records behind", TreasuryStore.UnconfirmedDepositCount(user) == 0, ""));
@@ -118,11 +121,207 @@ namespace KMHServerAddon.Features.Treasury
                        && src.Contains("TreasuryStore.NoteSaveGeneration(username, gen, ledger)"), ""));
         }
 
+        // Reversal after a player reloads: a merged deposit is held for an admin, never kept twice; a borrowed
+        // fingerprint never takes a different item; a crash or a retry moves the value once.
+        private static void UncertainReversal(List<(string, bool, string)> r)
+        {
+            Items.KmhThingPayload Rice(string fp, int count, int hp) => new Items.KmhThingPayload
+            {
+                DefName = "RawRice", StackCount = count, HitPoints = hp, MaxHitPoints = 60, Mergeable = true,
+                ScribeXml = $"<thing><def>RawRice</def><health>{hp}</health></thing>", Fingerprint = fp,
+            };
+            Items.KmhThingPayload Gear(string def, string stuff, int quality, string fp) => new Items.KmhThingPayload
+            {
+                DefName = def, StuffDefName = stuff, Quality = quality, StackCount = 1, HitPoints = 100, MaxHitPoints = 100,
+                ScribeXml = $"<thing><def>{def}</def></thing>", Fingerprint = fp,
+            };
+            bool Deposit(string who, string txn, Items.KmhThingPayload p)
+                => TreasuryStore.BeginPendingDeposit(who, new Dto.PendingDeposit { TxnId = txn, Kind = Dto.PendingDeposit.KindPayload, Payloads = new List<Items.KmhThingPayload> { p } })
+                   && TreasuryStore.ConfirmDeposits(who, new[] { txn }) == 1;
+            int Units(string who, string def)
+            {
+                int n = 0;
+                foreach (Items.KmhThingPayload p in TreasuryStore.StoredPayloadsForTest(who) ?? new List<Items.KmhThingPayload>())
+                    if (p.DefName == def) n += p.StackCount;
+                return n;
+            }
+            int Held(string who)
+            {
+                int n = 0;
+                foreach (Recovery.Dto.RecoveryRecord h in Recovery.RecoveryStore.ForUser(who)) if (h.Kind == "item" && h.Payload != null) n += h.Payload.StackCount;
+                return n;
+            }
+            string Who() => "kmh-selftest-rev-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+
+            {
+                string who = Who(), first = Guid.NewGuid().ToString("N"), merged = Guid.NewGuid().ToString("N");
+                try
+                {
+                    bool made = Deposit(who, first, Rice("fpA", 100, 60)) && Deposit(who, merged, Rice("fpB", 50, 50));
+                    bool oneStack = (TreasuryStore.StoredPayloadsForTest(who)?.Count ?? 0) == 1;
+                    (int undone, _) = TreasuryStore.ReverseRolledBackCommits(who, new[] { first }, null, 0);
+                    int vault = Units(who, "RawRice"), held = Held(who);
+                    (int again, _) = TreasuryStore.ReverseRolledBackCommits(who, new[] { first }, null, 0);
+                    bool once = again == 0 && Units(who, "RawRice") == 100 && Held(who) == 50;
+                    r.Add(("Reversal: a deposit that merged into a stack is taken out into a hold for an admin, not kept twice, and only once",
+                           made && oneStack && undone == 1 && vault == 100 && held == 50 && once,
+                           $"made={made} merged={oneStack} undone={undone} vault={vault} (want 100) held={held} (want 50) retry moves nothing={once}"));
+                }
+                finally { TreasuryStore.PurgeOwnerForTest(who); Recovery.RecoveryStore.ClearUser(who); }
+            }
+
+            {
+                string who = Who(), cheap = Guid.NewGuid().ToString("N"), dear = Guid.NewGuid().ToString("N");
+                try
+                {
+                    // A modified client deposits a sword under the fingerprint of a knife it deposited earlier.
+                    bool made = Deposit(who, cheap, Gear("MeleeWeapon_Knife", "Steel", 2, "fpJ"))
+                             && Deposit(who, dear, Gear("MeleeWeapon_LongSword", "Plasteel", 5, "fpJ"));
+                    TreasuryStore.ReverseRolledBackCommits(who, new[] { cheap }, null, 0);
+                    bool knife = Units(who, "MeleeWeapon_Knife") == 1, sword = Units(who, "MeleeWeapon_LongSword") == 0;
+                    r.Add(("Reversal: a borrowed fingerprint takes back the item deposited, never the one it borrowed from",
+                           made && knife && sword, $"made={made} knife kept={knife} sword taken={sword}"));
+                }
+                finally { TreasuryStore.PurgeOwnerForTest(who); Recovery.RecoveryStore.ClearUser(who); }
+            }
+
+            {
+                string who = Who(), only = Guid.NewGuid().ToString("N");
+                try
+                {
+                    bool made = Deposit(who, only, Gear("MeleeWeapon_LongSword", "Plasteel", 5, "fpS"));
+                    (int undone, _) = TreasuryStore.ReverseRolledBackCommits(who, new string[0], null, 0);
+                    bool exact = undone == 1 && Units(who, "MeleeWeapon_LongSword") == 0 && Held(who) == 0;
+                    r.Add(("Reversal: an unmerged deposit is still taken back exactly, with no hold", made && exact, $"made={made} exact={exact}"));
+                }
+                finally { TreasuryStore.PurgeOwnerForTest(who); Recovery.RecoveryStore.ClearUser(who); }
+            }
+
+            {
+                string who = Who(), first = Guid.NewGuid().ToString("N"), merged = Guid.NewGuid().ToString("N");
+                try
+                {
+                    bool made = Deposit(who, first, Rice("fpA", 100, 60)) && Deposit(who, merged, Rice("fpB", 50, 50));
+                    // The hold lands, the vault write does not, and the process dies: both stores come back from disk.
+                    using (Persistence.JsonFileStore.FailWritesForTest(p => Persistence.KmhDataPaths.IsTreasuryStorePath(p) ? "selftest: disk full" : null))
+                        TreasuryStore.ReverseRolledBackCommits(who, new[] { first }, null, 0);
+                    TreasuryStore.LoadFromDisk();
+                    TreasuryStore.ReverseRolledBackCommits(who, new[] { first }, null, 0);
+                    int vault = Units(who, "RawRice"), held = Held(who), holds = Recovery.RecoveryStore.ForUser(who).Count;
+                    r.Add(("Reversal: a crash between the hold and the vault write ends with one hold and the vault reduced once",
+                           made && vault == 100 && held == 50 && holds == 1, $"made={made} vault={vault} (want 100) held={held} in {holds} hold(s)"));
+                }
+                finally { TreasuryStore.PurgeOwnerForTest(who); Recovery.RecoveryStore.ClearUser(who); }
+            }
+
+            {
+                string who = Who(), first = Guid.NewGuid().ToString("N"), merged = Guid.NewGuid().ToString("N");
+                try
+                {
+                    bool made = Deposit(who, first, Rice("fpA", 100, 60)) && Deposit(who, merged, Rice("fpB", 50, 50));
+                    using (Persistence.JsonFileStore.FailWritesForTest(p => p == Persistence.KmhDataPaths.RecoveryFile ? "selftest: disk full" : null))
+                        TreasuryStore.ReverseRolledBackCommits(who, new[] { first }, null, 0);
+                    int vault = Units(who, "RawRice"), holds = Recovery.RecoveryStore.ForUser(who).Count;
+                    r.Add(("Reversal: when the hold cannot be written, nothing is taken against it",
+                           made && vault == 150 && holds == 0, $"made={made} vault={vault} (want 150 untouched) holds={holds}"));
+                }
+                finally { TreasuryStore.PurgeOwnerForTest(who); Recovery.RecoveryStore.ClearUser(who); }
+            }
+        }
+
+        // The save-generation mark must survive a restart without costing a write per report; LoadFromDisk is the crash.
+        private static void SaveGenerationOnDisk(List<(string, bool, string)> r)
+        {
+            const string L = "c0ffee00c0ffee00c0ffee00c0ffee00";
+            string who = "kmh-selftest-savegen-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            string fresh = "kmh-selftest-savegen-new-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            var hadOut = SubProtocol.KmhRouter.OutboundForTest;
+            int writes = 0;
+            ServerClient Link(string user) { var c = new ServerClient(null, null, createListener: false); c.GetData<UserFile>(new UserFile { Username = user }); return c; }
+            int Writes(Action report)
+            {
+                writes = 0;
+                using (Persistence.JsonFileStore.FailWritesForTest(p => { if (Persistence.KmhDataPaths.IsTreasuryStorePath(p)) writes++; return null; }))
+                    report();
+                return writes;
+            }
+            void Reconnect(string user, long epoch, params string[] saved)
+                => TreasuryHandler.ReconcileForTest(Link(user), SubProtocol.KmhEnvelope.ParseForTest(new { committed = saved, pending = new string[0], epoch, ledger = L }));
+            void Confirm(string user, long epoch, string txn)
+                => TreasuryHandler.ConfirmForTest(Link(user), SubProtocol.KmhEnvelope.ParseForTest(new { txn_ids = new[] { txn }, epoch, ledger = L }));
+            long Mark() => TreasuryStore.LedgerGenerationForTest(who, L);
+            try
+            {
+                SubProtocol.KmhRouter.OutboundForTest = (cl, kind, data) => { };
+                string a = Guid.NewGuid().ToString("N");
+                bool made = TreasuryStore.BeginPendingDeposit(who, new Dto.PendingDeposit { TxnId = a, Kind = Dto.PendingDeposit.KindSilver, Silver = 10 });
+
+                int confirmWrites = Writes(() => Confirm(who, 2, a));
+                TreasuryStore.LoadFromDisk();
+                r.Add(("Save generation: a confirm's commit carries the mark in its one vault write, and a crash keeps both",
+                       made && confirmWrites == 1 && Mark() == 2 && TreasuryStore.GetPersonalSilver(who) == 10,
+                       $"made={made} writes={confirmWrites} (want 1) mark={Mark()} (want 2) silver={TreasuryStore.GetPersonalSilver(who)}"));
+
+                int reconnectWrites = Writes(() => Reconnect(who, 5, a));
+                int leftForCheck = TreasuryStore.CheckPersisted();
+                TreasuryStore.LoadFromDisk();
+                r.Add(("Save generation: a reconnect that commits nothing still puts its newer mark on disk, so a crash keeps it",
+                       reconnectWrites == 1 && Mark() == 5, $"writes={reconnectWrites} (want 1) mark after restart={Mark()} (want 5)"));
+                r.Add(("Save generation: after a reconnect the periodic check finds nothing left in memory only",
+                       leftForCheck == 0, $"check wrote {leftForCheck}"));
+
+                int resendWrites = Writes(() => Confirm(who, 6, a));
+                TreasuryStore.LoadFromDisk();
+                r.Add(("Save generation: a confirm resent for a deposit already committed still saves its newer mark",
+                       resendWrites == 1 && Mark() == 6, $"writes={resendWrites} mark={Mark()} (want 6)"));
+
+                int sameWrites = Writes(() => Reconnect(who, 6, a));
+                r.Add(("Save generation: the same report again writes nothing", sameWrites == 0, $"writes={sameWrites}"));
+
+                Reconnect(who, 4, a);
+                r.Add(("Save generation: after a restart an older save is still recognised and the mark is not lowered",
+                       Mark() == 6 && TreasuryStore.GetPersonalSilver(who) == 10, $"mark={Mark()} (want 6) silver={TreasuryStore.GetPersonalSilver(who)}"));
+
+                using (Persistence.JsonFileStore.FailWritesForTest(p => Persistence.KmhDataPaths.IsTreasuryStorePath(p) ? "selftest: disk full" : null))
+                    Reconnect(who, 9, a);
+                long heldInMemory = Mark();
+                int checkWrote = TreasuryStore.CheckPersisted();
+                TreasuryStore.LoadFromDisk();
+                r.Add(("Save generation: a mark whose write failed stays owed and the periodic check saves it",
+                       heldInMemory == 9 && checkWrote == 1 && Mark() == 9, $"memory={heldInMemory} check wrote={checkWrote} after restart={Mark()} (want 9)"));
+
+                TreasuryStore.NoteSaveGeneration(who, 12, L);
+                TreasuryStore.LoadFromDisk();
+                long lost = Mark();
+                Reconnect(who, 12, a);
+                TreasuryStore.LoadFromDisk();
+                r.Add(("Save generation: a crash before the write loses only that report, and the next connection restores it",
+                       lost == 9 && Mark() == 12 && TreasuryStore.GetPersonalSilver(who) == 10, $"after crash={lost} (want 9) after reconnect={Mark()} (want 12)"));
+
+                Reconnect(who, 1);
+                r.Add(("Save generation: a save from before the deposit, loaded after the restarts, undoes it once",
+                       TreasuryStore.GetPersonalSilver(who) == 0 && Mark() == 12, $"silver={TreasuryStore.GetPersonalSilver(who)} (want 0) mark={Mark()}"));
+
+                int newcomerWrites = Writes(() => { Reconnect(fresh, 3); Confirm(fresh, 3, Guid.NewGuid().ToString("N")); });
+                r.Add(("Save generation: a player with no treasury who reconnects or confirms gets none, in memory or on disk",
+                       !TreasuryStore.HasVaultForUser(fresh) && newcomerWrites == 0, $"vault={TreasuryStore.HasVaultForUser(fresh)} writes={newcomerWrites}"));
+            }
+            finally
+            {
+                SubProtocol.KmhRouter.OutboundForTest = hadOut;
+                TreasuryStore.PurgeOwnerForTest(who);
+                TreasuryStore.PurgeOwnerForTest(fresh);
+                TreasuryStore.SaveToDisk();
+            }
+        }
+
         public static List<(string, bool, string)> Run()
         {
             var r = new List<(string, bool, string)>();
             PendingBacklog(r);
             LedgerScopedRollback(r);
+            UncertainReversal(r);
+            SaveGenerationOnDisk(r);
             long now    = DateTime.UtcNow.Ticks;
             long cutoff = now - TimeSpan.FromSeconds(120).Ticks;
             long old    = now - TimeSpan.FromSeconds(600).Ticks;

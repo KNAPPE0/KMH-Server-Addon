@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,7 +16,8 @@ namespace KMHServerAddon.Features.World
         private static readonly TimeSpan TickInterval = TimeSpan.FromMinutes(1);
         private static long _lastRollUtcTicks;
         private static long _lastQuestGenUtcTicks;
-        private static readonly Random _rng = new Random();
+        // Rolled from the scheduler and from admin, Discord and API threads; Random.Shared is safe across them.
+        private static Random _rng => Random.Shared;
 
         public static void Start()
         {
@@ -28,12 +29,16 @@ namespace KMHServerAddon.Features.World
             KmhScheduler.Register("world-engine", TickInterval, Tick, KmhJobKind.Mutating, TickInterval);
         }
 
-        public static void Stop() => KmhScheduler.Stop();
-
         // Never rolls a random event: one fired by a test tick stays live for hours and untaxes every later sale.
         internal static void TickForTest() => Tick(rollEvents: false);
 
         private static void Tick() => Tick(rollEvents: true);
+
+        // One return per quest across expiry, cancel and unpaid completion; a failed World.json save returned it twice.
+        // Ids restart each season, so the key carries the data generation.
+        internal static string ReserveMarker(long questId) => $"wq:{Economy.KmhEconomyReset.Generation}:{questId}:reserve";
+        internal static void ReturnReserveOnce(long questId, long amount, string note)
+            => Marketplace.MarketplaceStore.ReturnToHousePoolOnce(ReserveMarker(questId), amount, note);
 
         private static void Tick(bool rollEvents)
         {
@@ -59,7 +64,7 @@ namespace KMHServerAddon.Features.World
             {
                 // Only the pool-backed part returns; a minted portion was never real silver.
                 if (q.ReservedFromPool > 0)
-                    Marketplace.MarketplaceStore.ReturnToHousePool(q.ReservedFromPool, $"quest #{q.Id} expired - reserve returned");
+                    ReturnReserveOnce(q.Id, q.ReservedFromPool, $"quest #{q.Id} expired - reserve returned");
                 ServerLog.Info($"World: quest #{q.Id} '{q.Title}' expired unfinished, refunded {q.ReservedFromPool} to house pool");
                 Announce($"⌛ {q.Title} expired", "The global quest ran out of time. Its reward returned to the house pool.");
                 Extensibility.KmhEventBus.Instance.RaiseGlobalQuestExpired(new KMH.Sdk.Server.Events.GlobalQuestExpiredEvent
@@ -110,6 +115,23 @@ namespace KMHServerAddon.Features.World
             return null;
         }
 
+        // A typed magnitude gets the config's own bounds, so a command cannot fire what the config could never hold.
+        internal static double EventMagnitude(string type, double mag, WorldEventSettings ev)
+        {
+            bool given = mag > 0;
+            switch (type)
+            {
+                case WorldEventDto.MarketBoom: case WorldEventDto.MarketCrash: case WorldEventDto.ResourceShortage:
+                    return given ? Math.Min(Math.Max(mag, WorldEventSettings.MinSwingPercent), WorldEventSettings.MaxSwingPercent) : ev.MarketSwingPercent;
+                case WorldEventDto.DoubleWorkerXp:
+                    return given ? Math.Min(Math.Max(mag, WorldEventSettings.MinXpPercent), WorldEventSettings.MaxXpPercent) : ev.WorkerXpMultPercent;
+                case WorldEventDto.HouseStipend:
+                    return given ? Math.Min(mag, WorldEventSettings.MaxStipendSilver) : ev.StipendSilver;
+                default:
+                    return given ? mag : 0;
+            }
+        }
+
         public static (bool ok, string reason) FireEvent(string type, double magnitude, string target,
                                                          int durationMinutes, string actor)
         {
@@ -125,7 +147,7 @@ namespace KMHServerAddon.Features.World
             {
                 if (string.IsNullOrWhiteSpace(target))
                     return (false, "bounty_target needs a target defName, e.g. kmh event bounty_target 60 1000 Thrumbo");
-                long pot           = magnitude > 0 ? (long)magnitude : cfg.Events.StipendSilver;
+                long pot           = magnitude > 0 ? (long)Math.Min(magnitude, cfg.WorldQuests.Rewards.Max) : cfg.Events.StipendSilver;
                 int  bountyMinutes = durationMinutes > 0 ? durationMinutes : cfg.WorldQuests.DefaultMinutes;
                 return CreateWorldQuest(ServerQuestDto.KindCompetitive, ServerQuestDto.ObjHunt, target,
                                         goalQty: 1, requestedReward: pot, durationMinutes: bountyMinutes,
@@ -134,7 +156,7 @@ namespace KMHServerAddon.Features.World
             }
 
             int minutes = durationMinutes > 0 ? durationMinutes : cfg.Events.DefaultMinutes;
-            string title, desc; double mag = magnitude;
+            string title, desc; double mag = EventMagnitude(type, magnitude, cfg.Events);
 
             switch (type)
             {
@@ -143,28 +165,23 @@ namespace KMHServerAddon.Features.World
                     desc  = $"Marketplace house tax is waived for {FmtDuration(minutes)}. Sell while it lasts.";
                     break;
                 case WorldEventDto.MarketBoom:
-                    if (mag <= 0) mag = cfg.Events.MarketSwingPercent;
                     title = "Market Boom";
                     desc  = $"Sellers earn +{mag:F0}% on marketplace payouts for {FmtDuration(minutes)}.";
                     break;
                 case WorldEventDto.MarketCrash:
-                    if (mag <= 0) mag = cfg.Events.MarketSwingPercent;
                     title = "Market Crash";
                     desc  = $"Marketplace payouts are cut by {mag:F0}% for {FmtDuration(minutes)}. Buy the dip.";
                     break;
                 case WorldEventDto.DoubleWorkerXp:
-                    if (mag <= 0) mag = cfg.Events.WorkerXpMultPercent;
                     title = $"x{mag / 100.0:F1} Worker XP";
                     desc  = $"Site workers earn {mag / 100.0:F1}x XP for {FmtDuration(minutes)}.";
                     break;
                 case WorldEventDto.HouseStipend:
-                    if (mag <= 0) mag = cfg.Events.StipendSilver;
                     minutes = 0; // instantaneous
                     title = "House Stipend";
                     desc  = $"Every online player receives {Util.SilverFmt.Format((long)mag)}.";
                     break;
                 case WorldEventDto.ResourceShortage:
-                    if (mag <= 0) mag = cfg.Events.MarketSwingPercent;
                     title = "Resource Shortage";
                     desc  = string.IsNullOrEmpty(target)
                         ? $"Demand spikes server-wide for {FmtDuration(minutes)}."
@@ -283,9 +300,11 @@ namespace KMHServerAddon.Features.World
 
         public static (bool ok, string reason) EndWorldQuest(long id, string actor)
         {
-            long refund = WorldStore.CancelQuest(id);
+            long refund = WorldStore.CancelQuest(id, out ServerQuestDto ended);
             if (refund < 0) return (false, $"No active quest #{id}.");
-            if (refund > 0) Marketplace.MarketplaceStore.ReturnToHousePool(refund, $"quest #{id} cancelled - reserve returned");
+            if (refund > 0) ReturnReserveOnce(id, refund, $"quest #{id} cancelled - reserve returned");
+            // As an expired operation does: its director slot and outpost go back now, not at the next boot.
+            Frontier.KmhOperationConsequence.Abandon(ended);
             WorldHandler.BroadcastSnapshot();
             ServerLog.Info($"World: quest #{id} cancelled by {actor}, refunded {refund} to house pool");
             return (true, refund > 0
@@ -296,9 +315,11 @@ namespace KMHServerAddon.Features.World
         public static void ApplyContribution(string user, long questId, int cumulative)
         {
             WorldStore.QuestContribution r = WorldStore.ApplyContribution(questId, user, cumulative);
+            if (r.SaveFailed) ServerLog.Warn($"World: quest #{questId} reached its goal but World.json could not be written - it stays open, unpaid, until {user}'s next report or another contribution completes it.");
             if (!r.Changed) return;
             if (r.Completed && r.Quest != null) FinishCompletion(r.Quest, r.Payouts);
-            WorldHandler.BroadcastSnapshot();
+            if (r.Completed) WorldHandler.BroadcastSnapshot();
+            else WorldHandler.BroadcastTally();
         }
 
         // Credits only goods already taken from the treasury, or a crafted packet could mint items outright.
@@ -430,7 +451,7 @@ namespace KMHServerAddon.Features.World
                 WorldStore.DropPendingPayouts(q.Id);
                 long back = WorldStore.TakeUnpaidReserve(q.Id);
                 q.RewardPool = 0;
-                if (back > 0) Marketplace.MarketplaceStore.ReturnToHousePool(back, $"quest #{q.Id} completed unpaid - reserve returned");
+                if (back > 0) ReturnReserveOnce(q.Id, back, $"quest #{q.Id} completed unpaid - reserve returned");
                 ServerLog.Info($"World: quest #{q.Id} '{q.Title}' completed on self-reported {q.Objective} progress - "
                              + $"no reward paid (WorldQuests.PayForSelfReported=false in Config/World.json); {back} returned to the house pool.");
             }
@@ -513,16 +534,14 @@ namespace KMHServerAddon.Features.World
             long reward;
             if (cfg.WorldQuests.Rewards.AllowMinted)
             {
-                // Re-clamped after the floor, so Rewards.Min can never push a reward past Rewards.Max.
-                reward = Math.Max(target, cfg.WorldQuests.Rewards.Min);
-                if (cfg.WorldQuests.Rewards.Max > 0) reward = Math.Min(reward, cfg.WorldQuests.Rewards.Max);
+                // Re-clamped after the floor, so Rewards.Min can never push a reward past Rewards.Max (always a cap; 0 pays nothing).
+                reward = Math.Min(Math.Max(target, cfg.WorldQuests.Rewards.Min), cfg.WorldQuests.Rewards.Max);
             }
             else
             {
                 // Closed loop: promise only what the house pool can back. Skip rather than post a sub-floor grind.
                 long pool = Marketplace.MarketplaceStore.HousePoolBalance();
-                reward = Math.Min(target, pool);
-                if (cfg.WorldQuests.Rewards.Max > 0) reward = Math.Min(reward, cfg.WorldQuests.Rewards.Max);
+                reward = Math.Min(Math.Min(target, pool), cfg.WorldQuests.Rewards.Max);
                 if (reward < cfg.WorldQuests.Rewards.Min)
                 {
                     ServerLog.Info($"World: skipped auto-quest - house pool ({pool}) below the {cfg.WorldQuests.Rewards.Min} minimum reward (minting off).");
@@ -576,7 +595,7 @@ namespace KMHServerAddon.Features.World
             WorldQuestScaling s = cfg.WorldQuests.Scaling;
             double weight = (s.DifficultyMultiplier <= 0 ? 1.0 : s.DifficultyMultiplier) / TargetDifficulty(defName);
             double raw  = s.BaseTargetCount + Math.Max(0, activePlayers) * s.TargetsPerActivePlayer * weight;
-            return Clamp((int)Math.Round(raw), s.MinTargetCount, s.MaxTargetCount);
+            return Util.KmhSafe.Clamp((int)Math.Round(raw), Math.Min(s.MinTargetCount, s.MaxTargetCount), Math.Max(s.MinTargetCount, s.MaxTargetCount));
         }
 
         private static double TargetDifficulty(string defName)
@@ -595,18 +614,12 @@ namespace KMHServerAddon.Features.World
         internal static int AutoGenMinutes(WorldQuestAutoGen g, double u)
         {
             int min = g.MinMinutes, max = Math.Max(g.MinMinutes, g.MaxMinutes);
-            int mode = Clamp(g.DefaultMinutes, min, max);
+            int mode = Util.KmhSafe.Clamp(g.DefaultMinutes, min, max);
             if (max <= min) return min;
             double span = max - min, c = (mode - min) / span;
             u = Math.Min(1.0, Math.Max(0.0, u));
             double x = u < c ? min + Math.Sqrt(u * span * (mode - min)) : max - Math.Sqrt((1 - u) * span * (max - mode));
-            return Clamp((int)Math.Round(x), min, max);
-        }
-
-        private static int Clamp(int v, int lo, int hi)
-        {
-            if (lo > hi) { int t = lo; lo = hi; hi = t; }
-            return v < lo ? lo : (v > hi ? hi : v);
+            return Util.KmhSafe.Clamp((int)Math.Round(x), min, max);
         }
 
         private static readonly System.Collections.Generic.Dictionary<string, long> _recentTargets
@@ -772,12 +785,15 @@ namespace KMHServerAddon.Features.World
             if (!string.Equals(e.Type, WorldEventDto.HouseStipend, StringComparison.OrdinalIgnoreCase)) return;
             int amount = (int)Math.Min(int.MaxValue, Math.Max(0, e.Magnitude));
             if (amount <= 0) return;
+            // Per player, not per connection: a rejoin briefly holds two verified connections for one account.
+            var paid = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (ServerClient c in Network.ServerClients.Keys)
             {
                 if (c?.IsVerified != true) continue;
                 string u = c.GetData<UserFile>()?.Username;
                 if (string.IsNullOrEmpty(u)) continue;
-                Items.KmhPayloadEscrow.DeliverSilver(u, amount, "world event stipend", "world event stipend could not be credited");
+                if (paid.Add(u))
+                    Items.KmhPayloadEscrow.DeliverSilver(u, amount, "world event stipend", "world event stipend could not be credited");
                 KmhRouter.SendTo(c, KmhProtocol.Kind.TreasurySnapshot, Treasury.TreasuryStore.GetSnapshotFor(u));
             }
         }

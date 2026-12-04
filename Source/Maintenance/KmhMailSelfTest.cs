@@ -81,13 +81,12 @@ namespace KMHServerAddon.Maintenance
             r.Add(("Mail: gear unit-count detects partial withdrawal", sumOk && partialDetected, $"units={MailStore.SumStacks(split)}"));
 
             var noFee = new MailConfig();
-            bool feeOff = noFee.FeeFor(1000, true) == 0;
+            bool feeOff = noFee.FeeFor(1000) == 0;
             var feeCfg = new MailConfig { AttachmentFeePercent = 10, AttachmentFeeFlat = 5 };
-            bool feePct   = feeCfg.FeeFor(1000, true) == 105;   // 100 percent-fee + 5 flat
-            bool feeFlat  = feeCfg.FeeFor(0, true) == 5;        // gear/items only -> flat still applies
-            bool feeNone  = feeCfg.FeeFor(1000, false) == 0;
+            bool feePct   = feeCfg.FeeFor(1000) == 105;   // 100 percent-fee + 5 flat
+            bool feeFlat  = feeCfg.FeeFor(0) == 5;        // gear/items only -> flat still applies
             r.Add(("Mail: attachment fee off by default, math correct when on",
-                feeOff && feePct && feeFlat && feeNone, $"off={feeOff} pct={feeCfg.FeeFor(1000, true)} flat={feeCfg.FeeFor(0, true)}"));
+                feeOff && feePct && feeFlat, $"off={feeOff} pct={feeCfg.FeeFor(1000)} flat={feeCfg.FeeFor(0)}"));
 
             var clampCfg = new MailConfig { AttachmentFeePercent = 999, AttachmentFeeFlat = -5, MaxInboxPerUser = 0, UnclaimedAttachmentDays = -1 };
             clampCfg.Clamp();

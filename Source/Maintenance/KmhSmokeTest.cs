@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using KMHServerAddon.SubProtocol;
 
 namespace KMHServerAddon.Maintenance
@@ -70,10 +70,10 @@ namespace KMHServerAddon.Maintenance
                 catch (Exception ex) { _fail++; _reply($"  FAIL  {name} - threw: {ex.Message}"); }
             }
 
-            public void Suite(IEnumerable<(string name, bool ok, string detail)> results)
+            public void Suite(string suite, Func<System.Collections.Generic.IEnumerable<(string name, bool ok, string detail)>> run)
             {
-                try { foreach ((string name, bool ok, string detail) in results) One(name, () => (ok, detail)); }
-                catch (Exception ex) { _fail++; _reply($"  FAIL  suite threw before reporting - {ex.Message}"); }
+                try { foreach ((string name, bool ok, string detail) in run()) One(name, () => (ok, detail)); }
+                catch (Exception ex) { _fail++; _reply($"  FAIL  {suite} threw before reporting - {(ex.InnerException ?? ex).Message}"); }
             }
 
             public void Report(string noun)
@@ -202,143 +202,15 @@ namespace KMHServerAddon.Maintenance
             Checks c = new Checks(reply);
             reply("=== Colony Nexus self-test - build contract suite (synthetic data, non-mutating) ===");
 
-            c.Suite(KmhMigrationSelfTest.Run());
-            c.Suite(Policy.KmhPolicySelfTest.Run());
-            c.Suite(Transactions.KmhTxSelfTest.Run());
-            c.Suite(Transactions.KmhSettlementSelfTest.Run());
-            c.Suite(Transactions.KmhTxRecoverySelfTest.Run());
-            c.Suite(Features.Delivery.KmhDeliverySelfTest.Run());
-            c.Suite(Items.KmhItemServiceSelfTest.Run());
-            c.Suite(Features.Guilds.GuildPermissionsSelfTest.Run());
-            c.Suite(Features.Guilds.GuildIntegritySelfTest.Run());
-            c.Suite(KmhMaintenanceSelfTest.Run());
-            c.Suite(Features.Guilds.Contributions.KmhContributionSelfTest.Run());
-            c.Suite(Results.KmhResultSelfTest.Run());
-            c.Suite(Security.KmhSeenGuardSelfTest.Run());
-            c.Suite(KmhTransportGuardsSelfTest.Run());
-            c.Suite(KmhTransportAuthSelfTest.Run());
-            c.Suite(KmhSchedulerLifecycleSelfTest.Run());
-            c.Suite(KmhValueOpsBarrierSelfTest.Run());
-            c.Suite(Features.Guilds.KmhGuildIdentitySelfTest.Run());
-            c.Suite(Features.Quests.KmhQuestRestartSelfTest.Run());
-            c.Suite(Features.Sites.KmhSiteRestartSelfTest.Run());
-            c.Suite(Features.Guilds.KmhGuildRestartSelfTest.Run());
-            c.Suite(Features.Guilds.KmhGuildVaultItemSelfTest.Run());
-            c.Suite(Features.Notifications.KmhPlayerNoticeSelfTest.Run());
-            c.Suite(Persistence.KmhLedgerDurabilitySelfTest.Run());
-            c.Suite(Features.Treasury.KmhHouseFeeRestartSelfTest.Run());
-            c.Suite(KmhSessionOwnershipSelfTest.Run());
-            c.Suite(Features.Transport.KmhTransportQueueSelfTest.Run());
-            c.Suite(KmhEnforcementAdmissionSelfTest.Run());
-            c.Suite(KmhProtocolMatrixSelfTest.Run());
-            c.Suite(KmhV131StabilizationSelfTest.Run());
-            c.Suite(KmhModProfileSelfTest.Run());
-            c.Suite(KmhConfigPublishSelfTest.Run());
-            c.Suite(KmhConfigPublishHandlerSelfTest.Run());
-            c.Suite(KmhLeaderboardCostSelfTest.Run());
-            c.Suite(KmhSelfTestHarnessSelfTest.Run());
-            c.Suite(KmhGlobalSigningSelfTest.Run());
-            c.Suite(SubProtocol.KmhFrameCodecSelfTest.Run());
-            c.Suite(SubProtocol.KmhWireFuzzSelfTest.Run());
-            c.Suite(SubProtocol.KmhBroadcastBatchSelfTest.Run());
-            c.Suite(KmhOperatorConsoleSelfTest.Run());
-            c.Suite(KmhEconomyDisableSelfTest.Run());
-            c.Suite(KmhDurabilitySelfTest.Run());
-            c.Suite(KmhPayloadTakeSelfTest.Run());
-            c.Suite(Features.Global.Treasury.KmhConnectedTreasurySelfTest.Run());
-            c.Suite(Features.Global.Guilds.KmhConnectedGuildSelfTest.Run());
-            c.Suite(Features.Global.Federation.KmhFederationSelfTest.Run());
-            c.Suite(KmhReleaseEdgesSelfTest.Run());
-            // Empty unless KMH_FED_LIVE_URL names a development Global; see the suite for the steps.
-            c.Suite(Features.Global.Federation.KmhFederationLiveSelfTest.Run());
-            c.Suite(KmhLinkedIdentitySelfTest.Run());
-            c.Suite(KmhBackupSelfTest.Run());
-            c.Suite(KmhResetLifecycleSelfTest.Run());
-            c.Suite(KmhSeasonResetAdversarialSelfTest.Run());
-            c.Suite(KmhBackgroundJobSelfTest.Run());
-            c.Suite(KmhJobDuplicateRunSelfTest.Run());
-            c.Suite(KmhWriteFailureRollbackSelfTest.Run());
-            c.Suite(KmhLifecycleSelfTest.Run());
-            c.Suite(KmhWipeSelfTest.Run());
-            c.Suite(KmhSecurityAuditSelfTest.Run());
-            c.Suite(KmhSecurityMinorSelfTest.Run());
-            c.Suite(KmhStartupSelfTest.Run());
-            c.Suite(KmhLoggingSelfTest.Run());
-            c.Suite(KmhClientTrustSelfTest.Run());
-            c.Suite(KmhRwtLoginGuardSelfTest.Run());
-            c.Suite(KmhGameVersionSelfTest.Run());
-            c.Suite(KmhOpGuardSelfTest.Run());
-            c.Suite(KmhRaceSelfTest.Run());
-            c.Suite(SubProtocol.KmhFragmentSelfTest.Run());
-            c.Suite(Features.Treasury.KmhTreasuryReconcileSelfTest.Run());
-            c.Suite(Features.Recovery.KmhRecoverySelfTest.Run());
-            c.Suite(KmhEnvelopeSelfTest.Run());
-            c.Suite(Extensibility.KmhExtensionCompatSelfTest.Run());
-            c.Suite(Extensibility.KmhHooksSelfTest.Run());
-            c.Suite(KmhWorldConfigSelfTest.Run());
-            c.Suite(AdminCommands.KmhConfigInspectSelfTest.Run());
-            c.Suite(AdminCommands.KmhHelpRenderSelfTest.Run());
-            c.Suite(KmhMailSelfTest.Run());
-            c.Suite(KmhMailPersistenceSelfTest.Run());
-            c.Suite(KmhMailItemStateSelfTest.Run());
-            c.Suite(KmhDiscordRelaySelfTest.Run());
-            c.Suite(KmhDiscordCoordinatorSelfTest.Run());
-            c.Suite(KmhGlobalConfigCheckSelfTest.Run());
-            c.Suite(KmhPlatformSelfTest.Run());
-            c.Suite(Features.Leaderboards.KmhLeaderboardSelfTest.Run());
-            c.Suite(KmhBoundedHttpSelfTest.Run());
-            c.Suite(KmhPersistenceSnapshotSelfTest.Run());
-            c.Suite(KmhPersistenceCoalesceSelfTest.Run());
-            c.Suite(Features.Global.KmhGlobalRevokeSelfTest.Run());
-            c.Suite(Features.Global.KmhGlobalLinkSelfTest.Run());
-            c.Suite(Features.Global.KmhIdentityChangeSelfTest.Run());
-            c.Suite(Features.Global.KmhGlobalIsolationSelfTest.Run());
-            c.Suite(Features.Reports.KmhReportSelfTest.Run());
-            c.Suite(KmhMediaSelfTest.Run());
-            c.Suite(KmhCommsStartupSelfTest.Run());
-            c.Suite(KmhRedactSelfTest.Run());
-            c.Suite(KmhDependencyPreflightSelfTest.Run());
-            c.Suite(KmhSupportBundleSelfTest.Run());
-            c.Suite(KmhCommandHelpSelfTest.Run());
-            c.Suite(KmhStaffIdentitySelfTest.Run());
-            c.Suite(KmhSiteClassifierSelfTest.Run());
-            c.Suite(KmhChatSelfTest.Run());
-            c.Suite(KmhModerationSelfTest.Run());
-            c.Suite(KmhConfigEditorSelfTest.Run());
-            c.Suite(KmhChatPersistenceSelfTest.Run());
-            c.Suite(KmhFeatureGateSelfTest.Run());
-            c.Suite(KmhFlushCoverageSelfTest.Run());
-            c.Suite(KmhDataFileCoverageSelfTest.Run());
-            c.Suite(KmhSnapshotCoverageSelfTest.Run());
-            c.Suite(KmhConfigCoverageSelfTest.Run());
-            c.Suite(KmhConfigDriftSelfTest.Run());
-            c.Suite(KmhStatusCoverageSelfTest.Run());
-            c.Suite(KmhSeasonCoverageSelfTest.Run());
-            c.Suite(KmhWealthCoverageSelfTest.Run());
-            c.Suite(KmhWorldStateCoverageSelfTest.Run());
-            c.Suite(Diagnostics.KmhRwtPreflightSelfTest.Run());
-            c.Suite(Features.Sites.KmhSiteCostSelfTest.Run());
-            c.Suite(Features.Sites.KmhSiteWorkerSelfTest.Run());
-            c.Suite(Features.Sites.KmhSiteArchetypeSelfTest.Run());
-            c.Suite(Features.Sites.KmhFrontierWorksSelfTest.Run());
-            c.Suite(Features.Sites.KmhSiteRoadMatrixSelfTest.Run());
-            c.Suite(Features.Roadworks.KmhRoadworksSelfTest.Run());
-            c.Suite(Features.Roadworks.KmhRoadworksProgressSelfTest.Run());
-            c.Suite(Features.Economy.KmhGuildHallAccessSelfTest.Run());
-            c.Suite(KmhSnapshotCopySelfTest.Run());
-            c.Suite(Features.Quests.KmhQuestClaimSelfTest.Run());
-            c.Suite(Features.Auctions.KmhAuctionWantSelfTest.Run());
-            c.Suite(Features.Frontier.KmhFrontierSelfTest.Run());
-            c.Suite(Features.Frontier.KmhFrontierStateSelfTest.Run());
-            c.Suite(Features.Marketplace.KmhSnapshotShareSelfTest.Run());
-            c.Suite(Features.Marketplace.KmhMarketplaceRestartSelfTest.Run());
-            c.Suite(Features.Auctions.KmhAuctionRestartSelfTest.Run());
-            c.Suite(Features.WantBoard.KmhWantRestartSelfTest.Run());
-            c.Suite(Features.Mail.KmhMailRestartSelfTest.Run());
-            c.Suite(Items.KmhDeliverablePlanSelfTest.Run());
-            c.Suite(KmhStuckEventCheckSelfTest.Run());
-            c.Suite(Features.Discord.KmhDiscordTextSelfTest.Run());
-            c.Suite(Transactions.KmhValueMoveAdoptionSelfTest.Run());
+            // The offline runner's own discovery (every *SelfTest, by name), each suite isolated: a throw stops only itself.
+            foreach (Type t in System.Linq.Enumerable.OrderBy(typeof(KmhSmokeTest).Assembly.GetTypes(), x => x.Name, StringComparer.Ordinal))
+            {
+                if (!t.Name.EndsWith("SelfTest", StringComparison.Ordinal)) continue;
+                System.Reflection.MethodInfo run = t.GetMethod("Run", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
+                                                                | System.Reflection.BindingFlags.Static, null, Type.EmptyTypes, null);
+                if (run != null && typeof(System.Collections.Generic.IEnumerable<(string, bool, string)>).IsAssignableFrom(run.ReturnType))
+                    c.Suite(t.Name, () => (System.Collections.Generic.IEnumerable<(string, bool, string)>)run.Invoke(null, null));
+            }
 
             c.Report("contract checks");
             reply("This checks the BUILD, not this server. For live server health, run: kmh smoketest");

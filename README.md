@@ -13,15 +13,20 @@ ones who have it.
 
 ## RWT version
 
-Colony Nexus v1.3.1.2 runs next to RWT **26.11.21.1** (what the Steam Workshop gives
-players now) or **26.11.2.1**, which make it a RimWorld 1.7 server, or RWT **26.10.15.1**
-for RimWorld 1.6. Players' RWT must be the same release as the server's.
+Colony Nexus v1.4.0 runs next to RWT **26.11.21.1** (what the Steam Workshop gives
+players now; both of its server builds), **26.11.2.1** or **26.10.20.1**, which make
+it a RimWorld 1.7 server, or RWT **26.10.15.1** for RimWorld 1.6. Players' RWT must
+be the same release as the server's. Every v1.3.1 client connects (the protocol is
+still v3); an older Colony Nexus client is asked by letter to update.
 
-**Moving a server to RWT 26.11.21.1:** stop it, back it up, put Colony Nexus v1.3.1.2 in
+**Moving a server to RWT 26.11.21.1:** stop it, back it up, put this Colony Nexus in
 place, then replace RWT. On its first start Colony Nexus renames each player's save and
-each RWT guild file to the names 26.11.21.1 looks for. Never start 26.11.21.1 with an
-older Colony Nexus: returning players would be sent to colony creation and lose their
-save at the next upload.
+each RWT guild file to the names 26.11.21.1 looks for. Never start 26.11.21.1 with a
+Colony Nexus older than v1.3.1.2: returning players would be sent to colony creation and
+lose their save at the next upload. RWT's second 26.11.21.1 server build ("26.11.21.1 (1)")
+finds a player's and a site's RWT guild by a new field; on it, the first start also fills that
+field from the guild name. Run that build only with Colony Nexus v1.4.0 or newer, or RWT
+guild members play guildless.
 
 It needs .NET 10; the
 self-contained packages carry it. The addon auto-detects which RWT it is sitting
@@ -39,6 +44,7 @@ KMH API transport enabled (the default since v1.2.0); it's the recommended/requi
 path there.**
 
 Update the **Colony Nexus Server Addon** and **KMH: Colony Nexus** together so both sides match.
+Mixed v1.3.1.x and v1.4.0 versions work in either direction while everyone updates.
 
 ## What your players get
 
@@ -58,7 +64,8 @@ Update the **Colony Nexus Server Addon** and **KMH: Colony Nexus** together so b
   quests. Rewards scale to the live economy, are reserved from the house pool,
   and refund automatically if a quest expires. Owner-triggered or auto-rolled.
 - **Treasuries** - a personal vault per player and shared guild vaults, with
-  full transaction history and crash-safe persistence. Players deposit silver
+  full transaction history and crash-safe persistence, each vault in its own
+  file. Players deposit silver
   and stored colony goods straight from stockpiles and shelves - no caravan
   required.
 - **Quests** - seven kinds (deliver, bounty, escort, defend, hunt, build,
@@ -69,11 +76,12 @@ Update the **Colony Nexus Server Addon** and **KMH: Colony Nexus** together so b
 - **Guilds** - ranks, invites, buyable perks paid from the guild vault,
   per-rank daily withdraw limits, MOTDs, and alliance/hostility diplomacy that
   gates guild-only visibility.
-- **Guild Federation** *(on by default)* - guilds on different servers join one
+- **Guild Federation** - guilds on different servers join one
   federation kept by Colony Nexus Global, with renown, weekly objectives and
   small local bonuses (3% at most, `Config/Federation.json`). A server nobody
-  set Global up on federates through a private identity that is never listed.
-  No silver, items or resources move between servers.
+  set Global up on can federate through a private identity that is never listed;
+  it stays off until the owner turns it on (setup asks). No silver, items or
+  resources move between servers.
 - **Sites** - players build production sites on world tiles, staff them
   together for worker XP, and route the output where they choose.
 - **Server Standings** - a full in-game progression hub: player, guild,
@@ -98,6 +106,12 @@ Update the **Colony Nexus Server Addon** and **KMH: Colony Nexus** together so b
   optional screenshot and diagnostics they can read before sending. You read them
   with `kmh reports`; `kmh reports forward on` also passes them to the KMH team
   through Colony Nexus Global (off by default).
+- **Controls** - a fourth game speed for every player (a fourth button beside
+  the time controls, and key 4), which RimWorld otherwise keeps to admins in
+  development mode; `FourthSpeed` in `Config/Features.json` turns it off. Key 6
+  opens Colony Nexus chat, and the Colony Nexus tab has its own key, unbound
+  until a player sets one; players change both in RimWorld's keyboard settings.
+  Server timers run on real time, so a faster game earns nothing faster.
 
 ## What you control as the owner
 
@@ -119,7 +133,15 @@ Update the **Colony Nexus Server Addon** and **KMH: Colony Nexus** together so b
   independently; linked accounts post under the player's
   in-game name, and relayed lines are always tagged as coming from Discord.
   Player IPs and host file paths are scrubbed at the boundary, and each piece
-  self-disables when its channel isn't configured.
+  self-disables when its channel isn't configured. Players link Discord once,
+  through Discord's own sign-in on their Colony Nexus account, confirm it in the
+  browser and in game, and approve each server they play on; your server learns
+  the Discord account only from Colony Nexus Global after that, and a server
+  without a bot asks nothing. The older per-server `/kmh link` code stays
+  available while `LegacyCodeLinking` is on. Discord's Administrator permission
+  makes someone a moderator only where `Roles.TrustGuildAdministrators` is on.
+  `kmh doctor` checks the bot, its connection and every configured id;
+  `kmh discord test` posts a test line.
 - **Config enforcement** *(optional)* - publish your mod configs as the server
   profile from in-game; clients verify, back up, apply, and lock their Mod
   Options to match, with a per-mod safe list, a gameplay-only mode, and admin
@@ -149,8 +171,9 @@ Update the **Colony Nexus Server Addon** and **KMH: Colony Nexus** together so b
   before any data-format migration, a startup integrity scan, a guard that
   refuses to corrupt data across versions, an append-only economy ledger, and
   recovery commands: `verify`, `backup`/`backups`, `save`, `inspect`, `cancel`
-  (refund a stuck auction/want/quest), `ledger`, `rebuild-standings`, and
-  `smoketest` (live health). `kmh selftest` is the build's contract suite and
+  (refund a stuck auction/want/quest), `ledger`, `rebuild-standings`,
+  `treasury-store` (saved-gear use, and the single-file treasury an older build
+  reads) and `smoketest` (live health). `kmh selftest` is the build's contract suite and
   runs only in the offline self-test runner - a live server refuses it, because
   its suites seed and clear real stores.
 - **Extensions** - drop community DLLs into `kmh-extensions/`; the SDK gives
@@ -159,10 +182,35 @@ Update the **Colony Nexus Server Addon** and **KMH: Colony Nexus** together so b
 
 ## Install & update
 
+**On Windows, start with `Colony-Nexus-Server-Setup.exe`** from the release page (no administrator rights
+needed): download it, open it, give the server a name, and start it. The recommended
+settings are filled in and explained; **Show advanced settings** reveals ports, the Discord bridge and the
+Windows service. It follows the Windows light or dark theme, scales with the display, and works with
+the keyboard (F1 opens its help). It takes the server package from its own folder or downloads it, checks it
+against the checksum built into it, and runs the setup wizard below with your answers from one page. With
+the server package and RimWorld Together's `Server-win-x64.zip` next to it, it installs offline; when a
+download fails it says why and offers to try again or choose a file, keeping what you typed. It lists every server on the
+computer, and updates, repairs, backs up, restores and undoes updates for each. It makes desktop and Start
+Menu shortcuts or a start at logon. If you want it, it runs the server as a **Windows service**: no window,
+starts with Windows, saves on stop and on shutdown, and is restarted by Windows if it stops by itself.
+Installing the service asks for administrator permission once. It is not code-signed, so SmartScreen may
+ask you to confirm ("More info", "Run anyway"); compare its SHA-256 with the release's `SHA256SUMS` first.
+*Windows, the easiest way* and *Windows service* in [SETUP.txt](SETUP.txt) have the details.
+
+**Installing with the wizard** is the easy way on 64-bit Windows or Linux:
+download the `-selfcontained` zip for your system (`win-x64` or `linux-x64`),
+extract it into an empty folder and run `Setup Colony Nexus Server.cmd`
+(Windows) or `bash setup.sh` (Linux). The wizard installs the matching RimWorld
+Together server, asks a few questions, writes the settings before the first
+start, so nothing is listed publicly unless you say so, and checks the result.
+Later, `KMHServerAddon setup check`, `configure`, `backup`, `restore`, `update`
+and `rollback` look after the server. *Quick start* in [SETUP.txt](SETUP.txt)
+has the details. Everything below still works without it.
+
 Extract the zip next to the official RWT server executable (`GameServer.exe`, or
 `RTServer.exe` on newer builds) and run `KMHServerAddon.exe`, not the RWT server.
-Keep the whole folder together: the zip also carries `KMH-Data` with the icons
-and notes, and the `-selfcontained` build puts the .NET runtime beside the
+Keep the whole folder together: the zip also carries `KMH-Data` with its notes
+and `Tools` with the media downloaders, and the `-selfcontained` build puts the .NET runtime beside the
 executable.
 
 It needs the **.NET 10 runtime** on the server, and it loads RWT's own DLLs from
@@ -182,7 +230,7 @@ are covered in the *Managed / panel hosts* section of [SETUP.txt](SETUP.txt).
 other people under other licences, so KMH fetches them rather than shipping
 them: run `Tools\get-media-tools.ps1` (or the `.sh`) from inside the extracted
 server and both land where KMH looks. The same scripts are published on their
-own as **`KMH-MediaTools-v1.3.1.2.zip`**. Either one runs on any machine with
+own as **`KMH-MediaTools-v1.4.0.zip`**. Either one runs on any machine with
 internet, so a server without any is fine — fetch elsewhere, copy the `Tools`
 folder over. Details in [SETUP.txt](SETUP.txt).
 
@@ -192,6 +240,30 @@ takes an automatic `KMH-Data` backup on boot. All KMH state lives under
 `KMH-Data/` (owner config in `KMH-Data/Config/`), kept separate from RWT's own
 files, so it carries over across updates with no wipe.
 
+**Updating from v1.3.1.x to v1.4.0:** the first start moves the treasury from
+`KMH-Data/Treasury/Treasury.json` to one file per vault and keeps the old file as
+a backup. Going back to v1.3.1.x afterwards needs `kmh treasury-store
+export-legacy` first; a v1.3.1.x server started on v1.4.0 data refuses every value
+move. *Updating to 1.4.0*, *Treasury storage* and *Going back to v1.3.1.1 or
+v1.3.1.2* in [SETUP.txt](SETUP.txt) have the steps, and [CHANGELOG.md](CHANGELOG.md)
+lists every change.
+
+## Privacy and security
+
+A new server sends nothing to the Colony Nexus developers. [PRIVACY.md](PRIVACY.md) lists what each
+part of Colony Nexus keeps and shares, with whom, for how long, and how to turn it off; its section 8 is
+for server owners, who decide what their own server keeps. On the server console, `kmh setup info` shows
+field by field what your server sends to Colony Nexus Global. [SECURITY.md](SECURITY.md) says how to
+report a security problem privately. The setup program shows both under its window.
+
 ## License
 
+Colony Nexus is source-available, not open source. You may run the official
+release and read the source for personal, non-commercial study; modifying,
+forking or redistributing it needs written permission. Extensions that use the
+public SDK are allowed under any licence (LICENSE section 7). Official container
+images may be copied, unmodified, into a registry or cache you run privately to
+host servers for yourself, your household or your own organisation (section 8).
 See [LICENSE](LICENSE).
+
+Developed by KNAPPE0 & Esa — World Splice Studios.

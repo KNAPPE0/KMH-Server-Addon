@@ -1,4 +1,5 @@
 using KMHServerAddon.Persistence;
+using KMHServerAddon.Util;
 
 namespace KMHServerAddon.Features.Sites
 {
@@ -32,11 +33,7 @@ namespace KMHServerAddon.Features.Sites
             return cfg;
         }
 
-        public static void EnsureGenerated()
-        {
-            if (!System.IO.File.Exists(KmhDataPaths.SitesConfigFile))
-                JsonFileStore.Save(KmhDataPaths.SitesConfigFile, new SitesConfig());
-        }
+        public static void EnsureGenerated() => JsonFileStore.SaveIfMissing(KmhDataPaths.SitesConfigFile, () => new SitesConfig());
 
         public static void Reload() => _current = LoadOrDefault();
 
@@ -56,8 +53,6 @@ namespace KMHServerAddon.Features.Sites
             Workers.Clamp();
             if (OutpostClaimWindowMinutes < 0) OutpostClaimWindowMinutes = 0;
         }
-
-        internal static int ClampInt(int v, int lo, int hi) => v < lo ? lo : (v > hi ? hi : v);
     }
 
     internal sealed class SiteLimits
@@ -79,8 +74,8 @@ namespace KMHServerAddon.Features.Sites
             if (PerGuild < 0) PerGuild = 0;
             if (ServerWide < 0) ServerWide = 0;
             if (WorkerSitesPerPlayer < 0) WorkerSitesPerPlayer = 0;
-            WorkersPerPlayerPerSite = SitesConfig.ClampInt(WorkersPerPlayerPerSite, 0, 50);
-            BuildCooldownMinutes    = SitesConfig.ClampInt(BuildCooldownMinutes, 0, 1440);
+            WorkersPerPlayerPerSite = KmhSafe.Clamp(WorkersPerPlayerPerSite, 0, 50);
+            BuildCooldownMinutes    = KmhSafe.Clamp(BuildCooldownMinutes, 0, 1440);
         }
     }
 
@@ -99,10 +94,8 @@ namespace KMHServerAddon.Features.Sites
 
         internal void Clamp()
         {
-            if (PriceMultiplier < 0.1) PriceMultiplier = 0.1;
-            if (PriceMultiplier > 100) PriceMultiplier = 100;
-            if (MinPerUnit < 0) MinPerUnit = 0;
-            if (MinPerUnit > 100000) MinPerUnit = 100000;
+            PriceMultiplier = KmhSafe.Clamp(PriceMultiplier, 0.1, 100);
+            MinPerUnit      = KmhSafe.Clamp(MinPerUnit, 0, 100000);
             if (BuildingSilver < 0) BuildingSilver = 0;
             if (RepairPerPoint < 0) RepairPerPoint = 0;
         }
@@ -167,17 +160,16 @@ namespace KMHServerAddon.Features.Sites
 
         internal void Clamp()
         {
-            if (CycleMinutesPerRewardUnit < 0) CycleMinutesPerRewardUnit = 0;
-            if (CycleMinutesPerRewardUnit > 240) CycleMinutesPerRewardUnit = 240;
-            CustomMaxRewardAmount = SitesConfig.ClampInt(CustomMaxRewardAmount, 1, 10000);
+            CycleMinutesPerRewardUnit = KmhSafe.Clamp(CycleMinutesPerRewardUnit, 0, 240);
+            CustomMaxRewardAmount = KmhSafe.Clamp(CustomMaxRewardAmount, 1, 10000);
             ExtraSimpleResourceDefs = ExtraSimpleResourceDefs ?? System.Array.Empty<string>();
             FamilyOverrides         = FamilyOverrides         ?? System.Array.Empty<string>();
             _overrideMap = null;   // a reloaded config must not keep the previous file's overrides
             string uf = (UnknownFamily ?? "").Trim().ToLowerInvariant();
             UnknownFamily = SiteOutputFamilies.IsKnown(uf) ? uf : "";
 
-            DefaultUnknownTier = SitesConfig.ClampInt(DefaultUnknownTier, 1, 4);
-            MaxAllowedTier     = SitesConfig.ClampInt(MaxAllowedTier, 1, 4);
+            DefaultUnknownTier = KmhSafe.Clamp(DefaultUnknownTier, 1, 4);
+            MaxAllowedTier     = KmhSafe.Clamp(MaxAllowedTier, 1, 4);
             string m = (RewardDistributionMode ?? "").Trim();
             RewardDistributionMode =
                   string.Equals(m, "OwnerOnly", System.StringComparison.OrdinalIgnoreCase)     ? "OwnerOnly"
@@ -192,10 +184,11 @@ namespace KMHServerAddon.Features.Sites
                     Tiers[i] = i < tierDefaults.Length ? tierDefaults[i] : new SiteOutputTier();
                 SiteOutputTier t = Tiers[i];
                 if (t.MaxAmount < 1) t.MaxAmount = 1;
-                if (t.CostMultiplier < 0.01) t.CostMultiplier = 0.01;
-                if (t.CycleMultiplier < 0.01) t.CycleMultiplier = 0.01;
-                if (t.MaxSpeedMultiplier < 1.0) t.MaxSpeedMultiplier = 1.0;
-                if (t.MaxOutputMultiplier < 1.0) t.MaxOutputMultiplier = 1.0;
+                // NaN goes to the floor: "x < floor" is false for NaN, and a NaN multiplier priced or stalled every site.
+                t.CostMultiplier      = KmhSafe.Clamp(t.CostMultiplier, 0.01, double.MaxValue);
+                t.CycleMultiplier     = KmhSafe.Clamp(t.CycleMultiplier, 0.01, double.MaxValue);
+                t.MaxSpeedMultiplier  = KmhSafe.Clamp(t.MaxSpeedMultiplier, 1.0, double.MaxValue);
+                t.MaxOutputMultiplier = KmhSafe.Clamp(t.MaxOutputMultiplier, 1.0, double.MaxValue);
                 t.AllowedDefNames ??= System.Array.Empty<string>();
                 t.BlockedDefNames ??= System.Array.Empty<string>();
                 t.AllowedKeywords ??= System.Array.Empty<string>();
@@ -216,8 +209,7 @@ namespace KMHServerAddon.Features.Sites
 
         internal void Clamp()
         {
-            if (XpMultiplier < 0) XpMultiplier = 0;
-            if (XpMultiplier > 100) XpMultiplier = 100;
+            XpMultiplier = KmhSafe.Clamp(XpMultiplier, 0, 100);
         }
     }
 

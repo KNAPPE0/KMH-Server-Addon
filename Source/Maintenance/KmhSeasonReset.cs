@@ -1,7 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
 using KMHServerAddon.Diagnostics;
-using KMHServerAddon.SubProtocol;
 
 namespace KMHServerAddon.Maintenance
 {
@@ -13,6 +12,8 @@ namespace KMHServerAddon.Maintenance
         [Newtonsoft.Json.JsonProperty("started")]           public string StartedUtc       { get; set; } = "";
         [Newtonsoft.Json.JsonProperty("generation_bumped")] public bool   GenerationBumped { get; set; }
         [Newtonsoft.Json.JsonProperty("season_rolled")]     public bool   SeasonRolled     { get; set; }
+        // Saved before rolling, so a roll that landed without its journal update is not repeated; 0 in older journals.
+        [Newtonsoft.Json.JsonProperty("rolling_season")]    public int    RollingSeason    { get; set; }
         [Newtonsoft.Json.JsonProperty("rolled_season")]     public int    RolledSeason     { get; set; }
         [Newtonsoft.Json.JsonProperty("record_count")]      public int    RecordCount      { get; set; }
         [Newtonsoft.Json.JsonProperty("completed")]         public bool   Completed        { get; set; }
@@ -110,6 +111,8 @@ namespace KMHServerAddon.Maintenance
             finally { System.Threading.Interlocked.Exchange(ref _running, 0); }
         }
 
+        internal static bool Running => System.Threading.Volatile.Read(ref _running) == 1;
+
         public static bool Run(string actorName, out string summary)
         {
             summary = "";
@@ -175,7 +178,15 @@ namespace KMHServerAddon.Maintenance
             // Roll before wiping the stats it reads; recorded, since rolling twice archives an empty season over the real one.
             if (!j.SeasonRolled)
             {
-                (int rolled, int records) = RollForTest != null ? RollForTest() : Features.Seasons.SeasonStore.RollSeason();
+                if (j.RollingSeason <= 0)
+                {
+                    j.RollingSeason = Features.Seasons.SeasonStore.CurrentSeason;
+                    if (!SaveJournal(j)) { summary = "stopped - the journal could not be updated; the economy stays paused and the reset is retried"; return false; }
+                }
+                bool rollSaved = true;
+                (int rolled, int records) = RollForTest != null ? RollForTest() : Features.Seasons.SeasonStore.RollSeasonOnce(j.RollingSeason, out rollSaved);
+                // The clearers wipe what the archive was read from, so an unsaved archive stops the reset here.
+                if (!rollSaved) { summary = "stopped - Seasons.json could not be written; the economy stays paused and the reset is retried"; return false; }
                 j.SeasonRolled = true; j.RolledSeason = rolled; j.RecordCount = records;
                 if (!SaveJournal(j)) { summary = "stopped - the journal could not be updated; the economy stays paused and the reset is retried"; return false; }
             }
@@ -206,7 +217,7 @@ namespace KMHServerAddon.Maintenance
                 return false;
             }
             DeleteJournal();
-            Rebroadcast();
+            KmhRepush.All();
 
             int newSeason = Features.Seasons.SeasonStore.CurrentSeason;
             summary = $"Season {j.RolledSeason} archived ({j.RecordCount} record(s)); economy wiped ({vaults} vault(s) + " +
@@ -238,34 +249,5 @@ namespace KMHServerAddon.Maintenance
             yield return Features.PlayerStats.PlayerStatsStore.ClearForNewSeason;
         }
 
-        // A stale client view is cosmetic, so one failing broadcast never aborts the reset.
-        private static void Rebroadcast()
-        {
-            Safe(() => Features.Marketplace.MarketplaceHandler.BroadcastSnapshot());
-            Safe(() => Features.Quests.QuestHandler.BroadcastSnapshot());
-            Safe(() => Features.Auctions.AuctionHandler.BroadcastSnapshot());
-            Safe(() => Features.WantBoard.WantHandler.BroadcastSnapshot());
-            Safe(() => Features.Sites.SiteHandler.BroadcastSnapshot());
-            Safe(() => Features.Roadworks.RoadworksHandler.BroadcastSnapshot());
-            Safe(() => Features.Reputation.ReputationHandler.BroadcastSnapshot());
-            Safe(() => Features.World.WorldHandler.BroadcastSnapshot());
-            Safe(() => Features.PlayerStats.PlayerStatsHandler.BroadcastSnapshot());
-            Safe(() => Features.Seasons.SeasonHandler.Broadcast());
-            Safe(() =>
-            {
-                foreach (ServerClient c in Network.ServerClients.Keys)
-                {
-                    if (c?.IsVerified != true) continue;
-                    string u = c.GetData<UserFile>()?.Username;
-                    if (string.IsNullOrEmpty(u)) continue;
-                    KmhRouter.SendTo(c, KmhProtocol.Kind.TreasurySnapshot, Features.Treasury.TreasuryStore.GetSnapshotFor(u));
-                }
-            });
-        }
-
-        private static void Safe(Action a)
-        {
-            try { a(); } catch (Exception ex) { ServerLog.Warn($"Season reset rebroadcast step failed: {ex.Message}"); }
-        }
     }
 }

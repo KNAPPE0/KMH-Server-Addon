@@ -10,16 +10,17 @@ namespace KMHServerAddon.Maintenance
     {
         public static bool Run(Action<string> log, out string summary)
         {
-            int pass = 0, fail = 0;
+            int pass = 0;
+            var failed = new List<string>();
             void Check(string name, Func<(bool ok, string detail)> probe)
             {
                 try
                 {
                     (bool ok, string detail) = probe();
                     if (ok) { pass++; log?.Invoke($"    PASS  {name}{(string.IsNullOrEmpty(detail) ? "" : " - " + detail)}"); }
-                    else    { fail++; log?.Invoke($"    FAIL  {name}{(string.IsNullOrEmpty(detail) ? "" : " - " + detail)}"); }
+                    else    { failed.Add(name); log?.Invoke($"    FAIL  {name}{(string.IsNullOrEmpty(detail) ? "" : " - " + detail)}"); }
                 }
-                catch (Exception ex) { fail++; log?.Invoke($"    FAIL  {name} - threw: {ex.Message}"); }
+                catch (Exception ex) { failed.Add(name); log?.Invoke($"    FAIL  {name} - threw: {ex.Message}"); }
             }
 
             string root = Path.Combine(Path.GetTempPath(), "kmh-discovery-" + Guid.NewGuid().ToString("N").Substring(0, 8));
@@ -261,8 +262,9 @@ namespace KMHServerAddon.Maintenance
                 try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
             }
 
-            summary = $"{pass} passed, {fail} failed";
-            return fail == 0;
+            // The summary is often all a caller shows, so it names what failed.
+            summary = failed.Count == 0 ? $"{pass} passed, 0 failed" : $"{pass} passed, {failed.Count} failed: {string.Join("; ", failed)}";
+            return failed.Count == 0;
         }
 
         private static void WriteRuntimeConfig(string path, int majorVersion)

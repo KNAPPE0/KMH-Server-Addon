@@ -117,6 +117,19 @@ namespace KMHServerAddon.Features.Global
             return true;
         }
 
-        internal static void ResetForTest() { lock (_lock) _file = new DirectoryKeyFile(); }
+        private static readonly System.Collections.Generic.HashSet<string> _foreign = new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
+
+        // A rotation is never adopted silently, but the owner hears of it once instead of every join failing at Verbose.
+        internal static bool NoteForeignKey(string fingerprint)
+        {
+            lock (_lock) if (string.IsNullOrEmpty(fingerprint) || _foreign.Count >= 16 || !_foreign.Add(fingerprint)) return false;
+            ServerLog.Warn($"Global: a join ticket was signed with directory key {KmhGlobalSigning.ShortFingerprint(fingerprint)}, "
+                         + $"but this server pins {KmhGlobalSigning.ShortFingerprint(Fingerprint)}, so players holding such tickets "
+                         + "cannot join. If Colony Nexus Global rotated its key, an owner clears "
+                         + $"{System.IO.Path.GetFileName(KmhDataPaths.DirectoryKeyFile)} and restarts.");
+            return true;
+        }
+
+        internal static void ResetForTest() { lock (_lock) { _file = new DirectoryKeyFile(); _foreign.Clear(); } }
     }
 }

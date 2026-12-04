@@ -6,10 +6,10 @@ namespace KMHServerAddon.Features.Frontier
     internal static class FrontierOperations
     {
         public static string NormalizeType(string t)
-            => Sites.KmhVocabulary.Canonical(t, ServerQuestDto.AllOperationTypes, ServerQuestDto.OpNone);
+            => Util.KmhVocabulary.Canonical(t, ServerQuestDto.AllOperationTypes, ServerQuestDto.OpNone);
 
         public static string NormalizeConsequence(string c)
-            => Sites.KmhVocabulary.Canonical(c, ServerQuestDto.AllConsequences, ServerQuestDto.ConsequenceNone);
+            => Util.KmhVocabulary.Canonical(c, ServerQuestDto.AllConsequences, ServerQuestDto.ConsequenceNone);
 
         // Assault is absent on purpose: it has no resolution mechanic, so generating it would advertise nothing.
         public static readonly string[] Generatable = { ServerQuestDto.OpReclaim };
@@ -70,8 +70,6 @@ namespace KMHServerAddon.Features.Frontier
         public const string PhaseResolving          = "resolving";
         public const string PhaseConsequenceApplied = "consequence_applied";
         public const string PhaseResolved           = "resolved";
-
-        public static readonly string[] AllPhases = { PhaseResolving, PhaseConsequenceApplied, PhaseResolved };
 
         // Strictly forward, because going back would re-apply a consequence or re-pay a reward.
         public static bool CanAdvance(string from, string to)

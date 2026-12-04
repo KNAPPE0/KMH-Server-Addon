@@ -63,14 +63,20 @@ namespace ServerRules
             return KmhHookVerdict.Allow;
         }
 
+        // Events arrive on several threads, so the count and its save share one lock.
+        private readonly object _gate = new object();
+
         private void OnMarketplaceBuy(MarketplaceBuyEvent e)
         {
             if (e == null || string.IsNullOrEmpty(e.BuyerUsername)) return;
-            _stats.PurchasesByPlayer.TryGetValue(e.BuyerUsername, out int n);
-            _stats.PurchasesByPlayer[e.BuyerUsername] = n + 1;
-            _storage.Save("stats.json", _stats);
+            lock (_gate)
+            {
+                _stats.PurchasesByPlayer.TryGetValue(e.BuyerUsername, out int n);
+                _stats.PurchasesByPlayer[e.BuyerUsername] = n + 1;
+                _storage.Save("stats.json", _stats);
+            }
         }
 
-        public void Shutdown() => _storage?.Save("stats.json", _stats);
+        public void Shutdown() { lock (_gate) _storage?.Save("stats.json", _stats); }
     }
 }

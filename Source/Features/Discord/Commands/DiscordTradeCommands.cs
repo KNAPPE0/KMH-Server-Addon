@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using Kmh.Discord.Wire;
@@ -36,7 +36,8 @@ namespace KMHServerAddon.Features.Discord
 
         private static async Task HandleBuy(KmhDiscordMessage raw, string[] parts)
         {
-            string caller = RequireLinkedAsync(raw, out string error);
+            await DiscordIdentity.ConfirmForEconomyAsync(raw?.Author?.Id ?? 0).ConfigureAwait(false);
+            string caller = DiscordCommandUtil.ActiveLinkedUser(raw, DiscordIdentity.Economy, "to use trade commands", out string error);
             if (caller == null)
             {
                 await raw.Channel.SendMessageAsync(error).ConfigureAwait(false);
@@ -52,81 +53,14 @@ namespace KMHServerAddon.Features.Discord
             if (parts.Length >= 3 && int.TryParse(parts[2], out int q) && q > 0) qty = q;
             if (qty > MaxBuyQty) qty = MaxBuyQty;
 
-            // Caller-scoped, so a listing they cannot see reads as "not found" rather than leaking its existence.
-            MarketplaceSnapshot snap = MarketplaceStore.BuildSnapshot(caller);
-            MarketplaceListing listing = null;
-            if (snap?.Listings != null)
+            MarketplaceListing listing = Visible(caller, listingId);
+            string refusal = WhyNotBuy(caller, listingId, listing, qty);
+            if (refusal != null)
             {
-                foreach (MarketplaceListing l in snap.Listings)
-                {
-                    if (l.Id == listingId) { listing = l; break; }
-                }
-            }
-            if (listing == null)
-            {
-                await raw.Channel.SendMessageAsync($"Listing #{listingId} not found (or you can't see it).")
-                    .ConfigureAwait(false);
+                await raw.Channel.SendMessageAsync(refusal).ConfigureAwait(false);
                 return;
             }
-            if (string.Equals(listing.SellerUsername, caller, StringComparison.OrdinalIgnoreCase))
-            {
-                await raw.Channel.SendMessageAsync("You can't buy your own listing.")
-                    .ConfigureAwait(false);
-                return;
-            }
-
-            // Mirrors Store.Buy's own clamp to RemainingQty, or the receipt would promise more than was bought.
-            int    boughtQty = Math.Min(qty, listing.RemainingQty);
-            long   expected  = (long)listing.UnitPriceSilver * boughtQty;
-            string label     = ItemLabelCache.LabelFor(listing.ItemDefName, listing.StuffDefName, listing.QualityIndex);
-            if (expected > int.MaxValue || expected < 0)
-            {
-                await raw.Channel.SendMessageAsync(
-                    "Purchase value too large - try a smaller quantity.")
-                    .ConfigureAwait(false);
-                return;
-            }
-
-            try
-            {
-                // Counted for the purchase, so a reset or backup that closes the gate waits for it or refuses it.
-                bool bought;
-                string sellerUsername = null, blocked;
-                int paidSilver = 0;
-                using (Maintenance.KmhValueOps.Scope op = Maintenance.KmhValueOps.BeginFeature(Maintenance.KmhIngress.Discord, "marketplace", out blocked))
-                    bought = op != null && MarketplaceStore.Buy(caller, listingId, qty, out sellerUsername, out boughtQty, out paidSilver);
-                if (blocked != null)
-                {
-                    await raw.Channel.SendMessageAsync(blocked).ConfigureAwait(false);
-                    return;
-                }
-                if (!bought)
-                {
-                    await raw.Channel.SendMessageAsync(
-                        "Buy failed - insufficient silver in your treasury, listing already sold, " +
-                        "or another concurrent transaction beat you to it.")
-                        .ConfigureAwait(false);
-                    return;
-                }
-
-                MarketplaceHandler.BroadcastSnapshot();
-                MarketplaceHandler.PushTreasuryTo(caller);
-                MarketplaceHandler.PushTreasuryTo(sellerUsername);
-
-                KmhEmbedSpec eb = new KmhEmbedSpecBuilder()
-                    .WithTitle("Purchase complete")
-                    .WithDescription(
-                        $"Bought **{boughtQty}× {DiscordText.Escape(label)}** for `{paidSilver}s`.\n" +
-                        "Items delivered to your treasury.")
-                    .AddField("Listing", $"#{listingId}", inline: true)
-                    .AddField("Seller",  DiscordText.SafeName(sellerUsername),  inline: true)
-                    .WithColor(0x8CDC8C)
-                    .WithCurrentTimestamp()
-                    .Build();
-                await raw.Channel.SendMessageAsync(embed: eb).ConfigureAwait(false);
-                ServerLog.Info(
-                    $"Discord: {caller} bought x{boughtQty} of listing #{listingId} from {sellerUsername} for {expected}s");
-            }
+            try { await raw.Channel.SendMessageAsync(Purchase(caller, listing, qty, "!kmh-buy")).ConfigureAwait(false); }
             catch (Exception ex)
             {
                 ServerLog.Error("Discord: !kmh-buy threw", ex);
@@ -135,9 +69,41 @@ namespace KMHServerAddon.Features.Discord
             }
         }
 
+        // Shared by !kmh-buy and the buy button. Caller-scoped, so a listing they cannot see reads as "not found".
+        internal static MarketplaceListing Visible(string caller, long listingId)
+            => MarketplaceStore.BuildSnapshot(caller)?.Listings?.Find(l => l.Id == listingId);
+
+        internal static string WhyNotBuy(string caller, long listingId, MarketplaceListing listing, int qty)
+            => listing == null ? $"Listing #{listingId} not found (or you can't see it)."
+             : string.Equals(listing.SellerUsername, caller, StringComparison.OrdinalIgnoreCase) ? "You can't buy your own listing."
+             // Clamped to RemainingQty as Store.Buy clamps, so this refuses exactly what the purchase could not carry.
+             : (long)listing.UnitPriceSilver * Math.Min(qty, listing.RemainingQty) > int.MaxValue ? "Purchase value too large - try a smaller quantity."
+             : null;
+
+        // Counted for the purchase, so a reset or backup that closes the gate waits for it or refuses it. Returns the reply.
+        internal static string Purchase(string caller, MarketplaceListing listing, int qty, string via)
+        {
+            bool bought;
+            string seller = null, blocked;
+            int boughtQty = 0, paid = 0;
+            using (Maintenance.KmhValueOps.Scope purchase = Maintenance.KmhValueOps.BeginFeature(Maintenance.KmhIngress.Discord, "marketplace", out blocked))
+                bought = purchase != null && MarketplaceStore.Buy(caller, listing.Id, qty, out seller, out boughtQty, out paid);
+            if (blocked != null) return blocked;
+            if (!bought)
+                return "Buy failed - insufficient silver in your treasury, listing already sold, or another concurrent transaction beat you to it.";
+
+            MarketplaceHandler.PushTreasuryTo(caller);
+            MarketplaceHandler.AfterSale(caller, seller);
+            ServerLog.Info($"Discord: {caller} bought x{boughtQty} of listing #{listing.Id} from {seller} for {paid}s via {via}");
+            string label = ItemLabelCache.LabelFor(listing.ItemDefName, listing.StuffDefName, listing.QualityIndex);
+            return $"Bought **{boughtQty}× {DiscordText.Escape(label)}** (listing #{listing.Id}, from {DiscordText.SafeName(seller)}) "
+                 + $"for `{paid}s`. Items delivered to your treasury.";
+        }
+
         private static async Task HandleCancel(KmhDiscordMessage raw, string[] parts)
         {
-            string caller = RequireLinkedAsync(raw, out string error);
+            await DiscordIdentity.ConfirmForEconomyAsync(raw?.Author?.Id ?? 0).ConfigureAwait(false);
+            string caller = DiscordCommandUtil.ActiveLinkedUser(raw, DiscordIdentity.Economy, "to use trade commands", out string error);
             if (caller == null)
             {
                 await raw.Channel.SendMessageAsync(error).ConfigureAwait(false);
@@ -186,7 +152,8 @@ namespace KMHServerAddon.Features.Discord
 
         private static async Task HandleSell(KmhDiscordMessage raw, string[] parts)
         {
-            string caller = RequireLinkedAsync(raw, out string error);
+            await DiscordIdentity.ConfirmForEconomyAsync(raw?.Author?.Id ?? 0).ConfigureAwait(false);
+            string caller = DiscordCommandUtil.ActiveLinkedUser(raw, DiscordIdentity.Economy, "to use trade commands", out string error);
             if (caller == null)
             {
                 await raw.Channel.SendMessageAsync(error).ConfigureAwait(false);
@@ -206,10 +173,8 @@ namespace KMHServerAddon.Features.Discord
             }
 
             // qty and price are taken from the end, because the item name in between can be several words.
-            string[] tokens = ReparseQuoted(raw.Content?.Substring(_config_prefix_len(raw)) ?? "");
-            if (tokens.Length < 4
-             || !int.TryParse(tokens[tokens.Length - 2], out int qty)   || qty   <= 0
-             || !int.TryParse(tokens[tokens.Length - 1], out int price) || price <= 0)
+            if (!int.TryParse(parts[parts.Length - 2], out int qty)   || qty   <= 0
+             || !int.TryParse(parts[parts.Length - 1], out int price) || price <= 0)
             {
                 await raw.Channel.SendMessageAsync(
                     "Couldn't parse qty + price. Both must be positive whole numbers at the end of the line.")
@@ -217,7 +182,7 @@ namespace KMHServerAddon.Features.Discord
                 return;
             }
 
-            string itemRaw = DiscordCommandUtil.JoinWords(tokens, 1, tokens.Length - 2).Replace('_', ' ').Trim();
+            string itemRaw = DiscordCommandUtil.ItemWords(parts, 1, parts.Length - 2);
 
             int requestedQuality = 0;
             int lastSpace = itemRaw.LastIndexOf(' ');
@@ -276,8 +241,12 @@ namespace KMHServerAddon.Features.Discord
                 }
             }
 
-            if (qty   > MaxBuyQty)        qty   = MaxBuyQty;
-            if (price > 1_000_000)        price = 1_000_000;
+            // Refused, never quietly lowered: the seller would list fewer, or for less, than they asked. The store judges the price.
+            if (qty > MaxBuyQty)
+            {
+                await raw.Channel.SendMessageAsync($"You can list at most {MaxBuyQty} at once from Discord.").ConfigureAwait(false);
+                return;
+            }
             long expectedTotal = (long)qty * price;
             if (expectedTotal > int.MaxValue)
             {
@@ -291,10 +260,9 @@ namespace KMHServerAddon.Features.Discord
             {
                 // Counted for the post, so a reset or backup that closes the gate waits for it or refuses it.
                 long id;
-                string blocked;
+                string blocked, why = null;
                 using (Maintenance.KmhValueOps.Scope op = Maintenance.KmhValueOps.BeginFeature(Maintenance.KmhIngress.Discord, "marketplace", out blocked))
-                    id = op == null ? 0 : MarketplaceStore.Post(caller, defName, qty, price, "public", expiresInHours: 0,
-                                                                stuffDefName: sellStuff, qualityIndex: sellQuality);
+                    id = op == null ? 0 : MarketplaceStore.Post(caller, defName, qty, price, "public", 0, out why, sellStuff, sellQuality);
                 if (blocked != null)
                 {
                     await raw.Channel.SendMessageAsync(blocked).ConfigureAwait(false);
@@ -302,9 +270,9 @@ namespace KMHServerAddon.Features.Discord
                 }
                 if (id == 0)
                 {
-                    await raw.Channel.SendMessageAsync(
-                        $"Post failed - your treasury doesn't have **{qty}× {defName}** available, " +
-                        "or the defName is unknown.")
+                    await raw.Channel.SendMessageAsync(!string.IsNullOrEmpty(why)
+                        ? $"Post failed - {DiscordText.Escape(why)}"
+                        : $"Post failed - your treasury doesn't have **{qty}× {DiscordText.Escape(defName)}** available, or the defName is unknown.")
                         .ConfigureAwait(false);
                     return;
                 }
@@ -329,66 +297,6 @@ namespace KMHServerAddon.Features.Discord
                 await raw.Channel.SendMessageAsync("Post failed with an unexpected error - see server log.")
                     .ConfigureAwait(false);
             }
-        }
-
-        internal static string RequireLinkedAsync(KmhDiscordMessage raw, out string errorMessage)
-        {
-            errorMessage = null;
-            if (raw?.Author == null)
-            {
-                errorMessage = "Could not resolve your Discord identity.";
-                return null;
-            }
-            // Id only: display names are attacker-settable, so a fallback would let anyone drain another player's treasury.
-            string user = LinkedAccountsStore.FindUsernameByDiscordId(raw.Author.Id);
-            if (string.IsNullOrEmpty(user))
-            {
-                errorMessage =
-                    "Link your Discord first to use trade commands. " +
-                    "In-game: `/kmh link`, then on Discord: `!kmh-link <code>`. " +
-                    "(Linked long ago? Re-run `/kmh link` so your Discord id is on file.)";
-                return null;
-            }
-            if (Features.Moderation.BanGate.IsBannedAccount(user))
-            {
-                errorMessage = "Your Colony Nexus account is banned on this server.";
-                return null;
-            }
-            if (Features.Moderation.KmhEconomyGuard.IsFrozen(user))
-            {
-                errorMessage = Features.Moderation.KmhEconomyGuard.FrozenRefusal;
-                return null;
-            }
-            return user;
-        }
-
-        // Must match what DiscordBridge.OnMessage stripped, or re-parsing shifts every token.
-        private static int _config_prefix_len(KmhDiscordMessage raw)
-        {
-            string prefix = DiscordBridge.Config?.CommandPrefix ?? "!";
-            return Math.Min(prefix.Length, raw?.Content?.Length ?? 0);
-        }
-
-        // Quotes hold a multi-word item name together, which plain whitespace splitting would break apart.
-        private static string[] ReparseQuoted(string content)
-        {
-            List<string> tokens = new List<string>();
-            if (string.IsNullOrEmpty(content)) return tokens.ToArray();
-            System.Text.StringBuilder cur = new System.Text.StringBuilder();
-            bool inQuotes = false;
-            for (int i = 0; i < content.Length; i++)
-            {
-                char ch = content[i];
-                if (ch == '"') { inQuotes = !inQuotes; continue; }
-                if (!inQuotes && (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'))
-                {
-                    if (cur.Length > 0) { tokens.Add(cur.ToString()); cur.Clear(); }
-                    continue;
-                }
-                cur.Append(ch);
-            }
-            if (cur.Length > 0) tokens.Add(cur.ToString());
-            return tokens.ToArray();
         }
     }
 }

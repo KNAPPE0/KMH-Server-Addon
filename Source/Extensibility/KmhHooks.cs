@@ -46,8 +46,6 @@ namespace KMHServerAddon.Extensibility
         public (int marketplace, int auction, int want, int quest, int withdraw, int visibility) Counts()
             => (_marketplaceListing.Length, _auctionListing.Length, _want.Length, _questPost.Length,
                 _treasuryWithdraw.Length, _marketplaceVisibility.Length);
-        public int TotalRegistered => _marketplaceListing.Length + _auctionListing.Length + _want.Length
-                                      + _questPost.Length + _treasuryWithdraw.Length + _marketplaceVisibility.Length;
 
         public KmhHookVerdict CheckMarketplaceListing(KmhMarketplaceListingContext ctx)
             => Aggregate(_marketplaceListing, ctx, "MarketplaceListing", m => ServerLog.Warn(m));
@@ -92,24 +90,23 @@ namespace KMHServerAddon.Extensibility
             lock (_errLock) _errLog.Forget(name);
         }
 
-        private static void NoteHookError(string name, string message, Action<string> onError)
+        // Shared with event subscribers: one line a minute per key, carrying the suppressed count when logging resumes.
+        internal static void NoteExtensionError(string key, string line, Action<string> onError)
         {
             if (onError == null) return;
             int suppressed;
             lock (_errLock)
             {
-                if (!_errLog.Allow(name, DateTime.UtcNow.Ticks, HookErrorsPerWindow, HookErrorWindowSecs))
+                if (!_errLog.Allow(key, DateTime.UtcNow.Ticks, HookErrorsPerWindow, HookErrorWindowSecs))
                 {
-                    _errSuppressed.TryGetValue(name, out int n);
-                    _errSuppressed[name] = n + 1;
+                    _errSuppressed.TryGetValue(key, out int n);
+                    _errSuppressed[key] = n + 1;
                     return;
                 }
-                _errSuppressed.TryGetValue(name, out suppressed);
-                _errSuppressed.Remove(name);
+                _errSuppressed.TryGetValue(key, out suppressed);
+                _errSuppressed.Remove(key);
             }
-            onError(suppressed > 0
-                ? $"Extension hook '{name}' threw (treated as allow): {message} [+{suppressed} more in the last {HookErrorWindowSecs}s]"
-                : $"Extension hook '{name}' threw (treated as allow): {message}");
+            onError(suppressed > 0 ? $"{line} [+{suppressed} more in the last {HookErrorWindowSecs}s]" : line);
         }
 
         // A throwing hook counts as Allow, so a broken extension cannot block every action on the server.
@@ -120,7 +117,7 @@ namespace KMHServerAddon.Extensibility
             {
                 KmhHookVerdict v;
                 try { v = h(ctx); }
-                catch (Exception ex) { NoteHookError(name, ex.Message, onError); continue; }
+                catch (Exception ex) { NoteExtensionError(name, $"Extension hook '{name}' threw (treated as allow): {ex.Message}", onError); continue; }
                 if (v.Denied) return v;
             }
             return KmhHookVerdict.Allow;

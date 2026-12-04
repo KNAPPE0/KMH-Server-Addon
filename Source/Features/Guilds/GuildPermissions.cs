@@ -12,6 +12,7 @@ namespace KMHServerAddon.Features.Guilds
         BuyPerk,
         SetOpenJoin,
         SetRelationship,
+        SetHall,
         ManageSites,
         TransferOwner,
         Disband,
@@ -44,7 +45,8 @@ namespace KMHServerAddon.Features.Guilds
                 case GuildCapability.SaveSettings:
                 case GuildCapability.BuyPerk:
                 case GuildCapability.SetOpenJoin:
-                case GuildCapability.SetRelationship: return GuildMemberDto.RankAdmin;
+                case GuildCapability.SetRelationship:
+                case GuildCapability.SetHall:         return GuildMemberDto.RankAdmin;
                 case GuildCapability.TransferOwner:
                 case GuildCapability.Disband:         return GuildMemberDto.RankOwner;
                 default:                              return GuildMemberDto.RankOwner;

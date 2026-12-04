@@ -49,10 +49,7 @@ namespace KMHServerAddon.Features.Global.Federation
             if (!JsonFileStore.TryLoad(KmhDataPaths.FederationOutboxFile, out PersistedState s) || s == null) return;
             lock (_lock)
             {
-                s.Entries ??= new List<Entry>();
-                s.Leaves ??= new List<Leave>();
-                s.ActivityDays ??= new Dictionary<string, long>(StringComparer.Ordinal);
-                _state = s;
+                _state = KmhLoadRepair.Defaults(s);
             }
         }
 

@@ -16,6 +16,7 @@ namespace KMHServerAddon.Transactions
                 for (int i = 0; i < open; i++)     l.Add(new KmhTransaction { Id = $"open{i}", State = KmhTxState.Reserved });
                 return l;
             }
+            int PruneFinished(List<KmhTransaction> l, int cap) => KmhTxPrune.Remove(l, KmhTxPrune.SelectForPrune(l, cap));
 
             var replayIdx = new KmhTransactionIndex();
             long t0 = DateTime.UtcNow.Ticks;
@@ -38,7 +39,7 @@ namespace KMHServerAddon.Transactions
                    expiresEventually, $"{KmhTransactionIndex.KeyLifetime.TotalHours}h"));
 
             var over = Mix(10, 3);
-            int dropped = KmhTxPrune.PruneFinished(over, 4);
+            int dropped = PruneFinished(over, 4);
             int openLeft = 0; foreach (KmhTransaction t in over) if (!KmhTxPrune.IsFinished(t)) openLeft++;
             r.Add(("Tx retention: settled history is capped", dropped == 6 && over.Count == 7, $"dropped {dropped}, {over.Count} left"));
             r.Add(("Tx retention: unfinished transactions are NEVER dropped", openLeft == 3, $"{openLeft} of 3 open kept"));
@@ -47,11 +48,17 @@ namespace KMHServerAddon.Transactions
 
             var allOpen = Mix(0, 5);
             r.Add(("Tx retention: a list of only open work is untouched",
-                   KmhTxPrune.PruneFinished(allOpen, 0) == 0 && allOpen.Count == 5, ""));
+                   PruneFinished(allOpen, 0) == 0 && allOpen.Count == 5, ""));
             r.Add(("Tx retention: under the cap nothing is dropped",
-                   KmhTxPrune.PruneFinished(Mix(3, 1), 500) == 0, ""));
+                   PruneFinished(Mix(3, 1), 500) == 0, ""));
             r.Add(("Tx retention: null and negative caps are safe",
-                   KmhTxPrune.PruneFinished(null, 5) == 0 && KmhTxPrune.PruneFinished(Mix(2, 0), -1) == 2, ""));
+                   PruneFinished(null, 5) == 0 && PruneFinished(Mix(2, 0), -1) == 2, ""));
+            var picked = Mix(3, 0);
+            int removedPicked = KmhTxPrune.Remove(picked, new List<KmhTransaction> { picked[1], new KmhTransaction { Id = "stranger" } });
+            bool exactRows = removedPicked == 1 && picked.Count == 2
+                && picked.Exists(t => t.Id == "done0") && picked.Exists(t => t.Id == "done2");
+            r.Add(("Tx retention: removal drops exactly the rows whose keys were carried, never re-picks",
+                   exactRows, exactRows ? "" : $"removed {removedPicked}, left {string.Join(",", picked.ConvertAll(t => t.Id))}"));
             r.Add(("Tx retention: only terminal states count as finished",
                    KmhTxPrune.IsFinished(new KmhTransaction { State = KmhTxState.Confirmed })
                    && !KmhTxPrune.IsFinished(new KmhTransaction { State = KmhTxState.Failed })

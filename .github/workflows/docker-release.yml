@@ -1,0 +1,328 @@
+name: Release checks and Docker image
+
+# For a published release: checks the release's own files, installs and starts the server through the Linux setup
+# script and the Windows setup program, builds the Docker image from the checked Linux package and tests it, then
+# writes its SBOM and scans it. Only after all of that, and after a reviewer of the ghcr-release environment
+# approves, is the image pushed. Stable tags move only for a final (not pre-) release tagged on Production, and a
+# build already pushed is never replaced by a different one.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag, for example v1.4.0"
+        required: true
+      publish:
+        description: "Push the image to GitHub Packages once every check passes (still needs the ghcr-release approval)"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  IMAGE: ghcr.io/knappe0/kmh-server-addon
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  assets:
+    name: Release files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.files.outputs.version }}
+      build: ${{ steps.files.outputs.build }}
+      package: ${{ steps.files.outputs.package }}
+      package_sha256: ${{ steps.files.outputs.package_sha256 }}
+      created: ${{ steps.files.outputs.created }}
+      publishable: ${{ steps.policy.outputs.publishable }}
+      stable: ${{ steps.policy.outputs.stable }}
+      moving: ${{ steps.policy.outputs.moving }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download the release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::'$TAG' is not a release tag like v1.4.0 or v1.3.1.2."; exit 1; }
+          version="${TAG#v}"
+          gh release download "$TAG" -D dist -p SHA256SUMS -p colony-nexus-setup.sh -p Colony-Nexus-Server-Setup.exe \
+            -p "KMH-ColonyNexus-ServerAddon-v${version}-linux-x64-selfcontained.zip" -p "KMH-ColonyNexus-ServerAddon-v${version}-win-x64-selfcontained.zip"
+
+      - name: Check them
+        id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash docker/test/check-release.sh dist "${TAG#v}" | tee -a "$GITHUB_OUTPUT"
+          echo "created=$(gh release view "$TAG" --json publishedAt --jq .publishedAt)" >> "$GITHUB_OUTPUT"
+
+      - name: Decide which tags this release may move
+        id: policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.files.outputs.version }}
+        run: |
+          set -euo pipefail
+          pre="$(gh release view "$TAG" --json isPrerelease --jq .isPrerelease)"
+          git fetch --no-tags origin Production
+          on_production() { git merge-base --is-ancestor "$1" origin/Production; }
+          # Any other branch runs every check but pushes nothing.
+          publishable=false
+          on_production "$GITHUB_SHA" && publishable=true
+          stable=false
+          if [ "$publishable" = true ] && [ "$pre" = false ] && on_production "$(git rev-list -n1 "refs/tags/$TAG")"; then stable=true; fi
+          moving=""
+          if [ "$stable" = true ]; then
+            mapfile -t all < <(gh release list --exclude-drafts --exclude-pre-releases --limit 500 --json tagName --jq '.[].tagName' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$' | sed 's/^v//')
+            highest() { grep -E "^${1//./\\.}" | sort -V | tail -n1; }
+            IFS=. read -r a b c d <<<"$VERSION"
+            [ "$(printf '%s\n' "${all[@]}" | highest "")" = "$VERSION" ] && moving="latest"
+            [ "$(printf '%s\n' "${all[@]}" | highest "$a.$b.")" = "$VERSION" ] && moving="$moving $a.$b"
+            if [ -n "${d:-}" ] && [ "$(printf '%s\n' "${all[@]}" | grep -E "^${a}\.${b}\.${c}(\.|\$)" | sort -V | tail -n1)" = "$VERSION" ]; then
+              moving="$moving $a.$b.$c"
+            fi
+          fi
+          echo "publishable=$publishable" >> "$GITHUB_OUTPUT"
+          echo "stable=$stable" >> "$GITHUB_OUTPUT"
+          echo "moving=${moving# }" >> "$GITHUB_OUTPUT"
+          echo "Image recipe on Production: $publishable. Stable: $stable. Tags that would move: ${moving:-none}" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  linux-setup:
+    name: Linux guided setup
+    needs: assets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      PKG: ${{ needs.assets.outputs.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
+
+      - name: RimWorld Together server (checked against its pin)
+        run: |
+          set -euo pipefail
+          source docker/test/fixtures.env
+          curl -fL --retry 3 --proto '=https' -o "$RUNNER_TEMP/rwt.zip" \
+            "https://github.com/RimWorld-Together/Rimworld-Together/releases/download/${RWT_TAG}/Server-linux-x64.zip"
+          echo "$RWT_SHA256  $RUNNER_TEMP/rwt.zip" | sha256sum -c -
+
+      - name: Linux guided setup
+        run: bash docker/test/linux-setup.sh dist "$PKG" "$RUNNER_TEMP/rwt.zip" "$RUNNER_TEMP/linux"
+
+  windows-setup:
+    name: Windows setup program
+    needs: assets
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.assets.outputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
+
+      - name: RimWorld Together server (checked against its pin)
+        run: |
+          $f = Get-Content docker/test/fixtures.env | Where-Object { $_ -notmatch '^#' } | ConvertFrom-StringData
+          $tag = $f.RWT_TAG.Trim("'"); $sha = $f.RWT_WIN_SHA256.Trim("'")
+          Invoke-WebRequest "https://github.com/RimWorld-Together/Rimworld-Together/releases/download/$tag/Server-win-x64.zip" -OutFile "$env:RUNNER_TEMP\rwt-win.zip"
+          if ((Get-FileHash "$env:RUNNER_TEMP\rwt-win.zip").Hash -ne $sha) { throw "the RimWorld Together download does not match its pin" }
+
+      - name: Windows setup program
+        run: ./docker/test/windows-setup.ps1 -Dist dist -Version $env:VERSION -RwtZip "$env:RUNNER_TEMP\rwt-win.zip" -Work "$env:RUNNER_TEMP\win"
+
+  image:
+    name: Docker image
+    needs: assets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
+
+      - name: Test downloads (each checked against its pin)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source docker/test/fixtures.env
+          mkdir -p "$RUNNER_TEMP/fixtures"
+          cd "$RUNNER_TEMP/fixtures"
+          base=https://github.com/RimWorld-Together/Rimworld-Together/releases/download
+          curl -fL --retry 3 --proto '=https' -o rwt.zip "$base/${RWT_TAG}/Server-linux-x64.zip"
+          curl -fL --retry 3 --proto '=https' -o old-rwt.zip "$base/${OLD_RWT_TAG}/Server-linux-x64.zip"
+          gh release download "$OLD_TAG" -R "$GITHUB_REPOSITORY" -p "KMH-ColonyNexus-ServerAddon-${OLD_TAG}-linux-x64-selfcontained.zip" -O old.zip
+          printf '%s  %s\n' "$RWT_SHA256" rwt.zip "$OLD_RWT_SHA256" old-rwt.zip "$OLD_SHA256" old.zip | sha256sum -c -
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: colony-nexus:candidate
+          build-args: |
+            CN_VERSION=${{ needs.assets.outputs.version }}
+            CN_BUILD=${{ needs.assets.outputs.build }}
+            CN_REVISION=${{ github.sha }}
+            CN_CREATED=${{ needs.assets.outputs.created }}
+            CN_PACKAGE_SHA256=${{ needs.assets.outputs.package_sha256 }}
+
+      - name: Test the image
+        run: |
+          bash docker/test/run-tests.sh colony-nexus:candidate --rwt-zip "$RUNNER_TEMP/fixtures/rwt.zip" \
+            --old-package "$RUNNER_TEMP/fixtures/old.zip" --old-rwt-zip "$RUNNER_TEMP/fixtures/old-rwt.zip" | tee image-tests.txt
+          echo "Image: $(docker image inspect -f '{{.Size}}' colony-nexus:candidate) bytes; $(tail -n 1 image-tests.txt)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: colony-nexus:candidate
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: false
+
+      - name: Vulnerability scan (fails on a critical finding that has a fix)
+        id: scan
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: colony-nexus:candidate
+          fail-build: true
+          severity-cutoff: critical
+          only-fixed: true
+          output-format: json
+
+      - name: Save the tested image
+        if: always()
+        run: |
+          [ -f "${{ steps.scan.outputs.json }}" ] && cp "${{ steps.scan.outputs.json }}" vulnerabilities.json || true
+          docker save colony-nexus:candidate | gzip > image.tar.gz
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: image
+          path: |
+            image.tar.gz
+            sbom.spdx.json
+            vulnerabilities.json
+            image-tests.txt
+          retention-days: 14
+
+  publish:
+    name: Push to GitHub Packages
+    needs: [assets, linux-setup, windows-setup, image]
+    if: needs.assets.outputs.publishable == 'true' && (github.event_name == 'release' || inputs.publish)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: ghcr-release
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.assets.outputs.version }}
+      BUILD: ${{ needs.assets.outputs.build }}
+      PACKAGE_SHA256: ${{ needs.assets.outputs.package_sha256 }}
+      STABLE: ${{ needs.assets.outputs.stable }}
+      MOVING: ${{ needs.assets.outputs.moving }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The Docker guide is final
+        run: |
+          if grep -q '^> Status: draft' DOCKER.md; then echo "::error::DOCKER.md is still marked as a draft."; exit 1; fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+
+      - name: Load the tested image
+        run: |
+          set -euo pipefail
+          gunzip -c image.tar.gz | docker load
+          [ "$(docker run --rm --network none colony-nexus:candidate version)" = "$VERSION+$BUILD" ]
+          [ "$(docker image inspect -f '{{index .Config.Labels "games.knappe0.colonynexus.package-sha256"}}' colony-nexus:candidate)" = "$PACKAGE_SHA256" ]
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push
+        run: |
+          set -euo pipefail
+          # A tag that already exists may only be pushed again by a re-run: same release package, same recipe commit.
+          same_or_new() {
+            local labels
+            if ! labels="$(docker buildx imagetools inspect "$IMAGE:$1" --format '{{json .Image.Config.Labels}}' 2>"$RUNNER_TEMP/inspect.err")"; then
+              grep -qi "not found" "$RUNNER_TEMP/inspect.err" && return 0
+              cat "$RUNNER_TEMP/inspect.err" >&2
+              return 1
+            fi
+            [ "$(jq -r '."games.knappe0.colonynexus.package-sha256" // empty' <<<"$labels")" = "$PACKAGE_SHA256" ] \
+              && [ "$(jq -r '."org.opencontainers.image.revision" // empty' <<<"$labels")" = "$GITHUB_SHA" ]
+          }
+          push() { docker tag colony-nexus:candidate "$IMAGE:$1"; docker push "$IMAGE:$1"; echo "pushed $IMAGE:$1" >> "$GITHUB_STEP_SUMMARY"; }
+          exact="$VERSION-${BUILD//-/}"
+          same_or_new "$exact" || { echo "::error::$IMAGE:$exact already holds a different build. A fix gets a new version; tags are never reused."; exit 1; }
+          push "$exact"
+          if [ "$STABLE" != true ]; then
+            echo "Not a final release on Production: only $exact was pushed." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          same_or_new "$VERSION" || { echo "::error::$IMAGE:$VERSION already holds a different build."; exit 1; }
+          push "$VERSION"
+          for t in $MOVING; do push "$t"; done

@@ -62,6 +62,7 @@ namespace KMHServerAddon.Features.Global
             if (!reg.Ok) return Refused(reg, "registration refused");
 
             GlobalSetupState state = GlobalSetupState.Current_;
+            cfg = GlobalConfig.Current;
             cfg.RegisteredServerId = KmhServerIdentity.Id;
             cfg.SigningGeneration = (int?)reg.Body?["signing_generation"] ?? cfg.SigningGeneration;
             state.BackendRegistered = true;

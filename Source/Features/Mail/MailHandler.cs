@@ -34,17 +34,17 @@ namespace KMHServerAddon.Features.Mail
         {
             string from = client?.GetData<UserFile>()?.Username;
             if (string.IsNullOrEmpty(from)) return;
-            string to      = env?.GetString("to") ?? "";
+            // Unread mail is kept forever, so it only goes to a stored player name.
+            string to      = Features.PlayerStats.PlayerStatsStore.KnownName(env?.GetString("to"));
             string subject = env?.GetString("subject") ?? "";
             string body    = env?.GetString("body") ?? "";
             long   silver  = env?.GetInt("attach_silver", 0) ?? 0;
             Dictionary<string, int> items      = env?.GetIntMap("attach_items")       ?? new Dictionary<string, int>();
             Dictionary<string, int> payloadSel = env?.GetIntMap("attach_payload_sel") ?? new Dictionary<string, int>();
-            // Unread mail is kept for good, so mail to a name nobody plays under would only grow the store.
-            if (!RecipientKnown(to)) { KmhRouter.Notify(client, "negative", "Nobody by that name has played on this server."); return; }
+            if (to == null) { KmhRouter.Notify(client, "negative", "Nobody by that name has played on this server."); return; }
 
             var op = new Security.KmhOpClaim("mail.send", from, env);
-            if (!op.Begin()) { SendSnapshotToUsername(from); Push(client, from); return; }
+            if (!op.Begin()) { SendSnapshotToUsername(from); Treasury.TreasuryHandler.SendSnapshotTo(client); return; }
 
             long id = MailStore.Send(from, to, subject, body, silver, items, payloadSel,
                                      out string evictedSender, out MailStore.AttachTotals evicted, out string reason);
@@ -53,13 +53,13 @@ namespace KMHServerAddon.Features.Mail
             // A third party lost read mail to make room for this one, so they get the same refund notice as anyone else.
             if (evicted.Any) NotifyRefunded(evictedSender, to, evicted, "had a full inbox, so your mail was removed");
 
-            int units = 0; foreach (KeyValuePair<string, int> kv in items) units += kv.Value;
-            int gear  = 0; foreach (KeyValuePair<string, int> kv in payloadSel) gear += kv.Value;
-            bool hasAttach = silver > 0 || units > 0 || gear > 0;
-            string desc = Describe(silver, units, gear);
+            // What was escrowed, read back from the message: the request's own counts are the client's word.
+            MailStore.AttachTotals sent = MailStore.TotalsOf(id);
+            bool hasAttach = sent.Any;
+            string desc = Describe(sent.Silver, sent.ItemUnits, sent.GearCount);
 
             KmhRouter.Notify(client, "positive", hasAttach ? $"Mail sent to {to} with {desc} attached." : $"Mail sent to {to}.");
-            if (hasAttach) Push(client, from);   // goods escrowed out of the sender's treasury
+            if (hasAttach) Treasury.TreasuryHandler.SendSnapshotTo(client);   // goods escrowed out of the sender's treasury
 
             string note = NewMailNote(from, subject);
             if (hasAttach) note += $" ({desc} attached - open Mail to accept.)";
@@ -71,7 +71,7 @@ namespace KMHServerAddon.Features.Mail
             Extensibility.KmhEventBus.Instance.RaiseMailSent(new KMH.Sdk.Server.Events.MailSentEvent
             {
                 MailId = id, FromUsername = from, ToUsername = to,
-                AttachedSilver = silver, AttachedItems = units, AttachedGear = gear,
+                AttachedSilver = sent.Silver, AttachedItems = sent.ItemUnits, AttachedGear = sent.GearCount,
             });
         }
 
@@ -105,7 +105,7 @@ namespace KMHServerAddon.Features.Mail
 
             string desc = Describe(t.Silver, t.ItemUnits, t.GearCount);
             KmhRouter.Notify(client, "positive", $"Accepted {desc}.");
-            Push(client, user);
+            Treasury.TreasuryHandler.SendSnapshotTo(client);
             SendSnapshotToUsername(user);
             SendSnapshotToUsername(sender);   // the sender's escrowed-out total drops
             Features.Notifications.KmhNotify.ToUser(sender, "positive", "Mail accepted", $"{user} accepted the {desc} you mailed.");
@@ -131,7 +131,7 @@ namespace KMHServerAddon.Features.Mail
             { KmhRouter.Notify(client, "negative", reason ?? "Nothing to recall."); return; }
 
             KmhRouter.Notify(client, "positive", $"Recalled {Describe(t.Silver, t.ItemUnits, t.GearCount)} from your mail to {recipient}.");
-            Push(client, user);
+            Treasury.TreasuryHandler.SendSnapshotTo(client);
             SendSnapshotToUsername(user);
             SendSnapshotToUsername(recipient);   // their copy has to stop showing the attachment
         }
@@ -142,8 +142,6 @@ namespace KMHServerAddon.Features.Mail
             id = env?.GetInt("id", 0) ?? 0;
             return !string.IsNullOrEmpty(user) && id > 0;
         }
-
-        internal static bool RecipientKnown(string to) => Features.PlayerStats.PlayerStatsStore.HasPlayer((to ?? "").Trim());
 
         // The recipient's letter draws markup, so the sender's words are made inert and capped as quest titles are.
         internal static string NewMailNote(string from, string subject)
@@ -176,11 +174,8 @@ namespace KMHServerAddon.Features.Mail
                 KmhRouter.SendToUsername(username, KmhProtocol.Kind.MailSnapshot, BuildInboxPayload(username));
         }
 
-        private static void Push(ServerClient client, string user)
-            => KmhRouter.SendTo(client, KmhProtocol.Kind.TreasurySnapshot, Treasury.TreasuryStore.GetSnapshotFor(user));
-
         private static void PushUser(string user)
-            => KmhRouter.SendToUsername(user, KmhProtocol.Kind.TreasurySnapshot, Treasury.TreasuryStore.GetSnapshotFor(user));
+            => Treasury.TreasuryHandler.PushTo(user);
 
         private static object BuildInboxPayload(string user)
         {

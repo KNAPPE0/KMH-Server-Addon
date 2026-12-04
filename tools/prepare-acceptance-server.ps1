@@ -56,6 +56,13 @@ function Copy-KmhDependencies {
     if ($copied -gt 0) { Write-Host "[prepare] $copied KMH dependency file(s) copied" }
 }
 
+# A running server holds its files open, and a half-copied set boots as a version nobody built.
+function Stop-ServerIn([string]$Dir) {
+    Get-Process -Name KMHServerAddon -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -like (Join-Path $Dir '*') } |
+        ForEach-Object { Write-Host "[prepare] stopping running server (pid $($_.Id))"; Stop-Process -Id $_.Id -Force; Start-Sleep -Seconds 3 }
+}
+
 if ($UpdateKmhOnly) {
     if (-not (Test-Path $Destination)) { throw "-UpdateKmhOnly needs an existing folder: $Destination" }
     if (-not $KmhPublish) { $KmhPublish = Join-Path $repoRoot "Source\bin\publish\win-x64-selfcontained" }
@@ -63,10 +70,7 @@ if ($UpdateKmhOnly) {
         throw "KMH publish not found: $KmhPublish`n  Build it first: .\deploy.ps1 -Rid win-x64 -SelfContained -SkipPack"
     }
 
-    # A running server holds these open, and a half-copied set boots as a version nobody built.
-    Get-Process -Name KMHServerAddon -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -like (Join-Path $Destination '*') } |
-        ForEach-Object { Write-Host "[prepare] stopping running server (pid $($_.Id))"; Stop-Process -Id $_.Id -Force; Start-Sleep -Seconds 3 }
+    Stop-ServerIn $Destination
 
     foreach ($f in $kmhFiles) {
         $src = Join-Path $KmhPublish $f
@@ -90,22 +94,33 @@ if (-not $VerifyOnly -and -not $UpdateKmhOnly) {
     Write-Host "[prepare] Destination: $Destination"
 
     if (Test-Path $Destination) {
+        $dest = (Resolve-Path $Destination).Path.TrimEnd('\')
+        $src = (Resolve-Path $RwtServer).Path.TrimEnd('\')
+        if ($dest -eq $src -or $src.StartsWith($dest + '\') -or $dest.StartsWith($src + '\')) { throw "-Destination overlaps -RwtServer: $dest" }
+        # Only a folder this script built is replaced wholesale; anything else could be a real server.
+        if ((Get-ChildItem $dest -Force | Select-Object -First 1) -and -not (Test-Path (Join-Path $dest "KMHServerAddon.exe"))) {
+            throw "-Destination is not empty and holds no KMH server - refusing to delete it: $dest"
+        }
+        Stop-ServerIn $dest
         # KMH-Data carries the ServerId and the signing key; re-preparing must not silently mint a new identity.
-        $data = Join-Path $Destination "KMH-Data"
+        $data = Join-Path $dest "KMH-Data"
         $stash = $null
         if ($KeepKmhData -and (Test-Path $data)) {
             $stash = Join-Path ([System.IO.Path]::GetTempPath()) ("kmh-data-" + [guid]::NewGuid().ToString("N"))
             Move-Item $data $stash
-            Note "KMH-Data preserved (ServerId and signing key kept)"
+            Note $(if ($KeepInheritedIdentity) { "KMH-Data preserved (ServerId and signing key kept)" } else { "KMH-Data preserved; its identity and Discord token are cleared below" })
         }
-        Remove-Item $Destination -Recurse -Force
-        New-Item -ItemType Directory -Path $Destination | Out-Null
-        if ($stash) { Move-Item $stash (Join-Path $Destination "KMH-Data") }
+        try {
+            Remove-Item $dest -Recurse -Force
+            New-Item -ItemType Directory -Path $dest | Out-Null
+        } finally {
+            if ($stash) { New-Item -ItemType Directory -Force -Path $dest | Out-Null; Move-Item $stash (Join-Path $dest "KMH-Data") }
+        }
     } else {
         New-Item -ItemType Directory -Path $Destination -Force | Out-Null
     }
 
-    Copy-Item (Join-Path $RwtServer "*") $Destination -Recurse -Force -Exclude @("KMH-Data", "Logs")
+    Copy-Item (Join-Path $RwtServer "*") $Destination -Recurse -Force -Exclude @("KMH-Data", "KMH-Data-Backups", "Logs")
 
     # Only KMH's own files, so RWT's assemblies stay exactly as they shipped.
     foreach ($f in $kmhFiles) {
@@ -119,19 +134,9 @@ if (-not $VerifyOnly -and -not $UpdateKmhOnly) {
         Copy-Item $kmhNewtonsoft $Destination
         Note "this RWT ships no Newtonsoft.Json; KMH's own copy was added"
     }
-    # Per FILE, not per folder: the addon creates KMH-Data\Icons itself, so a folder check would skip the icons.
     $kmhData = Join-Path $KmhPublish "KMH-Data"
     if (Test-Path $kmhData) {
-        $srcIcons = Join-Path $kmhData "Icons"
-        $dstIcons = Join-Path $Destination "KMH-Data\Icons"
-        if (Test-Path $srcIcons) {
-            New-Item -ItemType Directory -Path $dstIcons -Force | Out-Null
-            foreach ($icon in Get-ChildItem $srcIcons -File) {
-                $dst = Join-Path $dstIcons $icon.Name
-                if (-not (Test-Path $dst)) { Copy-Item $icon.FullName $dst -Force }
-            }
-        }
-        foreach ($sub in Get-ChildItem $kmhData -Directory | Where-Object { $_.Name -ne "Icons" }) {
+        foreach ($sub in Get-ChildItem $kmhData -Directory) {
             if (-not (Test-Path (Join-Path $Destination "KMH-Data\$($sub.Name)"))) {
                 Copy-Item $sub.FullName (Join-Path $Destination "KMH-Data") -Recurse -Force
             }
@@ -140,7 +145,7 @@ if (-not $VerifyOnly -and -not $UpdateKmhOnly) {
 
     # A folder built on someone else's KMH-Data would heartbeat as that server and log into its Discord bot.
     if ($KeepKmhData -and -not $KeepInheritedIdentity) {
-        & (Join-Path $PSScriptRoot "Sanitize-KmhClone.ps1") -Path $Destination -KeepPlayerData
+        & (Join-Path $PSScriptRoot "Sanitize-KmhClone.ps1") -Path $Destination -KeepPlayerData -Force
     }
 }
 
@@ -179,7 +184,7 @@ if (-not (Test-Path $newtonsoft)) {
 $deps = Join-Path $Destination "KMHServerAddon.deps.json"
 if (Test-Path $deps) {
     $missing = @()
-    foreach ($m in [regex]::Matches((Get-Content $deps -Raw), '"([A-Za-z0-9_.]+\.dll)"\s*:\s*\{')) {
+    foreach ($m in [regex]::Matches((Get-Content $deps -Raw), '"(?:[^"/]*/)*([A-Za-z0-9_.\-]+\.dll)"\s*:\s*\{')) {
         $name = $m.Groups[1].Value
         if ($name -eq "KMHServerAddon.dll") { continue }
         if (-not (Test-Path (Join-Path $Destination $name))) { $missing += $name }

@@ -20,16 +20,87 @@ namespace KMHServerAddon.Features.ItemLabels
         // Never changed by a client push, which is what makes a poisoned first-seen value fixable.
         private static HashSet<string> _ownerPinned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+        // First figure a client vouched for under an owner pin, so an unpin reverts to it, not the owner's.
+        private static Dictionary<string, long> _clientValues = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
         // Used only to consolidate legacy payloads that predate the per-payload mergeable flag.
         private static HashSet<string> _fungible = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         // A real modpack is a few tens of thousands of defs with short names; anything past that is not a catalog.
         internal const int MaxEntries = 60_000;
         internal const int MaxKeyLength = Util.KmhSafe.MaxDefLength;
+        // Past any real item, and low enough that a value times a stack cannot overflow.
+        internal const long MaxClientValue = 1_000_000_000;
 
         internal static bool Acceptable(string key, string value) => Util.KmhSafe.CatalogEntryFits(key, value);
 
-        internal static int LabelCountForTest { get { lock (_lock) return _labels.Count; } }
+
+        // Whole catalogs this server took and verified, as "kind:fingerprint": the hello names them so a client with the
+        // same one need not send it again. First-seen means a second identical push could add nothing.
+        private static List<string> _absorbed = new List<string>();
+        internal const int MaxAbsorbed = 24;
+        internal const string KindLabels = "labels", KindValues = "values", KindConditions = "conditions";
+
+        internal static void MarkAbsorbed(string kind, string fingerprint)
+        {
+            if (string.IsNullOrEmpty(kind) || string.IsNullOrEmpty(fingerprint)) return;
+            string key = kind + ":" + fingerprint;
+            lock (_lock)
+            {
+                if (_absorbed.Contains(key)) return;
+                _absorbed.Add(key);
+                if (_absorbed.Count > MaxAbsorbed) _absorbed.RemoveAt(0);
+            }
+            SaveToDisk();
+        }
+
+        // Only kinds this server still holds, so a deleted catalog file is asked for again.
+        internal static List<string> Absorbed()
+        {
+            bool weather = WeatherDefCache.Count > 0;
+            lock (_lock) return Held(_absorbed, _labels.Count > 0, _values.Count > 0, weather);
+        }
+
+        internal static List<string> Held(IEnumerable<string> absorbed, bool labels, bool values, bool conditions)
+        {
+            var held = new List<string>();
+            foreach (string a in absorbed ?? new string[0])
+            {
+                bool has = a.StartsWith(KindLabels + ":", StringComparison.Ordinal) ? labels
+                         : a.StartsWith(KindValues + ":", StringComparison.Ordinal) ? values
+                         : a.StartsWith(KindConditions + ":", StringComparison.Ordinal) && conditions;
+                if (has) held.Add(a);
+            }
+            return held;
+        }
+
+        // Same on the patch side, pinned by one vector in both self-tests. Each field is length-prefixed, so no content
+        // can be shifted across an entry boundary to borrow an honest catalog's fingerprint.
+        internal static string FingerprintOf(IEnumerable<KeyValuePair<string, string>> entries, IEnumerable<string> flagged)
+        {
+            var rows = new List<KeyValuePair<string, string>>(entries ?? new KeyValuePair<string, string>[0]);
+            rows.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
+            var marks = new List<string>(flagged ?? new string[0]);
+            marks.Sort(string.CompareOrdinal);
+            var sb = new System.Text.StringBuilder();
+            void Field(string s) { s = s ?? ""; sb.Append(s.Length).Append(':').Append(s); }
+            foreach (KeyValuePair<string, string> r in rows) { Field(r.Key); Field(r.Value); }
+            sb.Append('#');
+            foreach (string m in marks) Field(m);
+            byte[] h = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(sb.ToString()));
+            return rows.Count + "-" + Convert.ToHexStringLower(h, 0, 16);
+        }
+
+        private static readonly HashSet<string> _fullWarned = new HashSet<string>(StringComparer.Ordinal);
+
+        // First-seen also means a flood of junk names can fill the catalog, after which a real def is never valued.
+        private static void WarnFullLocked(string kind)
+        {
+            if (!_fullWarned.Add(kind)) return;
+            ServerLog.Warn($"ItemLabels: the item {kind} catalog is full ({MaxEntries} defs), so defs first seen from now on get none. "
+                         + "No real modpack is that large - a modified client may have flooded it. To rebuild it, stop the server, "
+                         + "delete KMH-Data/Catalog/ItemLabels.json and start again (item values you pinned are in it too).");
+        }
 
         // First-seen wins, like values: site rules and Discord listings read these, so a later push cannot rename
         // a def. Saved only when something was new, or a re-push on every reconnect would rewrite the file.
@@ -43,7 +114,7 @@ namespace KMHServerAddon.Features.ItemLabels
                 {
                     if (!Acceptable(kv.Key, kv.Value)) continue;
                     if (_labels.ContainsKey(kv.Key)) continue;
-                    if (_labels.Count >= MaxEntries) break;
+                    if (_labels.Count >= MaxEntries) { WarnFullLocked("labels"); break; }
                     _labels[kv.Key] = kv.Value;
                     added++;
                 }
@@ -63,11 +134,15 @@ namespace KMHServerAddon.Features.ItemLabels
             {
                 foreach (KeyValuePair<string, long> kv in incoming)
                 {
-                    if (!Acceptable(kv.Key, "v") || kv.Value <= 0) continue;
-                    if (_ownerPinned.Contains(kv.Key)) continue;
+                    if (!Acceptable(kv.Key, "v") || kv.Value <= 0 || kv.Value > MaxClientValue) continue;
+                    if (_ownerPinned.Contains(kv.Key))
+                    {
+                        if (!_clientValues.ContainsKey(kv.Key) && _clientValues.Count < MaxEntries) { _clientValues[kv.Key] = kv.Value; added++; }
+                        continue;
+                    }
                     if (!_values.TryGetValue(kv.Key, out long existing))
                     {
-                        if (_values.Count >= MaxEntries) continue;
+                        if (_values.Count >= MaxEntries) { WarnFullLocked("values"); continue; }
                         _values[kv.Key] = kv.Value;
                         added++;
                     }
@@ -90,15 +165,46 @@ namespace KMHServerAddon.Features.ItemLabels
             }
         }
 
-        // A value of 0 or less unpins and reverts the def to whatever clients vouched for it.
-        public static void OwnerSetValue(string defName, long value)
+        // A value of 0 or less unpins and reverts the def to whatever clients vouched for it. False: not saved, and undone,
+        // since a refund priced from a pin that vanishes at the next start pays a figure the owner never kept.
+        public static bool OwnerSetValue(string defName, long value)
         {
-            if (string.IsNullOrEmpty(defName)) return;
+            if (string.IsNullOrEmpty(defName)) return false;
+            bool hadValue, wasPinned, hadClient;
+            long oldValue, oldClient;
             lock (_lock)
             {
-                if (value > 0) { _values[defName] = value; _ownerPinned.Add(defName); }
-                else           { _ownerPinned.Remove(defName); }
+                hadValue = _values.TryGetValue(defName, out oldValue);
+                wasPinned = _ownerPinned.Contains(defName);
+                hadClient = _clientValues.TryGetValue(defName, out oldClient);
+                if (value > 0)
+                {
+                    // An unpinned value is the client's figure; a re-pin must not record the owner's own as one.
+                    if (!_ownerPinned.Contains(defName) && _values.TryGetValue(defName, out long vouched)) _clientValues[defName] = vouched;
+                    _values[defName] = value; _ownerPinned.Add(defName);
+                }
+                else if (_ownerPinned.Remove(defName))
+                {
+                    // No client figure means the next catalog push seeds one, never the owner's number read as vouched.
+                    if (_clientValues.TryGetValue(defName, out long vouched)) _values[defName] = vouched;
+                    else _values.Remove(defName);
+                    _clientValues.Remove(defName);
+                }
             }
+            if (SaveToDisk()) return true;
+            lock (_lock)
+            {
+                if (hadValue) _values[defName] = oldValue; else _values.Remove(defName);
+                if (wasPinned) _ownerPinned.Add(defName); else _ownerPinned.Remove(defName);
+                if (hadClient) _clientValues[defName] = oldClient; else _clientValues.Remove(defName);
+            }
+            return false;
+        }
+
+        // Test seam: drops a value a self-test vouched for, so a fake item never outlives its check.
+        internal static void ForgetValueForTest(string defName)
+        {
+            lock (_lock) { _values.Remove(defName ?? ""); _clientValues.Remove(defName ?? ""); _ownerPinned.Remove(defName ?? ""); }
             SaveToDisk();
         }
 
@@ -121,18 +227,10 @@ namespace KMHServerAddon.Features.ItemLabels
             return added > 0;
         }
 
-        public static bool IsFungibleDef(string defName)
-        {
-            if (string.IsNullOrEmpty(defName)) return false;
-            if (defName.IndexOf(Util.ItemKey.Sep) >= 0) Util.ItemKey.Split(defName, out defName, out _, out _);
-            lock (_lock) return _fungible.Contains(defName);
-        }
-
         public static long BaseValue(string defName)
         {
             if (string.IsNullOrEmpty(defName)) return 0;
-            if (defName.IndexOf(Util.ItemKey.Sep) >= 0)
-                Util.ItemKey.Split(defName, out defName, out _, out _);
+            defName = Util.ItemKey.DefOf(defName);
             lock (_lock)
                 return _values.TryGetValue(defName, out long v) ? v : 0;
         }
@@ -274,6 +372,8 @@ namespace KMHServerAddon.Features.ItemLabels
                     pool.Add((d, label, kv.Value));
                 }
             }
+            // Any client can add a def nobody else has; a quest for one could only be filled by its inventor.
+            if (Sites.SiteCatalogStore.HasCatalog) pool.RemoveAll(e => Sites.SiteCatalogStore.Lookup(e.Item1) == null);
             if (pool.Count == 0) return null;
             return pool[rng.Next(pool.Count)];
         }
@@ -316,13 +416,18 @@ namespace KMHServerAddon.Features.ItemLabels
                         _fungible = new HashSet<string>(state.Fungible, StringComparer.OrdinalIgnoreCase);
                     if (state.Pinned != null)
                         _ownerPinned = new HashSet<string>(state.Pinned, StringComparer.OrdinalIgnoreCase);
+                    if (state.ClientValues != null)
+                        _clientValues = new Dictionary<string, long>(state.ClientValues, StringComparer.OrdinalIgnoreCase);
+                    _absorbed = state.Absorbed != null ? new List<string>(state.Absorbed) : new List<string>();
                 }
                 ServerLog.Diag($"ItemLabels: loaded {state.Labels.Count} label(s), {state.Values?.Count ?? 0} value(s) from disk");
             }
         }
 
-        public static void SaveToDisk()
+        public static bool SaveToDisk()
         {
+            // A client push or 'kmh catalog' after a start that died before this loaded would write the owner's pins away.
+            if (Maintenance.KmhDataFlush.StoresLoading) return false;
             PersistedState state = new PersistedState();
             long seq;
             lock (_lock)
@@ -331,9 +436,11 @@ namespace KMHServerAddon.Features.ItemLabels
                 state.Values = new Dictionary<string, long>(_values, StringComparer.OrdinalIgnoreCase);
                 state.Fungible = new List<string>(_fungible);
                 state.Pinned = new List<string>(_ownerPinned);
+                state.ClientValues = new Dictionary<string, long>(_clientValues, StringComparer.OrdinalIgnoreCase);
+                state.Absorbed = new List<string>(_absorbed);
                 seq = JsonFileStore.NextSequence();
             }
-            JsonFileStore.Save(KmhDataPaths.ItemLabelsFile, state, seq);
+            return JsonFileStore.Save(KmhDataPaths.ItemLabelsFile, state, seq);
         }
 
         private class PersistedState
@@ -342,6 +449,8 @@ namespace KMHServerAddon.Features.ItemLabels
             public Dictionary<string, long>   Values   { get; set; } = new Dictionary<string, long>();
             public List<string>               Fungible { get; set; } = new List<string>();
             public List<string>               Pinned   { get; set; } = new List<string>();
+            public Dictionary<string, long>   ClientValues { get; set; } = new Dictionary<string, long>();
+            public List<string>               Absorbed { get; set; } = new List<string>();
         }
     }
 }

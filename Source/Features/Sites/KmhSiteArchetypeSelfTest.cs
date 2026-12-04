@@ -9,11 +9,7 @@ namespace KMHServerAddon.Features.Sites
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             Check("Sites: every declared archetype is registered and survives a round trip", () =>
             {
@@ -179,7 +175,6 @@ namespace KMHServerAddon.Features.Sites
                 {
                     if (SiteArchetypes.Normalize(u) != SiteArchetypes.Custom) bad.Add($"'{u}' -> {SiteArchetypes.Normalize(u)}");
                     if (SiteArchetypeRegistry.Get(u).Id != SiteArchetypes.Custom) bad.Add($"registry '{u}'");
-                    if (SiteArchetypes.IsBuiltIn(u)) bad.Add($"'{u}' reads as built-in");
                 }
                 if (SiteArchetypes.Normalize(null) != SiteArchetypes.Custom) bad.Add("null");
                 return (bad.Count == 0,

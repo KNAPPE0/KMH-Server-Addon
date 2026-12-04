@@ -38,9 +38,7 @@ namespace KMHServerAddon.Features.Global
         // The invite is signed, so a copied join cannot be replayed with another code.
         public byte[] Canonical() => KmhCanonicalPayload.For(KmhSigningDomains.FederationJoin)
             .Add(ServerId ?? "").Add(IssuedAtUnix).Add(Nonce ?? "").Add(Generation)
-            .Add(LocalGuild ?? "").Add(Officer ?? "").Add(NormalizeInvite(Invite)).Build();
-
-        private static string NormalizeInvite(string code) => GuildInviteRevokeBody.NormalizeInvite(code);
+            .Add(LocalGuild ?? "").Add(Officer ?? "").Add(GuildInviteRevokeBody.NormalizeInvite(Invite)).Build();
     }
 
     internal sealed class FederationViewBody

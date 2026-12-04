@@ -62,6 +62,22 @@ namespace KMHServerAddon.Maintenance
                    && StaffRegistry.Resolve(null, cfg, true) == StaffRoles.None
                    && StaffRegistry.Resolve("   ", cfg, true) == StaffRoles.None, ""));
 
+            // Hiding badges is a display choice: a listed moderator keeps the power to remove chat messages.
+            var hidden = new StaffConfig { ShowStaffBadges = false, Moderators = new List<string> { "modperson" } };
+            hidden.Normalize();
+            StaffConfig prevStaff = StaffConfig.ApplyForTest(hidden);
+            StaffRegistry.AccountsForTest(new Dictionary<string, StaffRegistry.RwtAccount>());
+            try
+            {
+                bool keeps = StaffRegistry.AuthorityOf("modperson") == StaffRoles.Moderator
+                             && StaffRegistry.RoleFor("modperson") == StaffRoles.None;
+                List<string> moderates = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Chat.ChatHandler", "CanModerate");
+                bool wired = moderates.Contains("AuthorityOf") && !moderates.Contains("RoleFor");
+                r.Add(("staff: badges off hides the role but never the authority to moderate", keeps && wired,
+                       $"authority={StaffRegistry.AuthorityOf("modperson")} badge={StaffRegistry.RoleFor("modperson")} canModerateReads={string.Join(",", moderates)}"));
+            }
+            finally { StaffConfig.ApplyForTest(prevStaff); StaffRegistry.AccountsForTest(null); }
+
             // The owner's master switch has to mean it - not "badges hidden but the roster still ships".
             var off = new StaffConfig { ShowStaffBadges = false, Owners = new List<string> { "Knappe" } };
             off.Normalize();

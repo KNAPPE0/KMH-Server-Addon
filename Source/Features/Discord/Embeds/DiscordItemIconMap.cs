@@ -11,9 +11,15 @@ namespace KMHServerAddon.Features.Discord
             if (string.IsNullOrEmpty(defName)) return "📦";
             if (_cache.TryGetValue(defName, out string cached)) return cached;
             string computed = Compute(defName);
+            // Only real def names are cached: !kmh-compare passes whatever a Discord user typed.
+            if (!Util.KmhSafe.IsDefName(defName)) return computed;
+            if (_cache.Count >= MaxCached) _cache.Clear();
             _cache.TryAdd(defName, computed);
             return computed;
         }
+
+        internal const int MaxCached = 4096;
+        internal static int CachedForTest => _cache.Count;
 
         private static string Compute(string defName)
         {

@@ -35,7 +35,7 @@ namespace KMHServerAddon.Features.Discord
         internal static void Enqueue(ulong channelId, string line)
         {
             line = DiscordText.OneLine(line).Trim();
-            if (line.Length > MaxLineChars) line = line.Substring(0, MaxLineChars - 1) + "…";
+            line = Util.KmhSafe.Clip(line, MaxLineChars);
             _pending.Enqueue((channelId, line));
             if (Interlocked.Increment(ref _pendingCount) > MaxPending && _pending.TryDequeue(out _))
             {

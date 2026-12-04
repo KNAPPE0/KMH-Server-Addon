@@ -14,18 +14,22 @@ namespace KMHServerAddon.Features.Global.Federation
         }
 
         private static volatile Dictionary<string, Entry> _byGuild = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object _rebuildLock = new object();
 
-        // Never call under another store's lock.
+        // Never call under another store's lock. Serialised, or a rebuild that read earlier could publish last.
         public static void Rebuild()
         {
-            var next = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
-            foreach (FederatedGuildLink l in FederatedGuildStore.All())
+            lock (_rebuildLock)
             {
-                if (l.State != FederatedLinkState.Active || !l.FederationActive || l.View?.Federation == null) continue;
-                if (!string.Equals(l.Incarnation, Features.Guilds.GuildStore.IncarnationOf(l.LocalGuild), StringComparison.Ordinal)) continue;
-                next[l.LocalGuild] = new Entry { Level = Math.Max(1, l.View.Federation.Level), ViewReadUtcTicks = l.ViewReadUtcTicks };
+                var next = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+                foreach (FederatedGuildLink l in FederatedGuildStore.All())
+                {
+                    if (l.State != FederatedLinkState.Active || !l.FederationActive || l.View?.Federation == null) continue;
+                    if (!string.Equals(l.Incarnation, Features.Guilds.GuildStore.IncarnationOf(l.LocalGuild), StringComparison.Ordinal)) continue;
+                    next[l.LocalGuild] = new Entry { Level = Math.Max(1, l.View.Federation.Level), ViewReadUtcTicks = l.ViewReadUtcTicks };
+                }
+                _byGuild = next;
             }
-            _byGuild = next;
         }
 
         public static int LevelFor(string guild)

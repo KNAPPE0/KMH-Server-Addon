@@ -26,14 +26,15 @@ namespace KMHServerAddon.Maintenance
         private static async Task TrySendDiscord()
         {
             DiscordConfig cfg = DiscordBridge.Config;
-            if (cfg == null || !cfg.IsEnabled || cfg.AdminChannelId == 0) return;
+            if (cfg == null || !cfg.IsEnabled) return;
 
-            for (int i = 0; i < 60; i++)
+            // Ready covers a fleet server too, whose admin channel is only known once its coordinator link is up.
+            for (int i = 0; i < 60 && !DiscordBridge.Ready; i++) await Task.Delay(1000).ConfigureAwait(false);
+            if (!DiscordBridge.Ready || cfg.AdminChannelId == 0)
             {
-                if (DiscordBridge.Client?.ConnectionState == global::Discord.ConnectionState.Connected) break;
-                await Task.Delay(1000).ConfigureAwait(false);
+                ServerLog.Verbose("Owner notice: Discord had no admin channel ready within a minute - the console carries the notice.");
+                return;
             }
-            if (DiscordBridge.Client?.ConnectionState != global::Discord.ConnectionState.Connected) return;
 
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("⚠️ **Colony Nexus regenerated your server configuration**");

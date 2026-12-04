@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using KMHServerAddon.Diagnostics;
-using Newtonsoft.Json.Linq;
+using Newtonsoft.Json;
 
 namespace KMHServerAddon.Persistence
 {
@@ -60,20 +60,17 @@ namespace KMHServerAddon.Persistence
                     else
                     {
                         fs.Bytes = new FileInfo(f.Path).Length;
-                        string text = File.ReadAllText(f.Path);
-                        if (string.IsNullOrWhiteSpace(text))
+                        string error = ParseError(f.Path, out bool empty);
+                        if (empty)
                         {
                             fs.State = State.Empty; fs.Detail = "file is empty"; r.Empty++;
                             if (!f.Regenerable) r.CriticalDamage = true;
                         }
+                        else if (error == null) { fs.State = State.Ok; fs.Detail = $"{fs.Bytes} bytes"; r.Ok++; }
                         else
                         {
-                            try { JToken.Parse(text); fs.State = State.Ok; fs.Detail = $"{fs.Bytes} bytes"; r.Ok++; }
-                            catch (Exception ex)
-                            {
-                                fs.State = State.Corrupt; fs.Detail = ex.Message; r.Corrupt++;
-                                if (!f.Regenerable) r.CriticalDamage = true;
-                            }
+                            fs.State = State.Corrupt; fs.Detail = error; r.Corrupt++;
+                            if (!f.Regenerable) r.CriticalDamage = true;
                         }
                     }
                 }
@@ -96,6 +93,31 @@ namespace KMHServerAddon.Persistence
             catch { /* stray-file sweep is best-effort */ }
 
             return r;
+        }
+
+        // Streamed, not parsed into a DOM that is thrown away. The reader returns false on some truncated files rather
+        // than throwing, so every container it opened must also close.
+        internal static string ParseError(string path, out bool empty)
+        {
+            empty = true;
+            int depth = 0;
+            using (JsonTextReader reader = new JsonTextReader(new StreamReader(path)))
+            {
+                try
+                {
+                    while (reader.Read())
+                    {
+                        empty = false;
+                        switch (reader.TokenType)
+                        {
+                            case JsonToken.StartObject: case JsonToken.StartArray: case JsonToken.StartConstructor: depth++; break;
+                            case JsonToken.EndObject: case JsonToken.EndArray: case JsonToken.EndConstructor: depth--; break;
+                        }
+                    }
+                }
+                catch (JsonException ex) { empty = false; return Util.KmhJsonText.SafeError(ex); }
+            }
+            return depth == 0 ? null : "Unexpected end of content - the file is cut short";
         }
 
         public static void LogScan(ScanResult r)

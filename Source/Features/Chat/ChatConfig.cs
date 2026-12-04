@@ -1,5 +1,6 @@
 ﻿using System.Collections.Generic;
 using KMHServerAddon.Persistence;
+using KMHServerAddon.Util;
 
 namespace KMHServerAddon.Features.Chat
 {
@@ -124,19 +125,19 @@ namespace KMHServerAddon.Features.Chat
         {
             Limits   ??= new ChatLimits();
             Blocking ??= new ChatBlocking();
-            Limits.MaxMessageLength    = Clamp(Limits.MaxMessageLength,    16, 4000);
-            Limits.MaxRecentPerChannel = Clamp(Limits.MaxRecentPerChannel, 10, 1000);
-            Limits.MaxSendsPerWindow   = Clamp(Limits.MaxSendsPerWindow,    1, 240);
-            Limits.SendWindowSeconds   = Clamp(Limits.SendWindowSeconds,    1, 3600);
-            Limits.RetentionHours      = Clamp(Limits.RetentionHours,       1, 720);
-            Blocking.MaxPerUser          = Clamp(Blocking.MaxPerUser,          1, 5000);
-            Blocking.MaxChangesPerWindow = Clamp(Blocking.MaxChangesPerWindow, 1, 1000);
-            Blocking.ChangeWindowSeconds = Clamp(Blocking.ChangeWindowSeconds, 1, 3600);
+            Limits.MaxMessageLength    = KmhSafe.Clamp(Limits.MaxMessageLength,    16, 4000);
+            Limits.MaxRecentPerChannel = KmhSafe.Clamp(Limits.MaxRecentPerChannel, 10, 1000);
+            Limits.MaxSendsPerWindow   = KmhSafe.Clamp(Limits.MaxSendsPerWindow,    1, 240);
+            Limits.SendWindowSeconds   = KmhSafe.Clamp(Limits.SendWindowSeconds,    1, 3600);
+            Limits.RetentionHours      = KmhSafe.Clamp(Limits.RetentionHours,       1, 720);
+            Blocking.MaxPerUser          = KmhSafe.Clamp(Blocking.MaxPerUser,          1, 5000);
+            Blocking.MaxChangesPerWindow = KmhSafe.Clamp(Blocking.MaxChangesPerWindow, 1, 1000);
+            Blocking.ChangeWindowSeconds = KmhSafe.Clamp(Blocking.ChangeWindowSeconds, 1, 3600);
             Theme ??= new ChatTheme();
             Theme.DiscordMarker      = ClampMarker(Theme.DiscordMarker);
             ImageHostAllowList       = ImageHostAllowList ?? new string[0];
             if (AutoAddNewImageHosts) ImageHostAllowList = MergeHosts(ImageHostAllowList, DefaultImageHosts());
-            MaxImageBytes            = Clamp(MaxImageBytes, 16 * 1024, 64 * 1024 * 1024);
+            MaxImageBytes            = KmhSafe.Clamp(MaxImageBytes, 16 * 1024, 64 * 1024 * 1024);
             ImageFileExtensions      = ImageFileExtensions ?? new string[0];
             VideoFileExtensions      = VideoFileExtensions ?? new string[0];
             TranscodeHosts           = TranscodeHosts      ?? new string[0];
@@ -153,7 +154,6 @@ namespace KMHServerAddon.Features.Chat
                 if (!string.IsNullOrWhiteSpace(h) && seen.Add(h.Trim())) result.Add(h.Trim());
             return result.ToArray();
         }
-        private static int Clamp(int v, int lo, int hi) => v < lo ? lo : (v > hi ? hi : v);
 
         // Angle brackets would carry rich-text markup into every chat line, and a blank would remove the cue entirely.
         internal static string ClampMarker(string m)
@@ -162,16 +162,12 @@ namespace KMHServerAddon.Features.Chat
             m = m.Trim();
             // Refused whole rather than stripped, since stripping would leave a worse marker and hide the mistake.
             if (m.IndexOf('<') >= 0 || m.IndexOf('>') >= 0) return "◈";
-            return m.Length > 4 ? m.Substring(0, 4) : m;
+            return KmhSafe.Cap(m, 4);
         }
 
         // Create only. New fields arrive through the shared boot backfill; a full reserialize here would also
         // drop any key this build does not know about.
-        public static void EnsureGenerated()
-        {
-            if (!System.IO.File.Exists(KmhDataPaths.ChatConfigFile))
-                JsonFileStore.Save(KmhDataPaths.ChatConfigFile, new ChatConfig());
-        }
+        public static void EnsureGenerated() => JsonFileStore.SaveIfMissing(KmhDataPaths.ChatConfigFile, () => new ChatConfig());
 
         // Clamp merges these at load anyway; this only keeps the file honest for an owner reading it.
         public static void MergeShippedImageHosts()

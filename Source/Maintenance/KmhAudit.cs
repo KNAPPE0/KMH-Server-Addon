@@ -72,21 +72,15 @@ namespace KMHServerAddon.Maintenance
                 if (danger.Count > 0) { reply($"  higher-tier allowed outputs to eyeball ({danger.Count}):"); foreach (string d in danger) reply(d); }
             }
 
-            // An orphaned vault is resurrectable by reusing the guild name; a solo one shelters silver from a reset.
-            List<(string OwnerKey, long Silver, bool IsGuild)> guildVaults =
-                Features.Treasury.TreasuryStore.TopVaults(1000).FindAll(v => v.IsGuild);
+            // A vault no live guild holds is set aside so a reused name cannot inherit it; a solo one shelters silver from a reset.
+            int orphaned = Features.Treasury.TreasuryStore.OrphanVaults().Count;
+            reply($"Vaults no live guild holds: {orphaned}" + (orphaned > 0 ? " - review with 'kmh orphans'." : "."));
             Dictionary<string, int> memberCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             foreach ((string Name, int MemberCount) g in Features.Guilds.GuildStore.ListGuilds()) memberCounts[g.Name] = g.MemberCount;
-
-            List<string> orphans = new List<string>(), solos = new List<string>();
-            foreach ((string OwnerKey, long Silver, bool IsGuild) v in guildVaults)
-            {
-                if (!memberCounts.TryGetValue(v.OwnerKey, out int mc))
-                    orphans.Add($"  '{v.OwnerKey}' holds {Util.SilverFmt.Format(v.Silver)} but no guild exists (resurrectable)");
-                else if (mc <= 1 && v.Silver > 0)
+            List<string> solos = new List<string>();
+            foreach ((string OwnerKey, long Silver, bool IsGuild) v in Features.Treasury.TreasuryStore.TopVaults(1000))
+                if (v.IsGuild && v.Silver > 0 && memberCounts.TryGetValue(v.OwnerKey, out int mc) && mc <= 1)
                     solos.Add($"  '{v.OwnerKey}' (1 member) holds {Util.SilverFmt.Format(v.Silver)}");
-            }
-            ReplyList(reply, $"Orphaned guild vaults ({orphans.Count}):", orphans);
             ReplyList(reply, $"Solo-guild vaults ({solos.Count}):", solos);
 
             // Anything held here is real value parked rather than destroyed, awaiting an admin decision.

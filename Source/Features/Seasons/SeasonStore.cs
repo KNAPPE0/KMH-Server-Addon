@@ -44,40 +44,55 @@ namespace KMHServerAddon.Features.Seasons
         public static bool SaveToDisk()
         {
             PersistedState s = new PersistedState();
+            long seq;
             lock (_lock)
             {
                 s.CurrentSeason = _currentSeason;
                 s.SeasonStartedTicks = _seasonStartedTicks;
                 s.Past = KmhDeepCopy.OfList(_past);
                 s.ServerRecords = KmhDeepCopy.OfList(_serverRecords);
+                seq = JsonFileStore.NextSequence();
             }
-            return JsonFileStore.Save(KmhDataPaths.SeasonsFile, s);
+            return JsonFileStore.Save(KmhDataPaths.SeasonsFile, s, seq);
         }
 
         public static int CurrentSeason { get { lock (_lock) return _currentSeason; } }
         public static long SeasonStartedTicks { get { lock (_lock) return _seasonStartedTicks; } }
 
         // A roll archives and advances only - PlayerStats stays cumulative until a destructive reset clears it.
-        public static (int season, int recordCount) RollSeason()
+        public static (int season, int recordCount) RollSeason() => RollSeasonOnce(0, out _);
+
+        internal static int PastCountForTest { get { lock (_lock) return _past.Count; } }
+
+        // Past expected it only re-saves: an earlier roll may have saved before its journal, or never saved at all.
+        // saved says whether the archive reached disk, so the reset never wipes the stats it was read from.
+        public static (int season, int recordCount) RollSeasonOnce(int expected, out bool saved)
         {
+            bool done;
+            lock (_lock) done = expected > 0 && _currentSeason > expected;
+            if (done) { saved = SaveToDisk(); return (expected, 0); }
             List<SeasonRecordDto> leaders = BuildCurrentLeaders();
-            int rolled;
+            int rolled = expected;
             lock (_lock)
             {
-                long now = DateTime.UtcNow.Ticks;
-                rolled = _currentSeason;
-                _past.Insert(0, new SeasonArchiveDto
+                done = expected > 0 && _currentSeason > expected;
+                if (!done)
                 {
-                    Season = _currentSeason, StartedUtcTicks = _seasonStartedTicks, EndedUtcTicks = now,
-                    Records = leaders,
-                });
-                foreach (SeasonRecordDto r in leaders) MergeServerRecordLocked(r, _currentSeason);
-                _currentSeason++;
-                _seasonStartedTicks = now;
-                if (_past.Count > 50) _past.RemoveRange(50, _past.Count - 50);
+                    long now = DateTime.UtcNow.Ticks;
+                    rolled = _currentSeason;
+                    _past.Insert(0, new SeasonArchiveDto
+                    {
+                        Season = _currentSeason, StartedUtcTicks = _seasonStartedTicks, EndedUtcTicks = now,
+                        Records = leaders,
+                    });
+                    foreach (SeasonRecordDto r in leaders) MergeServerRecordLocked(r, _currentSeason);
+                    _currentSeason++;
+                    _seasonStartedTicks = now;
+                    if (_past.Count > 50) _past.RemoveRange(50, _past.Count - 50);
+                }
             }
-            SaveToDisk();
-            return (rolled, leaders.Count);
+            saved = SaveToDisk();
+            return (rolled, done ? 0 : leaders.Count);
         }
 
         private static void MergeServerRecordLocked(SeasonRecordDto r, int season)
@@ -97,14 +112,15 @@ namespace KMHServerAddon.Features.Seasons
                 snap.CurrentSeason = _currentSeason;
                 snap.SeasonStartedUtcTicks = _seasonStartedTicks;
                 snap.Past = new List<SeasonArchiveDto>(_past);
-                snap.ServerRecords = new List<SeasonRecordDto>(_serverRecords);
+                // A roll updates these records in place, and the snapshot is serialised outside the lock.
+                snap.ServerRecords = KmhDeepCopy.OfList(_serverRecords);
             }
             return snap;
         }
 
         public static List<SeasonRecordDto> BuildCurrentLeaders()
             => LeadersFrom(PlayerStats.PlayerStatsStore.BuildSnapshot().Entries, Reputation.ReputationStore.BuildSnapshot().Entries,
-                           PlayerStats.PlayerStatsStore.BuildColonistRoster().Colonists, Guilds.GuildStore.ComputeLeaderboard(),
+                           PlayerStats.PlayerStatsStore.BuildColonistRoster(0).Colonists, Guilds.GuildStore.ComputeLeaderboard(),
                            Treasury.TreasuryStore.TopVaults(50), Leaderboards.LeaderboardEngine.HiddenNow(),
                            Simulation.SimulatedAccounts.ExcludesFromRankings);
 

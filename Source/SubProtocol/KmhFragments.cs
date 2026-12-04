@@ -55,16 +55,7 @@ namespace KMHServerAddon.SubProtocol
             return outp;
         }
 
-        public static string HashOf(byte[] raw)
-        {
-            using (SHA256 sha = SHA256.Create())
-            {
-                byte[] h = sha.ComputeHash(raw);
-                var sb = new StringBuilder(h.Length * 2);
-                foreach (byte b in h) sb.Append(b.ToString("x2"));
-                return sb.ToString();
-            }
-        }
+        public static string HashOf(byte[] raw) => Convert.ToHexStringLower(SHA256.HashData(raw));
 
         internal sealed class Assembler
         {

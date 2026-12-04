@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using Kmh.Discord.Wire;
 using KMHServerAddon.Diagnostics;
 using KMHServerAddon.Features.ItemLabels;
+using KMHServerAddon.Features.LinkedAccounts;
 
 namespace KMHServerAddon.Features.Discord
 {
@@ -31,31 +32,17 @@ namespace KMHServerAddon.Features.Discord
 
         private static async Task HandleWtb(KmhDiscordMessage raw, string[] parts)
         {
-            string caller = DiscordCommandUtil.LinkedUsername(raw);
-            if (string.IsNullOrEmpty(caller))
+            await DiscordIdentity.ConfirmAsync(raw?.Author?.Id ?? 0, DiscordIdentity.Act).ConfigureAwait(false);
+            string caller = DiscordCommandUtil.ActiveLinkedUser(raw, DiscordIdentity.Act, "to use the WTB board", out string refusal);
+            if (caller == null)
             {
-                await raw.Channel.SendMessageAsync(
-                    "Link your Discord first to use the WTB board. " +
-                    "In-game: `/kmh link`, then here: `!kmh-link <code>`.")
-                    .ConfigureAwait(false);
-                return;
-            }
-            if (Features.Moderation.BanGate.IsBannedAccount(caller))
-            {
-                await raw.Channel.SendMessageAsync("Your Colony Nexus account is banned on this server.").ConfigureAwait(false);
-                return;
-            }
-            if (Features.Moderation.KmhEconomyGuard.IsFrozen(caller))
-            {
-                await raw.Channel.SendMessageAsync(Features.Moderation.KmhEconomyGuard.FrozenRefusal).ConfigureAwait(false);
+                await raw.Channel.SendMessageAsync(refusal).ConfigureAwait(false);
                 return;
             }
 
-            DiscordConfig cfg = DiscordBridge.Config;
-            ulong channel = cfg?.EffectiveWtbChannelId ?? 0;
+            ulong channel = DiscordBridge.Config?.EffectiveWtbChannelId ?? 0;
 
-            string sub = parts.Length >= 2 ? parts[1].ToLowerInvariant() : "";
-            switch (sub)
+            switch (parts.Length >= 2 ? parts[1].ToLowerInvariant() : "")
             {
                 case "add":
                     await HandleAdd(raw, caller, parts).ConfigureAwait(false);
@@ -75,10 +62,10 @@ namespace KMHServerAddon.Features.Discord
                     await HandleClear(raw, caller).ConfigureAwait(false);
                     return;
                 case "delete":
-                    await HandleDelete(raw, caller).ConfigureAwait(false);
+                    await DiscordBoardCommands.DeleteAsync(raw, caller, DiscordBoard.Wtb, "WTB board").ConfigureAwait(false);
                     return;
                 case "tagline":
-                    await HandleTagline(raw, caller, parts).ConfigureAwait(false);
+                    await DiscordBoardCommands.TaglineAsync(raw, caller, DiscordBoard.Wtb, parts, "!kmh-wtb").ConfigureAwait(false);
                     return;
                 case "":
                 case "update":
@@ -91,7 +78,11 @@ namespace KMHServerAddon.Features.Discord
                             .ConfigureAwait(false);
                         return;
                     }
-                    await HandleUpdate(raw, caller, channel).ConfigureAwait(false);
+                    List<DiscordUserState.WtbEntry> entries = DiscordUserState.WtbEntries(caller);
+                    DiscordUserState.GetBoard(caller, DiscordBoard.Wtb, out _, out _, out string tagline);
+                    await DiscordBoardCommands.PostAsync(raw, caller, DiscordBoard.Wtb, channel,
+                        DiscordCompactText.Render(DiscordWtbBuilder.Build(caller, tagline, entries)), "WTB board",
+                        $"{entries.Count} entr{(entries.Count == 1 ? "y" : "ies")}").ConfigureAwait(false);
                     return;
                 default:
                     await raw.Channel.SendMessageAsync(
@@ -121,7 +112,7 @@ namespace KMHServerAddon.Features.Discord
             if (qty   > MaxQty)       qty   = MaxQty;
             if (price > MaxUnitPrice) price = MaxUnitPrice;
 
-            string itemRaw = DiscordCommandUtil.JoinWords(parts, 2, parts.Length - 2).Replace('_', ' ').Trim();
+            string itemRaw = DiscordCommandUtil.ItemWords(parts, 2, parts.Length - 2);
 
             string defName = ItemLabelCache.ResolveDefNameByQuery(itemRaw, out List<string> candidates);
             if (defName == null)
@@ -156,7 +147,8 @@ namespace KMHServerAddon.Features.Discord
                 await raw.Channel.SendMessageAsync("Usage: `!kmh-wtb remove <item>`").ConfigureAwait(false);
                 return;
             }
-            string itemRaw = DiscordCommandUtil.JoinFrom(parts, 2).Replace('_', ' ').Trim();
+            // Read as add reads it, quotes dropped, or a quoted name added cannot be removed by the same words.
+            string itemRaw = DiscordCommandUtil.ItemWords(parts, 2, parts.Length);
             string defName = ItemLabelCache.ResolveDefNameByQuery(itemRaw, out _);
             if (defName == null) defName = itemRaw.Replace(' ', '_');
 
@@ -170,9 +162,9 @@ namespace KMHServerAddon.Features.Discord
 
         private static async Task HandleList(KmhDiscordMessage raw, string caller)
         {
-            DiscordUserState.GetWtb(caller, out _, out _, out string tagline, out List<DiscordUserState.WtbEntry> entries);
-            KmhEmbedSpec eb = DiscordWtbBuilder.Build(caller, tagline, entries);
-            await raw.Channel.SendMessageAsync(embed: eb).ConfigureAwait(false);
+            DiscordUserState.GetBoard(caller, DiscordBoard.Wtb, out _, out _, out string tagline);
+            await raw.Channel.SendMessageAsync(DiscordCompactText.Render(DiscordWtbBuilder.Build(caller, tagline, DiscordUserState.WtbEntries(caller))))
+                .ConfigureAwait(false);
         }
 
         private static async Task HandleClear(KmhDiscordMessage raw, string caller)
@@ -185,77 +177,5 @@ namespace KMHServerAddon.Features.Discord
                 .ConfigureAwait(false);
         }
 
-        private static async Task HandleUpdate(KmhDiscordMessage raw, string caller, ulong channel)
-        {
-            DiscordUserState.GetWtb(caller, out ulong prevChannel, out ulong prevMessage, out string tagline, out List<DiscordUserState.WtbEntry> entries);
-
-            // The old message sits in the previous channel, so its id is dropped rather than edited here.
-            if (prevChannel != 0 && prevChannel != channel) prevMessage = 0;
-
-            string text = DiscordCompactText.Render(DiscordWtbBuilder.Build(caller, tagline, entries));
-
-            ulong newId = await DiscordBridge.PostOrEditTextAsync(channel, prevMessage, text).ConfigureAwait(false);
-            if (newId == 0)
-            {
-                await raw.Channel.SendMessageAsync(
-                    "Couldn't post WTB board - channel not found / bot lacks permission. See server log.")
-                    .ConfigureAwait(false);
-                return;
-            }
-
-            DiscordUserState.SetWtbRef(caller, channel, newId);
-            ServerLog.Info($"Discord: WTB board updated for {caller} ({entries?.Count ?? 0} entries)");
-
-            string verb = prevMessage == 0 ? "Posted" : "Refreshed";
-            int    n    = entries?.Count ?? 0;
-            await raw.Channel.SendMessageAsync(
-                $"{verb} WTB board ({n} entr{(n == 1 ? "y" : "ies")}).")
-                .ConfigureAwait(false);
-        }
-
-        private static async Task HandleDelete(KmhDiscordMessage raw, string caller)
-        {
-            DiscordUserState.GetWtb(caller, out ulong prevChannel, out ulong prevMessage, out _, out _);
-            if (prevChannel == 0 || prevMessage == 0)
-            {
-                await raw.Channel.SendMessageAsync("You don't have an active WTB board to delete.")
-                    .ConfigureAwait(false);
-                return;
-            }
-            bool ok = await DiscordBridge.DeleteMessageAsync(prevChannel, prevMessage).ConfigureAwait(false);
-            DiscordUserState.ClearWtbBoard(caller);
-            ServerLog.Info($"Discord: WTB board deleted for {caller}");
-            await raw.Channel.SendMessageAsync(
-                ok ? "WTB board removed." : "Couldn't find the message - state cleared regardless.")
-                .ConfigureAwait(false);
-        }
-
-        private static async Task HandleTagline(KmhDiscordMessage raw, string caller, string[] parts)
-        {
-            if (parts.Length < 3)
-            {
-                await raw.Channel.SendMessageAsync(
-                    "Usage: `!kmh-wtb tagline <text>` or `!kmh-wtb tagline clear`")
-                    .ConfigureAwait(false);
-                return;
-            }
-            string second = parts[2].ToLowerInvariant();
-            if (second == "clear" || second == "none" || second == "off")
-            {
-                DiscordUserState.SetWtbTagline(caller, "");
-                await raw.Channel.SendMessageAsync("WTB tagline cleared.").ConfigureAwait(false);
-                return;
-            }
-            string text = DiscordCommandUtil.JoinFrom(parts, 2).Trim();
-            if (text.Length == 0)
-            {
-                await raw.Channel.SendMessageAsync("Tagline can't be empty.").ConfigureAwait(false);
-                return;
-            }
-            if (text.Length > 200) text = text.Substring(0, 200);
-            DiscordUserState.SetWtbTagline(caller, text);
-            await raw.Channel.SendMessageAsync("WTB tagline updated. Run `!kmh-wtb` to refresh.")
-                .ConfigureAwait(false);
-        }
     }
 }

@@ -28,15 +28,7 @@ namespace KMHServerAddon.Maintenance
             }
 
             long SilverOf(string u) => TreasuryStore.GetPersonalSilver(u);
-            int ItemsOf(string u)
-            {
-                int n = 0;
-                var snap = TreasuryStore.GetSnapshotFor(u);
-                if (snap?.Items != null)
-                    foreach (KeyValuePair<string, int> kv in snap.Items)
-                        if (Util.ItemKey.Matches(kv.Key, Steel, "", 0)) n += kv.Value;
-                return n;
-            }
+            int ItemsOf(string u) => TreasuryStore.UnitsOfForTest(u, Steel);
             void Cleanup(params string[] users) { foreach (string u in users) TreasuryStore.PurgeOwnerForTest(u); }
 
             // Only the named store fails, so the treasury can still be read and credited around it.
@@ -51,11 +43,14 @@ namespace KMHServerAddon.Maintenance
                 if (id == 0) return (false, "send: " + why);
 
                 long before = SilverOf(to);
+                int owedBefore = MailStore.PendingPayoutCountForTest;
                 bool claimed;
                 using (JsonFileStore.FailWritesForTest(FailOnly(KmhDataPaths.MailFile)))
                     claimed = MailStore.Claim(to, id, out _, out _, out string _);
                 JsonFileStore.ClearFailureStateForTest();
                 long afterFailed = SilverOf(to);
+                // A payout record left behind would be paid at the next boot while the mail is still claimable.
+                int owedLeft = MailStore.PendingPayoutCountForTest - owedBefore;
 
                 // The write came back, so the same claim must now succeed - once.
                 bool second = MailStore.Claim(to, id, out MailStore.AttachTotals t2, out _, out string why2);
@@ -63,11 +58,39 @@ namespace KMHServerAddon.Maintenance
                 bool third = MailStore.Claim(to, id, out _, out _, out _);
 
                 Cleanup(from, to);
-                bool ok = !claimed && afterFailed == before && second && t2.Silver == 500
+                bool ok = !claimed && afterFailed == before && owedLeft == 0 && second && t2.Silver == 500
                        && afterOk - before == 500 && !third;
-                return (ok, ok ? "the failed claim credited nothing and left the mail claimable; the retry paid once"
-                              : $"failedClaimReported={claimed}, creditedOnFailure={afterFailed - before}, "
+                return (ok, ok ? "the failed claim credited nothing, owed nothing and left the mail claimable; the retry paid once"
+                              : $"failedClaimReported={claimed}, creditedOnFailure={afterFailed - before}, owedLeft={owedLeft}, "
                                 + $"retry={second} ({why2}), creditedOnRetry={afterOk - before}, thirdClaim={third}");
+            });
+
+            Check("Rollback: an unclaimed-attachment sweep that cannot be written leaves the attachment escrowed and owes nothing", () =>
+            {
+                string from = User("s"), to = User("r");
+                if (!TreasuryStore.DepositSilver(from, 5000, "seed")) return (false, "seed");
+                long id = MailStore.Send(from, to, "subject", "body", 300, null, null, out _, out _, out string why);
+                if (id == 0) return (false, "send: " + why);
+
+                long later = DateTime.UtcNow.Ticks + TimeSpan.FromDays(3650).Ticks;
+                long before = SilverOf(from);
+                int owedBefore = MailStore.PendingPayoutCountForTest, failedReturned;
+                using (JsonFileStore.FailWritesForTest(FailOnly(KmhDataPaths.MailFile)))
+                    failedReturned = MailStore.SweepUnclaimedAttachments(later).Count;
+                JsonFileStore.ClearFailureStateForTest();
+                int owedLeft = MailStore.PendingPayoutCountForTest - owedBefore;
+                long afterFailed = SilverOf(from);
+
+                // Still escrowed, so the next pass returns it, and only once.
+                bool swept = MailStore.SweepUnclaimedAttachments(later).Exists(e => e.Id == id);
+                long afterOk = SilverOf(from);
+                bool claimAfter = MailStore.Claim(to, id, out _, out _, out _);
+
+                Cleanup(from, to);
+                bool ok = failedReturned == 0 && owedLeft == 0 && afterFailed == before && swept && afterOk - before == 300 && !claimAfter;
+                return (ok, ok ? "the failed sweep returned nothing and owed nothing; the next pass returned 300 once"
+                              : $"failedReturned={failedReturned}, owedLeft={owedLeft}, returnedOnFailure={afterFailed - before}, "
+                                + $"sweptAfter={swept}, returnedAfter={afterOk - before}, claimableAfter={claimAfter}");
             });
 
             Check("Rollback: a mail recall that cannot be written returns nothing to the sender", () =>
@@ -274,15 +297,15 @@ namespace KMHServerAddon.Maintenance
                 using (JsonFileStore.FailWritesForTest(FailOnly(KmhDataPaths.MailFile)))
                 {
                     string from = User("s"), to = User("r");
-                    // Seeded, not asserted: this check is about the flag the scope leaves behind, not the mail.
-                    degradedDuring = TreasuryStore.DepositSilver(from, 100, "seed");
-                    MailStore.Send(from, to, "s", "b", 0, null, null, out _, out _, out _);
+                    if (!TreasuryStore.DepositSilver(from, 100, "seed")) return (false, "seed");
+                    // Enough failed mail saves in a row to trip the flag, so its clearing is actually observed.
+                    for (int i = 0; i < 4; i++) MailStore.Send(from, to, "s", "b", 0, null, null, out _, out _, out _);
+                    degradedDuring = KmhMaintenanceGate.PersistenceDegraded;
                     Cleanup(from, to);
                 }
                 bool clearAfter = !KmhMaintenanceGate.PersistenceDegraded;
                 return (degradedDuring && clearAfter,
-                        clearAfter ? "the injected failure is fully cleared when the scope ends"
-                                   : "the persistence-degraded flag survived the injection scope");
+                        $"degraded during the failures={degradedDuring}, cleared when the scope ends={clearAfter}");
             });
 
             return r;

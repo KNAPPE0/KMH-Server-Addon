@@ -18,7 +18,7 @@ Config/. The addon creates the rest on first run:
     World.json         global event / quest scheduler tuning
     Maintenance.json   automatic-backup + boot integrity-scan settings
     Transport.json     KMH API transport (port, auth, client debug uplink); limits in Advanced
-    Features.json      turn whole systems on/off
+    Features.json      turn whole systems on/off, and the fourth game speed (FourthSpeed)
     Chat.json          KMH chat retention, rate limits, image/video policy
     Mail.json          player mail limits + optional attachment fee
     Federation.json    Guild Federation on this server - local bonus ceilings, objective rewards
@@ -32,8 +32,8 @@ Config/. The addon creates the rest on first run:
   'kmh config' prints every area and what you have changed from default;
   'kmh config <area> all' prints every field. That is easier than reading JSON.
 
-  Icons/         Discord embed icons (ships pre-filled; swap in your own)
-  Treasury/      personal + guild vault balances
+  Treasury/      personal + guild vaults: Vaults/ (one file per vault), Blobs/ (saved gear),
+                 TreasuryMeta.json (fees and hand-overs); see "Treasury storage" in SETUP.txt
   Marketplace/   open listings + lifetime trade stats
   Quests/        open / claimed / submitted quests
   Guilds/        membership, ranks, perks, alliances, MOTD, contributions
@@ -62,7 +62,8 @@ Config/. The addon creates the rest on first run:
   History/       recorded state changes ('kmh history'), kept 3 months
   Migrations/    migration journal + the last upgrade report
   RwtConfigBackup/ last-good copies of RWT's own configs (preflight self-heal)
-  MediaCache/    converted chat media - regenerable, wiped every boot
+  MediaCache/    converted chat images (cleared every start) and downloaded videos in
+                 Video/ (kept until Media.json's video cache limits remove them)
   Snapshots/     operator snapshots ('kmh snapshot-*')
   Debug/         diagnostic logs, including client debug uplink
   Reports/       bug reports and suggestions players sent ('kmh reports'), newest 300 for 90 days
@@ -79,12 +80,15 @@ To activate the Discord bridge
    Bot > Token field. Set channel ids as desired (blank = off).
    To keep the token out of the file entirely, leave Bot > Token blank and set
    the KMH_DISCORD_BOT_TOKEN environment variable instead - it wins, and the
-   config is never rewritten with the secret.
-3. Save, restart KMHServerAddon.exe.
+   config is never rewritten with the secret. On the bot's page in the
+   Developer Portal, turn on Message Content Intent.
+3. Save, restart KMHServerAddon.exe. 'kmh doctor' checks the token, the
+   connection and every id against Discord; 'kmh discord test' posts a test
+   line to the Admin channel. SETUP.txt covers Discord linking and
+   Roles.TrustGuildAdministrators.
 
 Without that file the bridge is silently disabled - every other KMH
-feature runs normally. The embeds attach the images in Icons/; drop your
-own PNGs there (see Icons/README.txt for the names) or keep the bundled set.
+feature runs normally.
 
 
 Notes
@@ -94,6 +98,9 @@ Every file is JSON. Hand-editing Config/ is expected; the state folders
 are written by the addon - edit them only with the server stopped so
 writes don't race. The load path tolerates missing files and fields
 (defaults apply), so deleting a state file just resets that system.
+Never delete anything in Treasury/, whose files only make sense
+together, or in Moderation/, which holds bans and freezes: restore
+those from KMH-Data-Backups instead.
 
 Back this whole folder up alongside RWT's own Backups/ folder - a
 complete server backup needs both. KMH also auto-snapshots this folder

@@ -67,7 +67,15 @@ if (Test-Path $globalCfg) {
 }
 
 Remove-Inherited (Join-Path $data "Identity")       "Global signing identity and registration"
-Remove-Inherited (Join-Path $data ".kmh-meta.json") "ServerId"
+# Only the parent's id goes: deleting the file also drops ConfigSchema, and the clone would rerun every config migration.
+$meta = Join-Path $data ".kmh-meta.json"
+if (Test-Path $meta) {
+    $m = Get-Content $meta -Raw | ConvertFrom-Json
+    if ($m.ServerId) {
+        if (-not $WhatIf) { $m.ServerId = ""; $m | ConvertTo-Json -Depth 4 | Set-Content $meta -Encoding utf8 }
+        Add-Cleared "ServerId"
+    }
+}
 
 foreach ($d in @("Debug", "Snapshots", "MediaCache", "History", "Ledger", "Migrations")) {
     Remove-Inherited (Join-Path $data $d) "$d"

@@ -8,9 +8,9 @@ namespace KMHServerAddon.Features.Marketplace
         public static void Register()
         {
             KmhRouter.RegisterHandler(KmhProtocol.Kind.MarketplaceRequest, OnRequest);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.MarketplaceBuy,     OnBuy);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.MarketplaceCancel,  OnCancel);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.MarketplacePost,    OnPost);
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.MarketplaceBuy,     Util.KmhTradeThrottle.Wrap("market", OnBuy));
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.MarketplaceCancel,  Util.KmhTradeThrottle.Wrap("market", OnCancel));
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.MarketplacePost,    Util.KmhTradeThrottle.Wrap("market", OnPost));
         }
 
         private static void OnRequest(ServerClient client, KmhEnvelope env)
@@ -75,12 +75,8 @@ namespace KMHServerAddon.Features.Marketplace
                 ServerLog.Info($"Marketplace: {username} bought x{boughtQty} of listing #{listingId} for {paidSilver}s");
                 // The client only said "request sent", and every other value move answers its actor.
                 KmhRouter.Notify(client, "positive", $"Bought x{boughtQty} for {Util.SilverFmt.Format(paidSilver)} - the goods are in your treasury.");
-                BroadcastSnapshot();
                 SendTreasurySnapshotTo(client);
-                PushTreasuryTo(sellerUsername);
-                if (!string.Equals(sellerUsername, username, System.StringComparison.OrdinalIgnoreCase))
-                    Features.Notifications.KmhNotify.ToUser(sellerUsername, "positive", "Marketplace sale",
-                        "One of your marketplace listings sold - the silver is in your treasury.");
+                AfterSale(username, sellerUsername);
             }
             else
             {
@@ -116,13 +112,60 @@ namespace KMHServerAddon.Features.Marketplace
         {
             string username = client?.GetData<UserFile>()?.Username;
             if (string.IsNullOrEmpty(username)) return;
+            KmhRouter.SharedReply kept = KeptReply(username, System.DateTime.UtcNow.Ticks);
+            if (kept != null) { kept.SendTo(client); return; }
             Dto.MarketplaceSnapshot snapshot = MarketplaceStore.BuildSnapshot(username);
             KmhRouter.SendTo(client, KmhProtocol.Kind.MarketplaceSnapshot, snapshot);
+        }
+
+        // An open window asks every 12 s; between changes, viewers who see the same listings share one encoded frame.
+        internal static readonly System.TimeSpan KeptFor = System.TimeSpan.FromSeconds(30);
+        // Each kept frame holds the whole board, so only this many guilds' frames are held at once.
+        internal static int MaxKept = 16;
+        internal static int KeptCount { get { lock (_kept) return _kept.Count; } }
+        private sealed class Kept { public KmhRouter.SharedReply Reply; public long Generation, AtTicks; public string Reach; }
+        private static readonly System.Collections.Generic.Dictionary<string, Kept> _kept
+            = new System.Collections.Generic.Dictionary<string, Kept>(System.StringComparer.Ordinal);
+
+        // Null where only a build of its own is safe: a seller of non-public listings, a visibility hook, no caller.
+        internal static KmhRouter.SharedReply KeptReply(string username, long nowTicks)
+        {
+            System.Collections.Generic.HashSet<string> sellers = MarketplaceStore.SellersWithGuildOnlyListings();
+            string key = MarketplaceStore.ShareKeyFor(username, sellers);
+            if (key == null) return null;
+            long generation = MarketplaceStore.Generation;
+            // Who sees a guild-only post moves with guilds and alliances, which no marketplace save records.
+            string reach = Guilds.GuildStore.ReachOf(username, sellers).Fingerprint()
+                         + "\u0003" + Economy.EconomyConfig.Current.Marketplace.TaxPercent;
+            lock (_kept)
+            {
+                if (_kept.TryGetValue(key, out Kept k) && k.Generation == generation && k.Reach == reach
+                    && nowTicks >= k.AtTicks && nowTicks - k.AtTicks < KeptFor.Ticks)
+                    return k.Reply;
+            }
+            var made = new KmhRouter.SharedReply(KmhProtocol.Kind.MarketplaceSnapshot, MarketplaceStore.BuildSnapshot(username));
+            // A change during the build makes this frame one that no later lookup would accept, so it is not kept.
+            if (MarketplaceStore.Generation != generation) return made;
+            lock (_kept)
+            {
+                string oldest = null;
+                foreach (string held in new System.Collections.Generic.List<string>(_kept.Keys))
+                {
+                    Kept h = _kept[held];
+                    if (h.Generation < generation || nowTicks < h.AtTicks || nowTicks - h.AtTicks >= KeptFor.Ticks) _kept.Remove(held);
+                    else if (held != key && (oldest == null || h.AtTicks < _kept[oldest].AtTicks)) oldest = held;
+                }
+                if (_kept.TryGetValue(key, out Kept newer) && newer.Generation > generation) return made;
+                if (!_kept.ContainsKey(key) && _kept.Count >= System.Math.Max(1, MaxKept) && oldest != null) _kept.Remove(oldest);
+                _kept[key] = new Kept { Reply = made, Generation = generation, AtTicks = nowTicks, Reach = reach };
+            }
+            return made;
         }
 
         // The seller set is derived once here, not per recipient, or every viewer costs another full snapshot build.
         internal static void BroadcastSnapshot()
         {
+            MarketplaceStore.NoteChanged();
             Maintenance.KmhInvalidation.MarketplaceAnnounced();
             System.Collections.Generic.HashSet<string> guildOnlySellers = MarketplaceStore.SellersWithGuildOnlyListings();
             KmhRouter.BroadcastToInterested(KmhProtocol.Kind.MarketplaceSnapshot,
@@ -130,19 +173,18 @@ namespace KMHServerAddon.Features.Marketplace
                 u => MarketplaceStore.BuildSnapshot(u));
         }
 
-        private static void SendTreasurySnapshotTo(ServerClient client)
-        {
-            string username = client?.GetData<UserFile>()?.Username;
-            if (string.IsNullOrEmpty(username)) return;
-            Treasury.Dto.TreasurySnapshot snapshot = Treasury.TreasuryStore.GetSnapshotFor(username);
-            KmhRouter.SendTo(client, KmhProtocol.Kind.TreasurySnapshot, snapshot);
-        }
+        private static void SendTreasurySnapshotTo(ServerClient client) => Treasury.TreasuryHandler.SendSnapshotTo(client);
 
-        internal static void PushTreasuryTo(string username)
+        internal static void PushTreasuryTo(string username) => Treasury.TreasuryHandler.PushTo(username);
+
+        // A sale reaches the same consequences whoever asked for it (a player or an extension): every board, the seller's vault, the seller told.
+        internal static void AfterSale(string buyer, string seller)
         {
-            if (string.IsNullOrEmpty(username)) return;
-            Treasury.Dto.TreasurySnapshot snapshot = Treasury.TreasuryStore.GetSnapshotFor(username);
-            KmhRouter.SendToUsername(username, KmhProtocol.Kind.TreasurySnapshot, snapshot);
+            BroadcastSnapshot();
+            PushTreasuryTo(seller);
+            if (!string.Equals(seller, buyer, System.StringComparison.OrdinalIgnoreCase))
+                Features.Notifications.KmhNotify.ToUser(seller, "positive", "Marketplace sale",
+                    "One of your marketplace listings sold - the silver is in your treasury.");
         }
     }
 }

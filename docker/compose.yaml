@@ -1,0 +1,33 @@
+# Colony Nexus server. Copy .env.example to .env, set at least KMH_SERVER_NAME, then: docker compose up -d
+name: colony-nexus
+
+services:
+  colony-nexus:
+    image: ghcr.io/knappe0/kmh-server-addon:${KMH_IMAGE_TAG:-1.4.0}
+    container_name: ${KMH_CONTAINER_NAME:-colony-nexus}
+    restart: unless-stopped
+    env_file: .env
+    # The same port number inside and outside: players and the Colony Nexus client are told these numbers.
+    ports:
+      - "${KMH_GAME_PORT:-25555}:${KMH_GAME_PORT:-25555}/tcp"
+      - "${KMH_API_PORT:-5099}:${KMH_API_PORT:-5099}/tcp"
+    volumes:
+      - colony-nexus-data:/data
+    # The server saves on SIGINT; give it time to finish before Docker forces it.
+    stop_signal: SIGINT
+    stop_grace_period: 120s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # exec: the server loads a helper it writes here (Docker mounts a tmpfs noexec otherwise).
+    tmpfs:
+      - /tmp:exec,mode=1777,size=256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  colony-nexus-data:

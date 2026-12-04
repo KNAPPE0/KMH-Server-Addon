@@ -102,6 +102,17 @@ namespace KMHServerAddon.SubProtocol
             r.Add(("Transport: a peer cannot hold more transfers open than the limit allows",
                    floodWhy != null, floodWhy ?? "the concurrency cap did not refuse anything"));
 
+            var rows = new List<object>();
+            for (int i = 0; i < 6000; i++) rows.Add(new { id = i, item = "MeleeWeapon_LongSword", seller = "trader" + (i % 40), price = 1000 + i % 97 });
+            var plain = KmhRouter.FragmentsForTest("kmh.selftest.big", rows, 64 * 1024, deflate: false);
+            var packed = KmhRouter.FragmentsForTest("kmh.selftest.big", rows, 64 * 1024, deflate: true);
+            long plainBytes = 0, packedBytes = 0;
+            foreach (var f in plain ?? new List<Features.Transport.KmhApiServer.Framed>()) plainBytes += f.BodyBytes;
+            foreach (var f in packed ?? new List<Features.Transport.KmhApiServer.Framed>()) packedBytes += f.BodyBytes;
+            bool fit = packed != null && packed.TrueForAll(f => f.BodyBytes <= 64 * 1024);
+            r.Add(("Transport: fragments to a peer that inflates frames are deflated, and each still fits one frame",
+                   plain != null && plain.Count > 1 && fit && packedBytes * 2 < plainBytes, $"{plain?.Count} parts: raw {plainBytes} bytes, deflated {packedBytes}"));
+
             return r;
         }
     }

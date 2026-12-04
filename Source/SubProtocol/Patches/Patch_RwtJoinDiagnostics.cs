@@ -125,6 +125,21 @@ namespace KMHServerAddon.SubProtocol.Patches
             return (missing, notAllowed);
         }
 
+        // Newer RimWorld Together compares ModIDs (folder names), so a hand copy of a Workshop mod is refused despite its name.
+        internal static (List<string> missing, List<string> notAllowed) MismatchById(IReadOnlyList<(string name, string id, bool required)> server,
+                                                                                    IReadOnlyList<(string name, string id)> client)
+        {
+            server ??= new (string, string, bool)[0];
+            client ??= new (string, string)[0];
+            var have = new HashSet<string>(client.Where(c => c.id != null).Select(c => c.id), StringComparer.Ordinal);
+            var listed = new HashSet<string>(server.Where(s => s.id != null).Select(s => s.id), StringComparer.Ordinal);
+            List<string> missing = server.Where(s => s.required && s.id != null && !have.Contains(s.id)).Select(s => Label(s.name, s.id)).ToList();
+            List<string> notAllowed = client.Where(c => c.id != null && !listed.Contains(c.id)).Select(c => Label(c.name, c.id)).Distinct().ToList();
+            return (missing, notAllowed);
+        }
+
+        private static string Label(string name, string id) => $"{Clip(name, 30)} ({Clip(id, 30)})";
+
         internal static string Describe(List<string> missing, List<string> notAllowed)
         {
             var parts = new List<string>();
@@ -183,8 +198,14 @@ namespace KMHServerAddon.SubProtocol.Patches
         private static bool Prepare() => Target() != null;
         private static MethodBase TargetMethod() => Target();
 
+        private static readonly Lazy<bool> ById = new Lazy<bool>(() => ComparesIds(KMHServerAddon.Maintenance.KmhIlReader.CallsMadeBy(Target())));
+        internal static bool MatchesById => ById.Value;
+
+        internal static bool ComparesIds(List<string> calls)
+            => calls.Contains("get_ModID") && !calls.Contains("get_ModName") && !calls.Contains("get_FileName");
+
 #if RWT_RT
-        // Before RimWorld Together's own name check, which runs unchanged: a renamed Workshop mod takes the listed name.
+        // Before RimWorld Together's own check, which runs unchanged; where it compares names, a renamed mod takes the listed name.
         [HarmonyPrefix]
         private static void Prefix(ServerClient __0, object __1)
         {
@@ -192,27 +213,37 @@ namespace KMHServerAddon.SubProtocol.Patches
             {
                 System.Collections.IList mine = Entries(Master.ModConfig), theirs = Entries(__1);
                 if (mine == null || theirs == null) return;
-                var server = new List<(string name, string id)>();
-                foreach (object m in mine) server.Add((Name(m), Str(m, "ModID")));
-                var client = new List<(string name, string id)>();
-                foreach (object m in theirs) client.Add((Name(m), Str(m, "ModID")));
-                string user = __0?.GetData<UserFile>()?.Username ?? "";
-                foreach ((int index, string from, string to) in JoinDiagnostics.Renames(server, client))
-                {
-                    if (!SetName(theirs[index], to)) continue;
-                    client[index] = (to, client[index].id);
-                    JoinDiagnostics.Record(__0?.IP, user, "renamed mod matched by Workshop id",
-                        $"'{JoinDiagnostics.Clip(from, JoinDiagnostics.MaxModName)}' is listed here as '{JoinDiagnostics.Clip(to, JoinDiagnostics.MaxModName)}' (Workshop id {client[index].id}); update Configs/ModConfig.json to the new name");
-                }
-                var required = new List<(string name, bool required)>();
-                foreach (object m in mine) required.Add((Name(m), string.Equals(Prop(m, "Type")?.GetValue(m)?.ToString(), "Required", StringComparison.Ordinal)));
-                var (missing, notAllowed) = JoinDiagnostics.Mismatch(required, client.Select(c => c.name).ToList());
-                JoinDiagnostics.RememberModDetail(__0, JoinDiagnostics.Describe(missing, notAllowed));
+                JoinDiagnostics.RememberModDetail(__0, Inspect(mine, theirs, __0));
             }
             catch (Exception ex) { ServerLog.Warn($"Join: mod identity check skipped ({ex.GetType().Name}); RimWorld Together's own check still runs."); }
         }
 
+        private static string Inspect(System.Collections.IList mine, System.Collections.IList theirs, ServerClient joining)
+        {
+            var server = new List<(string name, string id)>();
+            foreach (object m in mine) server.Add((Name(m), Str(m, "ModID")));
+            var client = new List<(string name, string id)>();
+            foreach (object m in theirs) client.Add((Name(m), Str(m, "ModID")));
+            string user = joining?.GetData<UserFile>()?.Username ?? "";
+            var renames = MatchesById ? new List<(int, string, string)>() : JoinDiagnostics.Renames(server, client);
+            foreach ((int index, string from, string to) in renames)
+            {
+                if (!SetName(theirs[index], to)) continue;
+                client[index] = (to, client[index].id);
+                JoinDiagnostics.Record(joining?.IP, user, "renamed mod matched by Workshop id",
+                    $"'{JoinDiagnostics.Clip(from, JoinDiagnostics.MaxModName)}' is listed here as '{JoinDiagnostics.Clip(to, JoinDiagnostics.MaxModName)}' (Workshop id {client[index].id}); update Configs/ModConfig.json to the new name");
+            }
+            var required = new List<(string name, string id, bool required)>();
+            foreach (object m in mine) required.Add((Name(m), Str(m, "ModID"), string.Equals(Prop(m, "Type")?.GetValue(m)?.ToString(), "Required", StringComparison.Ordinal)));
+            var (missing, notAllowed) = MatchesById
+                ? JoinDiagnostics.MismatchById(required, client)
+                : JoinDiagnostics.Mismatch(required.Select(s => (s.name, s.required)).ToList(), client.Select(c => c.name).ToList());
+            return JoinDiagnostics.Describe(missing, notAllowed);
+        }
+
         internal static void PrefixForTest(ServerClient client, object clientConfig) => Prefix(client, clientConfig);
+
+        internal static string DetailForTest(object clientConfig) => Inspect(Entries(Master.ModConfig), Entries(clientConfig), null);
 
         // By name, as ModProfile reads them: RimWorld Together renamed these members between builds of this generation.
         private static System.Collections.IList Entries(object config) => Prop(config, "ModConfigs")?.GetValue(config) as System.Collections.IList;
@@ -378,8 +409,13 @@ namespace KMHServerAddon.SubProtocol.Patches
 #if RWT_RT
         internal static MethodBase Target()
             => AccessTools.Method(typeof(PM_Guilds).Assembly.GetType(typeof(PM_Guilds).Namespace + ".GuildManagerH"), "GetGuildFromName", new[] { typeof(string) });
+
+        // RWT 26.11.21.1 (1) looks guilds up by the player's hash and handles no guild itself; there is nothing to patch.
+        internal static MethodBase UpstreamLookup()
+            => AccessTools.Method(typeof(PM_Guilds).Assembly.GetType(typeof(PM_Guilds).Namespace + ".GuildManagerH"), "GetGuildFromHash", new[] { typeof(string) });
 #else
         internal static MethodBase Target() => null;
+        internal static MethodBase UpstreamLookup() => null;
 #endif
         private static bool Prepare() => Target() != null;
         private static MethodBase TargetMethod() => Target();

@@ -11,10 +11,19 @@ namespace KMHServerAddon.AdminCommands
         private const int ListRows = 20;
         internal const int MaxNoteChars = 500;
 
-        public static void Run(string[] args, Action<string> reply)
+        // Forwarding is the owner's disclosure choice; turning it off or reading reports stays at admin tier.
+        internal static bool SendsOffServer(string[] args)
+        {
+            string sub = args != null && args.Length > 1 ? args[1].Trim().ToLowerInvariant() : "list";
+            string arg = args != null && args.Length > 2 ? args[2].Trim().ToLowerInvariant() : "";
+            return (sub == "forward" && arg == "on") || sub == "retry";
+        }
+
+        public static void Run(string[] args, Action<string> reply, string actor = "console")
         {
             string sub = args != null && args.Length > 1 ? args[1].ToLowerInvariant() : "list";
             string arg = args != null && args.Length > 2 ? args[2] : "";
+            if (SendsOffServer(args)) Diagnostics.ServerLog.Warn($"Reports: '{actor}' ran 'kmh reports {sub} {arg}'.".Replace("  ", " "));
             switch (sub)
             {
                 case "list":    List(arg, reply); break;
@@ -136,12 +145,13 @@ namespace KMHServerAddon.AdminCommands
 
             string note = args.Length > noteAt ? string.Join(" ", args, noteAt, args.Length - noteAt) : null;
             string before = r.StatusOrNew;
-            r.Status = state;
-            r.StatusAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            if (note != null) r.StaffNote = ReportText.Clean(note, MaxNoteChars, multiline: false);
-            if (!ReportStore.Update(r)) { reply("The report could not be written - nothing changed."); return; }
-            reply($"Report {ReportText.Short(r.ReportId)}: {before} -> {state}"
-                + (note != null ? $" (note: {r.StaffNote})" : string.IsNullOrEmpty(r.StaffNote) ? "" : $" (note kept: {r.StaffNote})"));
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            string cleaned = note != null ? ReportText.Clean(note, MaxNoteChars, multiline: false) : null;
+            // Read and written under the store's lock, or a "sent" the forwarder wrote meanwhile is undone and sent again.
+            StoredReport saved = ReportStore.Change(r.ReportId, x => { x.Status = state; x.StatusAtUnix = now; if (cleaned != null) x.StaffNote = cleaned; });
+            if (saved == null) { reply("The report could not be written - nothing changed."); return; }
+            reply($"Report {ReportText.Short(saved.ReportId)}: {before} -> {state}"
+                + (note != null ? $" (note: {saved.StaffNote})" : string.IsNullOrEmpty(saved.StaffNote) ? "" : $" (note kept: {saved.StaffNote})"));
         }
 
         private static void Delete(string idOrPrefix, Action<string> reply)

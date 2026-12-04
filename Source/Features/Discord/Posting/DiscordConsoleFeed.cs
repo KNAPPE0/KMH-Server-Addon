@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -91,7 +92,7 @@ namespace KMHServerAddon.Features.Discord
         }
 
         // Mirrors RWT's own filter, so Discord never receives a line the server console would have suppressed.
-        private static bool PassesVerbosity(Printer.Verbosity v)
+        internal static bool PassesVerbosity(Printer.Verbosity v)
         {
             int configured;
             try { configured = Master.ServerConfig?.Verbosity ?? 0; }
@@ -100,6 +101,7 @@ namespace KMHServerAddon.Features.Discord
             {
                 case Printer.Verbosity.Verbose: return configured >= 1;
                 case Printer.Verbosity.Extreme: return configured >= 2;
+                case (Printer.Verbosity)3:      return configured >= 3;   // Ludicrous, a name the RT reference build predates
                 default:                        return true;
             }
         }
@@ -109,21 +111,58 @@ namespace KMHServerAddon.Features.Discord
             if (_queue.IsEmpty) return;
             ulong ch = cfg.AdminChannelId;
             if (ch == 0) { while (_queue.TryDequeue(out _)) { } return; } // no channel - drain, never accumulate
+            // The last flush is still posting; these lines wait in the bounded queue so order holds.
+            if (_posting != null && !_posting.IsCompleted) return;
 
-            StringBuilder sb = new StringBuilder();
-            int taken = 0;
-            while (taken < MaxLinesPerFlush && _queue.TryDequeue(out string line))
+            var lines = new List<string>();
+            while (lines.Count < MaxLinesPerFlush && _queue.TryDequeue(out string line)) lines.Add(line);
+            if (_dropped > 0) { lines.Add($"…({_dropped} earlier lines dropped)"); _dropped = 0; }
+            List<string> blocks = Blocks(lines, BlockChars);
+            if (blocks.Count > 0) _posting = Task.Run(() => PostInOrderAsync(ch, blocks));
+        }
+
+        private static Task _posting;
+        internal const int BlockChars = 1900;
+
+        private static async Task PostInOrderAsync(ulong ch, List<string> blocks)
+        {
+            foreach (string b in blocks)
             {
-                if (sb.Length + line.Length + 1 > 1900) { PostBlock(ch, sb.ToString()); sb.Clear(); }
-                sb.Append(line).Append('\n');
-                taken++;
+                try { await DiscordBridge.PostToChannelAsync(ch, Block(b)).ConfigureAwait(false); }
+                catch (Exception ex) { ServerLog.Verbose($"Console feed: post failed: {ex.Message}"); }
             }
-            if (_dropped > 0) { sb.Append($"…({_dropped} earlier lines dropped)\n"); _dropped = 0; }
-            if (sb.Length > 0) PostBlock(ch, sb.ToString());
+        }
+
+        // A stack trace can be one line of thousands of chars, so long lines are cut into pieces that fit.
+        internal static List<string> Blocks(IEnumerable<string> lines, int max)
+        {
+            var blocks = new List<string>();
+            var sb = new StringBuilder();
+            foreach (string raw in lines)
+            {
+                string rest = raw ?? "";
+                do
+                {
+                    int take = Math.Min(rest.Length, max - 1);
+                    if (take > 0 && take < rest.Length && char.IsHighSurrogate(rest[take - 1])) take--;
+                    string piece = rest.Substring(0, take);
+                    rest = rest.Substring(take);
+                    if (sb.Length > 0 && sb.Length + piece.Length + 1 > max) EndBlock(blocks, sb);
+                    sb.Append(piece).Append('\n');
+                }
+                while (rest.Length > 0);
+            }
+            EndBlock(blocks, sb);
+            return blocks;
+        }
+
+        private static void EndBlock(List<string> blocks, StringBuilder sb)
+        {
+            string block = sb.ToString();
+            sb.Clear();
+            if (!string.IsNullOrWhiteSpace(block)) blocks.Add(block);
         }
 
         internal static string Block(string body) => $"```\n{DiscordText.NoFenceBreak(body).TrimEnd()}\n```";
-
-        private static void PostBlock(ulong ch, string body) => DiscordBridge.PostToChannel(ch, Block(body));
     }
 }

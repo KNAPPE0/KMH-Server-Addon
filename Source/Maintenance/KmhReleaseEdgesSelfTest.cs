@@ -58,6 +58,14 @@ namespace KMHServerAddon.Maintenance
                 return (watching && !early && fired, $"watching={watching} fired-early={early} fired-after-exit={fired}");
             });
 
+            // A launcher that is a container's first process takes the server with it when it stops waiting.
+            Check("launcher: a stop is waited out past the server's three bounded waits and its flush", () =>
+            {
+                int steps = 3 * KmhShutdown.StepWaitSeconds * 1000;
+                bool ok = KmhParentWatch.StopWaitMs >= steps + 15_000 && KmhParentWatch.StopWaitMs < 90_000;
+                return (ok, $"launcher waits {KmhParentWatch.StopWaitMs} ms; the server may spend {steps} ms before its flush; systemd allows 90000 ms");
+            });
+
             Check("launcher: a launcher already gone stops the server at once; no launcher means no watch", () =>
             {
                 int calls = 0;
@@ -81,10 +89,73 @@ namespace KMHServerAddon.Maintenance
                           && psi.Environment[KmhParentWatch.ParentVar] == Environment.ProcessId.ToString();
                 return (watches && forwards && named, $"child watches={watches} launcher forwards={forwards} launcher named={named}");
             });
+
+            Check("restart: 'dotnet Server.dll' relaunches with the dll, an apphost without its own name", () =>
+            {
+                string viaDotnet = string.Join(" ", KmhRestart.RelaunchArguments("/usr/bin/dotnet", new[] { "/srv/rw/Server.dll", "-port", "25555" }));
+                string viaWinHost = string.Join(" ", KmhRestart.RelaunchArguments(@"C:\dotnet\dotnet.exe", new[] { @"C:\rw\Server.dll" }));
+                string apphost = string.Join(" ", KmhRestart.RelaunchArguments("/srv/rw/Server", new[] { "/srv/rw/Server", "-port", "25555" }));
+                bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.Maintenance.KmhRestart", "TrySpawn").Contains("RelaunchInfo")
+                          && KmhIlReader.CallsMadeBy("KMHServerAddon.Maintenance.KmhRestart", "RelaunchInfo").Contains("RelaunchArguments");
+                bool ok = viaDotnet == "/srv/rw/Server.dll -port 25555" && viaWinHost == @"C:\rw\Server.dll" && apphost == "-port 25555" && wired;
+                return (ok, $"dotnet='{viaDotnet}' win='{viaWinHost}' apphost='{apphost}' wired={wired}");
+            });
+
+            // Unsupervised, the launcher exits with the server it started; a successor still naming it stopped itself at once.
+            Check("restart: the relaunched server does not watch the launcher the old one had", () =>
+            {
+                string had = Environment.GetEnvironmentVariable(KmhParentWatch.ParentVar);
+                try
+                {
+                    Environment.SetEnvironmentVariable(KmhParentWatch.ParentVar, "424242");
+                    var psi = KmhRestart.RelaunchInfo("/srv/rw/Server");
+                    bool dropped = !psi.Environment.ContainsKey(KmhParentWatch.ParentVar) && psi.Environment.ContainsKey(KmhRestart.DelayVar);
+                    return (dropped, dropped ? "" : "THE NEW SERVER EXITS AS SOON AS IT SEES THE OLD LAUNCHER GONE");
+                }
+                finally { Environment.SetEnvironmentVariable(KmhParentWatch.ParentVar, had); }
+            });
         }
 
         private static void Integrity(Action<string, Func<(bool, string)>> Check)
         {
+            // The scan streams each file instead of building a DOM, so it must reach JToken.Parse's verdict on every shape.
+            Check("integrity: the streamed scan calls a file empty, valid or corrupt exactly as a full parse does, truncation included", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "kmh-scan-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    string[] samples =
+                    {
+                        "{\"a\":[1,{\"b\":2}]}", "[]", "null", "42", "  \r\n ", "", "﻿{\"x\":1}", "{\"a\": [1, 2", "{\"a\": 1",
+                        "[1, {\"b\": 2}", "{\"a\": \"cut", "{} trailing", "{}{}", "not json", "{\"a\":1,}", "/* note */ {\"a\":1}",
+                    };
+                    var files = new List<KmhDataPaths.DataFile>();
+                    for (int i = 0; i < samples.Length; i++)
+                    {
+                        string p = Path.Combine(dir, "s" + i + ".json");
+                        File.WriteAllText(p, samples[i]);
+                        files.Add(new KmhDataPaths.DataFile("s" + i, p, false));
+                    }
+                    KmhDataIntegrity.ScanResult scan = KmhDataIntegrity.Scan(files, 99);
+                    var wrong = new List<string>();
+                    for (int i = 0; i < samples.Length; i++)
+                    {
+                        string text = samples[i].TrimStart((char)0xFEFF);
+                        KmhDataIntegrity.State want;
+                        if (string.IsNullOrWhiteSpace(text)) want = KmhDataIntegrity.State.Empty;
+                        else
+                        {
+                            try { Newtonsoft.Json.Linq.JToken.Parse(text); want = KmhDataIntegrity.State.Ok; }
+                            catch (Exception) { want = KmhDataIntegrity.State.Corrupt; }
+                        }
+                        if (scan.Files[i].State != want) wrong.Add($"'{samples[i]}' read {scan.Files[i].State}, a full parse says {want}");
+                    }
+                    return (wrong.Count == 0, wrong.Count == 0 ? $"{samples.Length} shapes agree" : string.Join("; ", wrong));
+                }
+                finally { try { Directory.Delete(dir, true); } catch { } }
+            });
+
             Check("integrity: a file this release introduced is not reported missing on data an older build wrote", () =>
             {
                 string dir = Path.Combine(Path.GetTempPath(), "kmh-since-" + Guid.NewGuid().ToString("N").Substring(0, 8));
@@ -222,7 +293,7 @@ namespace KMHServerAddon.Maintenance
                 }
                 finally
                 {
-                    KmhGlobalRegistrar.ClearRevokedForTest();
+                    KmhGlobalRegistrar.ClearRevoked();
                     KmhGlobalRegistrar.Reset();
                     KmhGlobalService.Stop();
                     f.GuildFederation = hadFed; f.Guilds = hadGuilds;

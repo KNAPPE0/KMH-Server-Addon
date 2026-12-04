@@ -50,10 +50,12 @@ namespace KMHServerAddon.Features.Global.Treasury
 
         public static bool SaveToDisk()
         {
-            lock (_lock) _revision++;
             lock (_lock)
+            {
+                _revision++;
                 return JsonFileStore.Save(KmhDataPaths.ConnectedTreasuryFile,
-                                             new PersistedState { NextSeq = _nextSeq, Ops = new List<ConnectedOp>(_ops) });
+                                          new PersistedState { NextSeq = _nextSeq, Ops = new List<ConnectedOp>(_ops) });
+            }
         }
 
         private static long SeqOf(string id)
@@ -78,19 +80,24 @@ namespace KMHServerAddon.Features.Global.Treasury
             => KmhServerIdentity.Id + ":" + _runToken + ":t" + (_nextSeq++).ToString("x");
 
         // Null when unwritten: the caller must refuse, since an op nobody wrote down cannot be reconciled after a crash.
+        // Returned already claimed by the caller (ReleaseWork when done): a reconcile that saw it first would cancel it
+        // as never escrowed while the caller went on to escrow against the cancelled op.
         public static ConnectedOp Open(string player, string userId, string kind, long amount, string grant = "")
-            => OpenCore(player, userId, kind, amount, ConnectedOpScope.Personal, null, null, grant);
+            => OpenCore(player, userId, kind, amount, ConnectedOpScope.Personal, null, null, grant, out _);
 
         // Requires the link id, not the name, so a re-issued federation is never moved under its old authority.
-        public static ConnectedOp OpenGuild(string player, string linkId, string guild, string kind, long amount)
+        // inflight: another op is open on the link, decided in the lock that adds this one, so two officers cannot both pass.
+        public static ConnectedOp OpenGuild(string player, string linkId, string guild, string kind, long amount, out bool inflight)
         {
+            inflight = false;
             if (string.IsNullOrEmpty(linkId) || string.IsNullOrEmpty(guild)) return null;
-            return OpenCore(player, linkId, kind, amount, ConnectedOpScope.Guild, linkId, guild);
+            return OpenCore(player, linkId, kind, amount, ConnectedOpScope.Guild, linkId, guild, "", out inflight);
         }
 
         private static ConnectedOp OpenCore(string player, string userId, string kind, long amount, string scope,
-                                            string linkId, string guild, string grant = "")
+                                            string linkId, string guild, string grant, out bool inflight)
         {
+            inflight = false;
             if (string.IsNullOrEmpty(player) || string.IsNullOrEmpty(userId)) return null;
             if (amount <= 0) return null;
             if (string.IsNullOrEmpty(KmhServerIdentity.Id))
@@ -115,11 +122,18 @@ namespace KMHServerAddon.Features.Global.Treasury
                 UpdatedUtcTicks = DateTime.UtcNow.Ticks,
             };
 
-            lock (_lock) { op.Id = NewIdLocked(); _ops.Add(op); }
+            lock (_lock)
+            {
+                if (scope == ConnectedOpScope.Guild && OpenOpForLinkLocked(linkId) != null) { inflight = true; return null; }
+                op.Id = NewIdLocked();
+                _working.TryAdd(op.Id, 0);
+                _ops.Add(op);
+            }
             if (SaveToDisk()) return op;
 
             // The sequence is not stepped back: a gap costs nothing, a reissued id is answered with another op's result.
             lock (_lock) _ops.Remove(op);
+            ReleaseWork(op.Id);
             Diagnostics.ServerLog.Error(
                 $"Connected treasury: refusing {player} a federated operation that could not be written down - no silver was touched.");
             return null;
@@ -181,7 +195,6 @@ namespace KMHServerAddon.Features.Global.Treasury
 
         public static bool TryClaimWork(string opId) => !string.IsNullOrEmpty(opId) && _working.TryAdd(opId, 0);
         public static void ReleaseWork(string opId) { if (!string.IsNullOrEmpty(opId)) _working.TryRemove(opId, out _); }
-        internal static bool IsClaimedForTest(string opId) => _working.ContainsKey(opId ?? "");
 
         private static ConnectedOp FindLocked(string opId)
         {
@@ -230,29 +243,34 @@ namespace KMHServerAddon.Features.Global.Treasury
             return null;
         }
 
-        // Per federation, not per person: two officers acting at once must not open two ops against one vault.
-        public static ConnectedOp OpenOpForLink(string linkId)
+        // A guild with one open cannot disband: its escrow or credit would have no vault to land in or be proved by.
+        public static bool HasOpenGuildOp(string guild)
         {
-            if (string.IsNullOrEmpty(linkId)) return null;
+            if (string.IsNullOrEmpty(guild)) return false;
             lock (_lock)
                 foreach (ConnectedOp o in _ops)
-                    if (o.IsOpen && o.IsGuild && string.Equals(o.LinkId, linkId, StringComparison.Ordinal)) return o;
+                    if (o.IsOpen && o.IsGuild && string.Equals(o.Guild, guild, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        // Per federation, not per person: two officers acting at once must not open two ops against one vault.
+        public static ConnectedOp OpenOpForLink(string linkId) { lock (_lock) return OpenOpForLinkLocked(linkId); }
+
+        private static ConnectedOp OpenOpForLinkLocked(string linkId)
+        {
+            if (string.IsNullOrEmpty(linkId)) return null;
+            foreach (ConnectedOp o in _ops)
+                if (o.IsOpen && o.IsGuild && string.Equals(o.LinkId, linkId, StringComparison.Ordinal)) return o;
             return null;
         }
 
         private static void PruneSettled()
         {
-            bool changed = false;
-            lock (_lock)
-            {
-                int settled = 0;
-                for (int i = _ops.Count - 1; i >= 0; i--) if (!_ops[i].IsOpen) settled++;
-                for (int i = 0; i < _ops.Count && settled > MaxSettledRetained; i++)
-                    if (!_ops[i].IsOpen) { _ops.RemoveAt(i); i--; settled--; changed = true; }
-            }
-            if (changed) SaveToDisk();
+            int dropped;
+            lock (_lock) dropped = Util.KmhRetention.Remove(_ops, Util.KmhRetention.Oldest(_ops, o => !o.IsOpen, MaxSettledRetained));
+            if (dropped > 0) SaveToDisk();
         }
 
-        internal static void ClearForTest() { lock (_lock) { _ops.Clear(); _nextSeq = 1; _revision = 0; } }
+        internal static void ClearForTest() { lock (_lock) { _ops.Clear(); _nextSeq = 1; _revision = 0; } _working.Clear(); }
     }
 }

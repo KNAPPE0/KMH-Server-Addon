@@ -68,19 +68,22 @@ namespace Kmh.Discord.Wire
                 }
             }
             catch (Exception ex) { log?.Invoke($"interaction reply failed: {ex.Message}"); }
-            finally
-            {
-                if (files != null) foreach (FileAttachment f in files) { try { f.Dispose(); } catch (Exception) { } }
-            }
+            finally { DisposeAll(files); }
         }
 
-        private static List<FileAttachment> Attachments(List<(string Name, byte[] Bytes)> files)
+        // Shared with the addon's own gateway posts; null when there is nothing to attach.
+        internal static List<FileAttachment> Attachments(IReadOnlyList<(string Name, byte[] Bytes)> files)
         {
             if (files == null || files.Count == 0) return null;
             var list = new List<FileAttachment>();
             foreach ((string name, byte[] bytes) in files)
                 if (bytes != null && bytes.Length > 0) list.Add(new FileAttachment(new System.IO.MemoryStream(bytes), name));
             return list.Count == 0 ? null : list;
+        }
+
+        internal static void DisposeAll(List<FileAttachment> files)
+        {
+            if (files != null) foreach (FileAttachment f in files) { try { f.Dispose(); } catch (Exception) { } }
         }
     }
 }

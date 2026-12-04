@@ -14,11 +14,11 @@ namespace KMHServerAddon.Features.Moderation
             if (string.IsNullOrEmpty(s)) return "";
             var sb = new StringBuilder(s.Length);
             char last = '\0';
-            foreach (char raw in s.Normalize(NormalizationForm.FormKD))
+            foreach (char raw in WithoutLoneSurrogates(s).Normalize(NormalizationForm.FormKD))
             {
                 UnicodeCategory cat = CharUnicodeInfo.GetUnicodeCategory(raw);
                 if (cat == UnicodeCategory.NonSpacingMark || cat == UnicodeCategory.Format) continue;
-                char c = raw == 'I' ? 'l' : Plain(char.ToLowerInvariant(raw), loose);
+                char c = raw == 'I' ? 'l' : Plain(char.ToLowerInvariant(Capital(raw)), loose);
                 if (!char.IsLetterOrDigit(c) || c == last) continue;
                 sb.Append(c);
                 last = c;
@@ -36,6 +36,28 @@ namespace KMHServerAddon.Features.Moderation
             'ε' => 'e', 'κ' => 'k', 'τ' => 't',
             _ => c,
         };
+
+        // Greek and Cyrillic capitals drawn like Latin ones whose lower-case forms are not.
+        private static char Capital(char c) => c switch
+        {
+            'Β' or 'В' => 'B', 'Ζ' => 'Z', 'Η' or 'Н' => 'H', 'Κ' or 'К' => 'K', 'Μ' or 'М' => 'M',
+            'Ν' => 'N', 'Ρ' => 'P', 'Τ' or 'Т' => 'T', 'Υ' => 'Y', 'Χ' => 'X',
+            _ => c,
+        };
+
+        // Normalize throws on a lone surrogate, and a login name can carry one.
+        private static string WithoutLoneSurrogates(string s)
+        {
+            StringBuilder sb = null;
+            for (int i = 0; i < s.Length; i++)
+            {
+                bool pair = i + 1 < s.Length && char.IsSurrogatePair(s[i], s[i + 1]);
+                bool lone = !pair && char.IsSurrogate(s[i]);
+                if (lone && sb == null) sb = new StringBuilder(s, 0, i, s.Length);
+                if (!lone) { sb?.Append(s[i]); if (pair) { sb?.Append(s[i + 1]); i++; } }
+            }
+            return sb?.ToString() ?? s;
+        }
 
         private static readonly string[] Authority = Stems(
             "colony nexus", "nexus", "global", "official", "verified", "kmh", "system", "worldweave", "world splice",

@@ -141,17 +141,6 @@ namespace KMHServerAddon.Features.Sites
         public static double StoragePerk(string archetypeId)    => ClampPerk(Get(archetypeId).StorageMultiplier);
         public static double RoadworksPerk(string archetypeId)  => ClampPerk(Get(archetypeId).RoadworksProgressMultiplier);
 
-        // Unknown is refused everywhere, including Custom.
-        public static bool Accepts(string archetypeId, string family) => Get(archetypeId).Allows(family);
-
-        // Never the client's choice, and never a fallback for Unknown.
-        public static string ResolveSkill(string archetypeId, string family)
-        {
-            SiteArchetypeDef d = Get(archetypeId);
-            if (!d.IsCustom) return d.WorkerSkill;
-            return SiteOutputFamilies.SkillFor(family);   // "" when Unknown
-        }
-
         // Computed here because eligibility is not always a family test, so a client re-deriving it would disagree.
         public static string ArchetypesFor(Dto.SiteOutputMetadata m)
         {

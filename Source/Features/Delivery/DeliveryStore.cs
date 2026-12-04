@@ -86,21 +86,17 @@ namespace KMHServerAddon.Features.Delivery
         internal static Action AfterOweOnceMissForTest;
         internal static string FeeKeyFor(string txId) => txId + ":fee";
 
-        internal static long SilverForSource(string sourceTxnId)
-        {
-            if (string.IsNullOrEmpty(sourceTxnId)) return 0;
-            lock (_lock)
-                foreach (OutboundDelivery d in _all)
-                    if (string.Equals(d.SourceTxnId, sourceTxnId, StringComparison.Ordinal)) return d.Silver;
-            return 0;
-        }
+        internal static long SilverForSource(string sourceTxnId) { lock (_lock) return BySourceLocked(sourceTxnId, null)?.Silver ?? 0; }
 
-        internal static string IdForSource(string sourceTxnId)
+        internal static string IdForSource(string sourceTxnId) { lock (_lock) return BySourceLocked(sourceTxnId, null)?.Id; }
+
+        // The delivery minted for an operation; with a player, only theirs.
+        private static OutboundDelivery BySourceLocked(string sourceTxnId, string player)
         {
             if (string.IsNullOrEmpty(sourceTxnId)) return null;
-            lock (_lock)
-                foreach (OutboundDelivery d in _all)
-                    if (string.Equals(d.SourceTxnId, sourceTxnId, StringComparison.Ordinal)) return d.Id;
+            foreach (OutboundDelivery d in _all)
+                if (string.Equals(d.SourceTxnId, sourceTxnId, StringComparison.Ordinal)
+                    && (player == null || string.Equals(d.Player, player, StringComparison.OrdinalIgnoreCase))) return d;
             return null;
         }
 
@@ -125,33 +121,21 @@ namespace KMHServerAddon.Features.Delivery
 
         // The operation id is the idempotency key: a delivery already minted for it, owed or already landed, is
         // handed back instead of a second one. The op's own record of it lives in another file and can be lost.
-        public static OutboundDelivery OweOnce(string player, long silver, string sourceTxnId)
+        public static OutboundDelivery OweOnce(string player, long silver, string sourceTxnId) => OweOnce(player, silver, null, sourceTxnId);
+
+        public static OutboundDelivery OweItemsOnce(string player, IDictionary<string, int> items, string sourceTxnId) => OweOnce(player, 0, items, sourceTxnId);
+
+        private static OutboundDelivery OweOnce(string player, long silver, IDictionary<string, int> items, string sourceTxnId)
         {
             if (string.IsNullOrEmpty(sourceTxnId)) return null;
             // Under the write lock, so two callers for one operation cannot both miss and both mint.
             lock (_writeLock)
             {
-                lock (_lock)
-                    foreach (OutboundDelivery existing in _all)
-                        if (string.Equals(existing.SourceTxnId, sourceTxnId, StringComparison.Ordinal)
-                            && string.Equals(existing.Player, player, StringComparison.OrdinalIgnoreCase))
-                            return existing;
+                OutboundDelivery existing;
+                lock (_lock) existing = BySourceLocked(sourceTxnId, player ?? "");
+                if (existing != null) return existing;
                 AfterOweOnceMissForTest?.Invoke();
-                return Owe(player, silver, null, null, sourceTxnId);
-            }
-        }
-
-        public static OutboundDelivery OweItemsOnce(string player, IDictionary<string, int> items, string sourceTxnId)
-        {
-            if (string.IsNullOrEmpty(sourceTxnId)) return null;
-            lock (_writeLock)
-            {
-                lock (_lock)
-                    foreach (OutboundDelivery existing in _all)
-                        if (string.Equals(existing.SourceTxnId, sourceTxnId, StringComparison.Ordinal)
-                            && string.Equals(existing.Player, player, StringComparison.OrdinalIgnoreCase))
-                            return existing;
-                return Owe(player, 0, items, null, sourceTxnId);
+                return Owe(player, silver, items, null, sourceTxnId);
             }
         }
 
@@ -202,19 +186,39 @@ namespace KMHServerAddon.Features.Delivery
             lock (_writeLock)
             {
                 bool changed = false;
+                List<Items.KmhThingPayload> landed = null;
                 lock (_lock)
+                {
                     foreach (OutboundDelivery d in _all)
                         if (string.Equals(d.Id, deliveryId, StringComparison.Ordinal)
                             && string.Equals(d.Player, player, StringComparison.OrdinalIgnoreCase)
                             && !d.Acked)
-                        { d.Acked = true; d.UpdatedUtcTicks = DateTime.UtcNow.Ticks; changed = true; break; }
+                        {
+                            d.Acked = true; d.UpdatedUtcTicks = DateTime.UtcNow.Ticks; changed = true;
+                            // The row outlives the ack, and nothing reads a landed row's saved state again.
+                            landed = d.Payloads; d.Payloads = new List<Items.KmhThingPayload>();
+                            break;
+                        }
+                    // In the ack's own write: a trimmed row was settled earlier, so an unwritten ack needs it back for nothing.
+                    if (changed) TrimAckedLocked(deliveryId);
+                }
                 if (!changed) return false;
-                if (SaveToDisk()) { PruneAcked(); return true; }
+                if (SaveToDisk()) return true;
                 lock (_lock)
                     foreach (OutboundDelivery d in _all)
-                        if (string.Equals(d.Id, deliveryId, StringComparison.Ordinal)) { d.Acked = false; break; }
+                        if (string.Equals(d.Id, deliveryId, StringComparison.Ordinal)) { d.Acked = false; d.Payloads = landed; break; }
                 return false;
             }
+        }
+
+        public static bool AckedBy(string player, string deliveryId)
+        {
+            if (string.IsNullOrEmpty(player) || string.IsNullOrEmpty(deliveryId)) return false;
+            lock (_lock)
+                foreach (OutboundDelivery d in _all)
+                    if (string.Equals(d.Id, deliveryId, StringComparison.Ordinal))
+                        return d.Acked && string.Equals(d.Player, player, StringComparison.OrdinalIgnoreCase);
+            return false;
         }
 
         // Unknown reads as settled: a delivery pruned long after its ack must not keep a transaction alive forever.
@@ -269,26 +273,34 @@ namespace KMHServerAddon.Features.Delivery
         }
 
         // Settled rows are kept for a while so a late duplicate ack still finds its row rather than looking unknown.
-        private static void PruneAcked()
+        // The ack being written is never the one trimmed: an unwritten ack is undone on that row.
+        private static void TrimAckedLocked(string keep) => TrimAcked(_all, keep, MaxAckedRetained);
+
+        internal static void TrimAcked(List<OutboundDelivery> rows, string keep, int cap)
         {
-            lock (_writeLock)
+            int acked = 0;
+            foreach (OutboundDelivery d in rows) if (d.Acked) acked++;
+            for (int i = 0; i < rows.Count && acked > cap; )
             {
-                bool trimmed = false;
-                lock (_lock)
-                {
-                    int acked = 0;
-                    foreach (OutboundDelivery d in _all) if (d.Acked) acked++;
-                    while (acked > MaxAckedRetained)
-                    {
-                        int i = _all.FindIndex(x => x.Acked);
-                        if (i < 0) break;
-                        _all.RemoveAt(i); acked--; trimmed = true;
-                    }
-                }
-                if (trimmed) SaveToDisk();
+                if (rows[i].Acked && !string.Equals(rows[i].Id, keep, StringComparison.Ordinal)) { rows.RemoveAt(i); acked--; }
+                else i++;
             }
         }
 
         internal static void ClearForTest() { lock (_lock) { _all.Clear(); _nextSeq = 1; } }
+
+        internal const int MaxAckedRetainedForTest = MaxAckedRetained;
+
+        // In memory only: reaching the cap through real acks is hundreds of durable writes.
+        internal static void SeedAckedForTest(string player, int count)
+        {
+            lock (_lock)
+                for (int i = 0; i < count; i++)
+                    _all.Add(new OutboundDelivery { Id = NewIdLocked(), Player = player, Silver = 1, Acked = true, CreatedUtcTicks = DateTime.UtcNow.Ticks });
+        }
+
+        internal static int AckedCountForTest { get { lock (_lock) { int n = 0; foreach (OutboundDelivery d in _all) if (d.Acked) n++; return n; } } }
+
+        internal static bool HasRowForTest(string id) { lock (_lock) return _all.Exists(d => d.Id == id); }
     }
 }

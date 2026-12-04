@@ -11,23 +11,22 @@ namespace KMHServerAddon.Features.Global
         public static void Register() => KmhRouter.RegisterHandler(KmhProtocol.Kind.JoinTicket, OnTicket);
 
         // A server cannot opt out of a ban on its own behalf: it is simply never sent the list.
-        public static bool Enforcing => KmhNetworkBans.Count > 0 || GlobalSetupState.Current_.IsRegistered;
 
         private static void OnTicket(ServerClient client, KmhEnvelope env)
+            => Handle(client, env?.Data?["ticket"] as JObject, env?.GetString("unverified", "") ?? "",
+                      GlobalConfig.Current.RegisteredServerId ?? "", DateTimeOffset.UtcNow);
+
+        internal static void Handle(ServerClient client, JObject raw, string declared, string myId, DateTimeOffset now)
         {
-            string myId = GlobalConfig.Current.RegisteredServerId ?? "";
-            JObject raw = env?.Data?["ticket"] as JObject;
             // A declared no-ticket reason is kept for wording, never answered as a failed ticket.
-            string declared = env?.GetString("unverified", "") ?? "";
             if (raw == null && declared.Length > 0)
             {
                 KmhVerifiedPlayers.NoteUnverified(client, declared);
                 return;
             }
             KmhJoinTicket ticket = KmhJoinTicket.Parse(raw);
-            DateTimeOffset now = DateTimeOffset.UtcNow;
 
-            TicketResult result = KmhJoinTicketVerifier.Verify(ticket, myId, now);
+            TicketResult result = KmhJoinTicketVerifier.Verify(ticket, myId, now, KmhVerifiedPlayers.SessionNonceIfSent(client));
             if (result != TicketResult.Ok)
             {
                 // Unverified is not refused: refusing everyone whenever Global is unreachable is worse.
@@ -39,6 +38,15 @@ namespace KMHServerAddon.Features.Global
 
             // Learned before the ban check so a banned player who returns without a ticket is still known.
             KmhKnownIdentities.Learn(Name(client), ticket.PlayerGlobalId, now.ToUnixTimeSeconds());
+
+            Moderation.BanEntry local = Moderation.BanStore.Find("", ticket.PlayerGlobalId, "", now.ToUnixTimeSeconds());
+            if (local != null)
+            {
+                ServerLog.Warn($"Ban: refused '{Name(client)}' - verified as an account banned here under another name.");
+                Reply(client, false, "You are banned from this server.");
+                client.Listener?.MarkForDisconnect();
+                return;
+            }
 
             NetworkBanEntry ban = KmhNetworkBans.Find(ticket.PlayerGlobalId, now.ToUnixTimeSeconds());
             if (ban != null)
@@ -56,6 +64,8 @@ namespace KMHServerAddon.Features.Global
             ServerLog.Verbose($"Global: '{Name(client)}' verified as {ticket.PlayerGlobalId}.");
             Reply(client, true, "");
             Federation.FederationService.OnVerifiedJoin(Name(client), ticket.PlayerGlobalId);
+            // The RWT session's own account, never the ticket's name: the ticket says who plays it, not which account.
+            LinkedAccounts.DiscordIdentity.OnVerifiedTicket(client, client?.GetData<UserFile>()?.Username, ticket, now.ToUnixTimeSeconds());
         }
 
         private static void Reply(ServerClient client, bool ok, string reason)

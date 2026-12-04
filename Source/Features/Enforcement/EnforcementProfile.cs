@@ -11,83 +11,78 @@ namespace KMHServerAddon.Features.Enforcement
 {
     internal static class EnforcementProfile
     {
-        private static byte[] _zip = Array.Empty<byte>();
-        private static string _hash = "";
-        private static long   _updatedTicks;
-        private static int    _fileCount;
-        private static long   _revision;
+        // One immutable record, so a reader never pairs one profile's bytes with another's hash.
+        internal sealed record Profile(byte[] Zip, string Hash, long UpdatedTicks, int FileCount, long Revision);
 
-        public static bool   HasProfile   => _zip != null && _zip.Length > 0;
-        public static string Hash         => _hash;
-        public static int    FileCount    => _fileCount;
-        public static long   UpdatedTicks => _updatedTicks;
+        private static readonly Profile None = new Profile(Array.Empty<byte>(), "", 0, 0, 0);
+        private static volatile Profile _current = None;
+        private static readonly object _write = new object();
+
+        internal static Profile Current => _current;
+        public static bool   HasProfile   => _current.Zip.Length > 0;
+        public static string Hash         => _current.Hash;
+        public static int    FileCount    => _current.FileCount;
+        public static long   UpdatedTicks => _current.UpdatedTicks;
 
         // Seeded from the stored write time, so it never goes backwards across a restart.
-        public static long   Revision     => _revision;
+        public static long   Revision     => _current.Revision;
 
-        private static string ZipPath
-        {
-            get
-            {
-                string enforcementDir = Directory.GetParent(KmhDataPaths.EnforcementProfileDir)?.FullName
-                                        ?? KmhDataPaths.EnforcementProfileDir;
-                return Path.Combine(enforcementDir, "Profile.zip");
-            }
-        }
+        private static string ZipPath => Path.Combine(KmhDataPaths.Sub("Enforcement"), "Profile.zip");
 
         public static int Reload()
         {
-            try
+            lock (_write)
             {
-                if (File.Exists(ZipPath))
+                try
                 {
-                    _zip          = File.ReadAllBytes(ZipPath);
-                    _hash         = Sha256Hex(_zip);
-                    _updatedTicks = File.GetLastWriteTimeUtc(ZipPath).Ticks;
-                    _fileCount    = CountEntries(_zip);
-                    _revision     = _updatedTicks / TimeSpan.TicksPerSecond;
+                    if (File.Exists(ZipPath))
+                    {
+                        byte[] zip = File.ReadAllBytes(ZipPath);
+                        long ticks = File.GetLastWriteTimeUtc(ZipPath).Ticks;
+                        _current = new Profile(zip, Sha256Hex(zip), ticks, CountEntries(zip), ticks / TimeSpan.TicksPerSecond);
+                    }
+                    else _current = None;
                 }
-                else Clear();
+                catch (Exception ex) { ServerLog.Warn($"Enforcement: profile reload failed: {ex.Message}"); _current = None; }
+                return _current.FileCount;
             }
-            catch (Exception ex) { ServerLog.Warn($"Enforcement: profile reload failed: {ex.Message}"); Clear(); }
-            return _fileCount;
         }
 
         internal static Func<string> FailWriteForTest;
 
-        // False keeps the old profile active: publishing one the disk refused hands clients rules that vanish on restart.
-        public static bool SetProfile(byte[] zip, string hash, long updatedTicks)
+        // Written first and published after, one commit at a time: a refused write leaves the old profile active,
+        // and a commit built on a revision that has since moved (baseRevision) is refused.
+        public static bool SetProfile(byte[] zip, string hash, long updatedTicks, long baseRevision = -1)
         {
-            byte[] oldZip = _zip; string oldHash = _hash;
-            long oldTicks = _updatedTicks; int oldCount = _fileCount; long oldRev = _revision;
-
-            _zip          = zip ?? Array.Empty<byte>();
-            _hash         = string.IsNullOrEmpty(hash) ? Sha256Hex(_zip) : hash;
-            _updatedTicks = updatedTicks > 0 ? updatedTicks : DateTime.UtcNow.Ticks;
-            _fileCount    = CountEntries(_zip);
-            _revision     = Math.Max(_revision + 1, _updatedTicks / TimeSpan.TicksPerSecond);
-            try
+            lock (_write)
             {
-                string injected = FailWriteForTest?.Invoke();
-                if (injected != null) throw new IOException(injected);
-                Directory.CreateDirectory(Path.GetDirectoryName(ZipPath));
-                // Written aside then renamed: a direct write dying partway would truncate the only stored profile.
-                string tmp = ZipPath + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
-                try { File.WriteAllBytes(tmp, _zip); File.Move(tmp, ZipPath, overwrite: true); }
-                catch { try { File.Delete(tmp); } catch { } throw; }
-                return true;
-            }
-            catch (Exception ex)
-            {
-                _zip = oldZip; _hash = oldHash; _updatedTicks = oldTicks; _fileCount = oldCount; _revision = oldRev;
-                ServerLog.Warn($"Enforcement: profile save failed, the previous profile stays active: {ex.Message}");
-                return false;
+                Profile was = _current;
+                if (baseRevision >= 0 && baseRevision != was.Revision) return false;
+                zip ??= Array.Empty<byte>();
+                long ticks = updatedTicks > 0 ? updatedTicks : DateTime.UtcNow.Ticks;
+                Profile next = new Profile(zip, string.IsNullOrEmpty(hash) ? Sha256Hex(zip) : hash, ticks, CountEntries(zip),
+                                           Math.Max(was.Revision + 1, ticks / TimeSpan.TicksPerSecond));
+                try
+                {
+                    string injected = FailWriteForTest?.Invoke();
+                    if (injected != null) throw new IOException(injected);
+                    Directory.CreateDirectory(Path.GetDirectoryName(ZipPath));
+                    // Written aside then renamed: a direct write dying partway would truncate the only stored profile.
+                    string tmp = ZipPath + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
+                    try { File.WriteAllBytes(tmp, zip); File.Move(tmp, ZipPath, overwrite: true); }
+                    catch { try { File.Delete(tmp); } catch { } throw; }
+                    _current = next;
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    ServerLog.Warn($"Enforcement: profile save failed, the previous profile stays active: {ex.Message}");
+                    return false;
+                }
             }
         }
 
-        public static byte[] SerializeBytes() => _zip ?? Array.Empty<byte>();
-
-        private static void Clear() { _zip = Array.Empty<byte>(); _hash = ""; _updatedTicks = 0; _fileCount = 0; _revision = 0; }
+        public static byte[] SerializeBytes() => _current.Zip;
 
         private static int CountEntries(byte[] zip)
         {
@@ -101,14 +96,6 @@ namespace KMHServerAddon.Features.Enforcement
             catch { return 0; }
         }
 
-        public static string Sha256Hex(byte[] bytes)
-        {
-            if (bytes == null) return "";
-            using var sha = SHA256.Create();
-            byte[] h = sha.ComputeHash(bytes);
-            var sb = new StringBuilder(h.Length * 2);
-            foreach (byte b in h) sb.Append(b.ToString("x2"));
-            return sb.ToString();
-        }
+        public static string Sha256Hex(byte[] bytes) => bytes == null ? "" : Convert.ToHexStringLower(SHA256.HashData(bytes));
     }
 }

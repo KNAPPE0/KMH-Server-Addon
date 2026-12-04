@@ -13,6 +13,7 @@ namespace KMHServerAddon.Maintenance
         public static List<(string, bool, string)> Run()
         {
             var r = new List<(string, bool, string)>();
+            using IDisposable secretsScope = KmhRedact.SecretsScopeForTest();
             KmhRedact.ClearSecrets();
 
             string json = "{\n"
@@ -89,8 +90,25 @@ namespace KMHServerAddon.Maintenance
             r.Add(("redact: timestamps, versions, MAC-like and C++-like text are not taken for addresses",
                    changed.Count == 0, string.Join(" | ", changed.Select(KmhRedact.Addresses))));
 
+            (string Line, string File)[] hostPaths =
+            {
+                (@"Could not save Bans.json: Access to the path 'C:\Users\alice\KMH-Data\Bans.json' is denied.", @"[path]\Bans.json' is denied"),
+                (@"E:\Game Servers\alice\KMH-Data\Sites.json is locked", @"[path]\Sites.json is locked"),
+                ("IOException: /home/alice/rwt/KMH-Data/World.json: Permission denied", "[path]/World.json: Permission denied"),
+                (@"\\nas\alice\KMH-Data\Mail.json missing", @"[path]\Mail.json missing"),
+                ("moved C:/Users/alice/x.json", "[path]/x.json"),
+            };
+            List<string> pathLeaks = hostPaths.Select(p => KmhRedact.Outward(p.Line))
+                                              .Where((s, i) => s.Contains("alice") || !s.Contains(hostPaths[i].File)).ToList();
+            string[] notPaths = { "https://i.imgur.com/a/b.png", "KMHAddon.RTShared v1.3.1.0", "12/14 done", "and/or", "/kmh ban Bob",
+                                  "[2026-10-07T12:34:56.789Z] [warn] slow" };
+            List<string> pathChanged = notPaths.Where(s => KmhRedact.Paths(s) != s).ToList();
+            r.Add(("redact: a host folder bound for Global is masked and the file name kept; urls, versions and commands are left alone",
+                   pathLeaks.Count == 0 && pathChanged.Count == 0,
+                   string.Join(" | ", pathLeaks) + " / " + string.Join(" | ", pathChanged.Select(KmhRedact.Paths))));
+
             bool threw = false;
-            try { KmhRedact.Json("not json at all { ["); KmhRedact.Text(null); KmhRedact.Json(null); KmhRedact.Addresses(null); }
+            try { KmhRedact.Json("not json at all { ["); KmhRedact.Text(null); KmhRedact.Json(null); KmhRedact.Addresses(null); KmhRedact.Outward(null); }
             catch { threw = true; }
             r.Add(("redact: malformed input is still redacted and never throws", !threw, ""));
 

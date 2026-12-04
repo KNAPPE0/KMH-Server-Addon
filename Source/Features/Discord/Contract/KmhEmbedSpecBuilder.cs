@@ -13,7 +13,6 @@ namespace Kmh.Discord.Wire
         public KmhEmbedSpecBuilder WithFooter(string footer)      { _spec.Footer = footer; return this; }
         public KmhEmbedSpecBuilder WithThumbnailUrl(string url)   { _spec.ThumbnailUrl = url; return this; }
         public KmhEmbedSpecBuilder WithImageUrl(string url)       { _spec.ImageUrl = url; return this; }
-        public KmhEmbedSpecBuilder WithIcon(string fileName)      { _spec.IconFileName = fileName; return this; }
 
         public KmhEmbedSpecBuilder WithCurrentTimestamp()
         {
@@ -28,7 +27,6 @@ namespace Kmh.Discord.Wire
         }
 
         public string Description => _spec.Description;
-        public int    FieldCount  => _spec.Fields.Count;
 
         public KmhEmbedSpec Build() => _spec;
     }

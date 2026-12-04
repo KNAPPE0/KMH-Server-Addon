@@ -52,7 +52,7 @@ namespace KMHServerAddon.Features.Global
         public static string Fingerprint(string publicKey)
         {
             byte[] spki = FromBase64Url(publicKey);
-            return spki == null ? "" : ToHex(SHA256.HashData(spki));
+            return spki == null ? "" : Convert.ToHexStringLower(SHA256.HashData(spki));
         }
 
         public static string ShortFingerprint(string fingerprint)
@@ -60,28 +60,10 @@ namespace KMHServerAddon.Features.Global
                 ? fingerprint
                 : $"{fingerprint.Substring(0, 4)}-{fingerprint.Substring(4, 4)}-{fingerprint.Substring(8, 4)}-{fingerprint.Substring(12, 4)}";
 
-        public static string Base64Url(byte[] bytes)
-            => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        // One spelling for every key and signature this server emits; the wire contract owns it as the coordinator builds it too.
+        public static string Base64Url(byte[] bytes) => Kmh.Discord.Wire.KmhDiscordAuth.Base64Url(bytes);
 
-        public static byte[] FromBase64Url(string value)
-        {
-            if (string.IsNullOrEmpty(value)) return null;
-            string s = value.Replace('-', '+').Replace('_', '/');
-            switch (s.Length % 4)
-            {
-                case 2: s += "=="; break;
-                case 3: s += "="; break;
-                case 1: return null;
-            }
-            try { return Convert.FromBase64String(s); } catch (FormatException) { return null; }
-        }
-
-        private static string ToHex(byte[] bytes)
-        {
-            StringBuilder sb = new StringBuilder(bytes.Length * 2);
-            foreach (byte b in bytes) sb.Append(b.ToString("x2", CultureInfo.InvariantCulture));
-            return sb.ToString();
-        }
+        public static byte[] FromBase64Url(string value) => Kmh.Discord.Wire.KmhDiscordAuth.FromBase64Url(value);
     }
 
     // Built field by field as "<utf8 count>:<value>\n", so a value containing ':' cannot shift a field boundary.
@@ -179,10 +161,7 @@ namespace KMHServerAddon.Features.Global
             p.Add(items.Count);
             foreach (string s in items) p.Add(s);
 
-            byte[] digest = SHA256.HashData(p.Build());
-            StringBuilder sb = new StringBuilder(digest.Length * 2);
-            foreach (byte b in digest) sb.Append(b.ToString("x2", CultureInfo.InvariantCulture));
-            return sb.ToString();
+            return Convert.ToHexStringLower(SHA256.HashData(p.Build()));
         }
     }
 
@@ -237,7 +216,11 @@ namespace KMHServerAddon.Features.Global
         public const string OperatorConsole       = "kmh.global.operator-console.v1";
         // Never valid as a diagnostics answer.
         public const string Report                = "kmh.global.report.v1";
-        // Signed by Global, verified here - the only domain that travels in that direction.
+        // Signed by Global, verified here - the only domains that travel in that direction.
         public const string JoinTicket            = "kmh.global.join-ticket.v1";
+        // Carries the verified Discord link; its own domain, so a v1 ticket can never pass as one that names a Discord.
+        public const string JoinTicketV2          = "kmh.global.join-ticket.v2";
+        // Asks whether a player who joined here is still linked to the Discord account they joined with.
+        public const string DiscordLookup         = "kmh.global.discord-lookup.v1";
     }
 }

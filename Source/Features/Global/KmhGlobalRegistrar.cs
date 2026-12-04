@@ -129,14 +129,15 @@ namespace KMHServerAddon.Features.Global
         // Sticky for the process: a revocation is not transient.
         public static bool IsRevoked { get; private set; }
 
-        internal static void ClearRevokedForTest() => IsRevoked = false;
+        // Production too: a rebind or a fresh registration clears a revocation Global has lifted.
+        internal static void ClearRevoked() => IsRevoked = false;
 
         private static void Revoked()
         {
             if (IsRevoked) return;
             IsRevoked = true;
             Diagnostics.ServerLog.Warn("Colony Nexus Global: " + Describe("KMH-SRV-319") + " Heartbeats have stopped.");
-            KmhGlobalService.Stop();
+            KmhGlobalService.StopHeartbeat();
         }
 
         public static string DescribeRefusalFor(string code) => Describe(code);

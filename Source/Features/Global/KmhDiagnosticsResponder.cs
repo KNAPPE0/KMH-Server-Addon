@@ -32,27 +32,44 @@ namespace KMHServerAddon.Features.Global
     // Declined unless the owner opted in, and the "no" is sent explicitly so the request never waits forever.
     internal static class KmhDiagnosticsResponder
     {
-        private static string _answered = "";
+        private static readonly object _lock = new object();
+        private static string _answered = "", _inFlight = "", _announced = "";
+
+        internal static Func<string, bool, Task<GlobalCallResult>> PostForTest;
+        internal static Task LastSendForTest;
 
         public static void OnHeartbeatResponse(string requestId)
         {
             if (string.IsNullOrEmpty(requestId)) return;
-            // The flag rides every heartbeat until a reply is recorded; answering each time would send one per beat.
-            if (string.Equals(requestId, _answered, StringComparison.Ordinal)) return;
-            _answered = requestId;
-
             bool allowed = GlobalConfig.Current?.ShareDiagnostics == true;
-            ServerLog.Warn(allowed
-                ? $"Global asked this server for a diagnostics snapshot; Global.ShareDiagnostics is on, so one was sent ({requestId})."
-                : $"Global asked this server for a diagnostics snapshot; Global.ShareDiagnostics is off, so it was declined ({requestId}).");
+            // The flag rides every beat until Global holds a reply: a lost reply is resent later, never two at once.
+            lock (_lock)
+            {
+                if (string.Equals(requestId, _answered, StringComparison.Ordinal)
+                    || string.Equals(requestId, _inFlight, StringComparison.Ordinal)) return;
+                _inFlight = requestId;
+                if (!string.Equals(requestId, _announced, StringComparison.Ordinal))
+                {
+                    _announced = requestId;
+                    ServerLog.Warn(allowed
+                        ? $"Global asked this server for a diagnostics snapshot; Global.ShareDiagnostics is on, so one was sent ({requestId})."
+                        : $"Global asked this server for a diagnostics snapshot; Global.ShareDiagnostics is off, so it was declined ({requestId}).");
+                }
+            }
 
-            Task.Run(() => SendAsync(requestId, allowed));
+            LastSendForTest = Task.Run(() => SendAsync(requestId, allowed));
         }
+
+        // A 404 means Global already holds an answer for this request.
+        internal static bool Delivered(GlobalCallResult r) => r != null && (r.Ok || r.Status == 404);
 
         private static async Task SendAsync(string requestId, bool allowed)
         {
+            bool delivered = false;
             try
             {
+                if (PostForTest != null) { delivered = Delivered(await PostForTest(requestId, allowed).ConfigureAwait(false)); return; }
+
                 GlobalConfig cfg = GlobalConfig.Current;
                 DiagnosticsBody body = new DiagnosticsBody
                 {
@@ -70,9 +87,18 @@ namespace KMHServerAddon.Features.Global
                 KmhGlobalClient client = new KmhGlobalClient(cfg.BaseUrl);
                 GlobalCallResult r = await client.PostAsync("/api/v1/servers/diagnostics", body, null,
                                                             CancellationToken.None).ConfigureAwait(false);
+                delivered = Delivered(r);
                 if (!r.Ok) ServerLog.Verbose($"Global: diagnostics reply refused ({r.ErrorCode}).");
             }
             catch (Exception ex) { ServerLog.Verbose($"Global: diagnostics reply failed ({ex.GetType().Name})."); }
+            finally
+            {
+                lock (_lock)
+                {
+                    if (delivered) _answered = requestId;
+                    if (string.Equals(_inFlight, requestId, StringComparison.Ordinal)) _inFlight = "";
+                }
+            }
         }
 
         // Projected from the owner-readable status export so it cannot drift; DataFolder (an absolute local path)
@@ -116,6 +142,10 @@ namespace KMHServerAddon.Features.Global
         private static void Line(StringBuilder sb, string key, object value)
             => sb.Append(key).Append('=').Append(value).Append('\n');
 
-        internal static void ResetForTest() => _answered = "";
+        internal static void ResetForTest()
+        {
+            lock (_lock) { _answered = ""; _inFlight = ""; _announced = ""; }
+            PostForTest = null; LastSendForTest = null;
+        }
     }
 }

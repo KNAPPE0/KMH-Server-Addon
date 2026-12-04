@@ -13,7 +13,7 @@ namespace Kmh.Discord.Wire
         public const string ServerOption = "server";
 
         // Paths the coordinator answers itself; everything else is dispatched to a game server.
-        public static readonly string[] CoordinatorPaths = { "servers", "here", "help" };
+        public static readonly string[] CoordinatorPaths = { "servers", "here" };
 
         // A private result on a public path is still delivered privately - see KmhInteractionResponder.
         private static readonly HashSet<string> Private = new HashSet<string>(StringComparer.Ordinal)
@@ -55,8 +55,14 @@ namespace Kmh.Discord.Wire
         public static string CapabilityFor(string path)
             => path != null && Needs.TryGetValue(path, out string c) ? c : "";
 
-        public static SlashCommandProperties Build()
+        // Direct mode serves one server and answers no autocomplete, so only the coordinator's tree asks which server.
+        public static SlashCommandProperties Build(bool coordinator = true)
         {
+            SlashCommandOptionBuilder Routed(SlashCommandOptionBuilder sub)
+                => !coordinator ? sub : sub.AddOption(new SlashCommandOptionBuilder()
+                    .WithName(ServerOption).WithDescription("Which Colony Nexus server")
+                    .WithType(ApplicationCommandOptionType.String).WithRequired(false).WithAutocomplete(true));
+
             SlashCommandBuilder kmh = new SlashCommandBuilder()
                 .WithName(Root)
                 .WithDescription("Colony Nexus server commands");
@@ -124,11 +130,6 @@ namespace Kmh.Discord.Wire
             return kmh.Build();
         }
 
-        private static SlashCommandOptionBuilder Routed(SlashCommandOptionBuilder sub)
-            => sub.AddOption(new SlashCommandOptionBuilder()
-                .WithName(ServerOption).WithDescription("Which Colony Nexus server")
-                .WithType(ApplicationCommandOptionType.String).WithRequired(false).WithAutocomplete(true));
-
         private static SlashCommandOptionBuilder Sub(string name, string desc)
             => new SlashCommandOptionBuilder().WithName(name).WithDescription(desc)
                 .WithType(ApplicationCommandOptionType.SubCommand);
@@ -171,6 +172,51 @@ namespace Kmh.Discord.Wire
             if (args == null) return;
             foreach (IApplicationCommandInteractionDataOption a in args)
                 if (a?.Name != null) options[a.Name] = a.Value?.ToString() ?? "";
+        }
+
+        // The request the coordinator and a direct bot both hand a game server; Discord's own permissions travel with it.
+        public static KmhDiscordCommandRequest ToRequest(SocketSlashCommand cmd, string path, Dictionary<string, string> options, string serverId)
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            KmhDiscordCommandRequest req = new KmhDiscordCommandRequest
+            {
+                RequestId       = Guid.NewGuid().ToString("N"),
+                Path            = path,
+                Options         = options ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                ServerId        = serverId,
+                UserId          = cmd.User?.Id ?? 0,
+                UserName        = cmd.User?.Username ?? "",
+                UserDisplay     = cmd.User?.GlobalName ?? cmd.User?.Username ?? "",
+                GuildId         = cmd.GuildId ?? 0,
+                ChannelId       = cmd.Channel?.Id ?? 0,
+                IsDirectMessage = cmd.GuildId == null,
+                Locale          = cmd.UserLocale ?? "",
+                IssuedAtUnix    = now.ToUnixTimeSeconds(),
+                ExpiresAtUnix   = now.AddMinutes(2).ToUnixTimeSeconds(),
+            };
+            // The target still applies its own policy on top.
+            if (cmd.User is SocketGuildUser gu)
+            {
+                req.IsGuildAdministrator = gu.GuildPermissions.Administrator;
+                foreach (SocketRole r in gu.Roles)
+                {
+                    if (r == null) continue;
+                    req.RoleIds.Add(r.Id.ToString());
+                    req.RoleNames.Add(r.Name ?? "");
+                }
+            }
+            return req;
+        }
+
+        // A migrated account carries #0000, which is dropped rather than shown.
+        public static string Display(IUser u)
+        {
+            string g = u?.GlobalName;
+            if (!string.IsNullOrEmpty(g)) return g;
+            string name = u?.Username;
+            string d = u?.Discriminator;
+            if (!string.IsNullOrEmpty(d) && d != "0" && d != "0000") return $"{name}#{d}";
+            return name ?? "(unknown)";
         }
 
         public static void ReadAutocomplete(SocketAutocompleteInteraction ac, out string focusedName, out string typed)

@@ -6,19 +6,36 @@ namespace KMHServerAddon.Maintenance
     // A reset, backup or shutdown closes the gate then waits for these, so no move from any ingress lands inside it.
     internal static class KmhValueOps
     {
-        private static int _inFlight;
+        private static int _inFlight, _copying;
         [ThreadStatic] private static int _mine;
 
         public static int InFlight => Volatile.Read(ref _inFlight);
 
+        // Bounded so a stalled copy refuses admin moves instead of hanging the thread that asked.
+        internal static TimeSpan CopyWait = TimeSpan.FromSeconds(60);
+
         // Counted before admission is read, so a barrier that just closed the gate waits for this move or refuses it.
+        // The gate admits admin and recovery anyway, so a new one waits out a backup's copy rather than land half in it.
         public static Scope Begin(KmhIngress from, out string refusal)
         {
-            Enter();
-            if (KmhAdmission.AllowsValueMutation(from, out refusal)) return new Scope();
-            Leave();
-            return null;
+            while (true)
+            {
+                Enter();
+                if (!KmhAdmission.AllowsValueMutation(from, out refusal)) { Leave(); return null; }
+                if (_mine > 1 || Volatile.Read(ref _copying) == 0) return new Scope();
+                Leave();
+                TimeSpan wait = CopyWait;
+                if (!SpinWait.SpinUntil(() => Volatile.Read(ref _copying) == 0, wait))
+                {
+                    refusal = $"A backup has been copying Colony Nexus data for over {wait.TotalSeconds:0} s, so nothing was changed - try again once it finishes.";
+                    return null;
+                }
+            }
         }
+
+        // From before a backup waits for idle until its copy is done.
+        internal static void BeginCopy() => Interlocked.Increment(ref _copying);
+        internal static void EndCopy() => Interlocked.Decrement(ref _copying);
 
         public static Scope BeginFeature(KmhIngress from, string feature, out string refusal)
         {

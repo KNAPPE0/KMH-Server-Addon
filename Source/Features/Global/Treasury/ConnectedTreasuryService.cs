@@ -5,7 +5,7 @@ using System.Threading.Tasks;
 using KMHServerAddon.Diagnostics;
 using KMHServerAddon.Features.Delivery;
 using KMHServerAddon.Features.Treasury;
-using Newtonsoft.Json.Linq;
+using static KMHServerAddon.Features.Global.GlobalReply;
 
 namespace KMHServerAddon.Features.Global.Treasury
 {
@@ -70,12 +70,6 @@ namespace KMHServerAddon.Features.Global.Treasury
         private static Task<GlobalCallResult> SendAsync(string path, object body, CancellationToken ct)
             => KmhGlobalPost.SendAsync(path, body, ct);
 
-        internal static Task<GlobalCallResult> SendForGuild(string path, object body, CancellationToken ct)
-            => SendAsync(path, body, ct);
-
-        private static long NowUnix() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        private static string Nonce() => Guid.NewGuid().ToString("N");
-
 
         public static async Task<ConnectedResult> DepositAsync(string player, string userId, long amount,
                                                                CancellationToken ct)
@@ -87,7 +81,6 @@ namespace KMHServerAddon.Features.Global.Treasury
             // Durable before anything moves: null means unwritten, and an unrecorded op could never be reconciled.
             ConnectedOp op = ConnectedTreasuryStore.Open(player, userId, ConnectedOpKind.Deposit, amount);
             if (op == null) return ConnectedResult.Fail("persistence.refused");
-            if (!ConnectedTreasuryStore.TryClaimWork(op.Id)) return ConnectedResult.Waiting(op, "operation.busy");
             try
             {
                 // Idempotent on the op id; reconciliation reads its marker to tell whether an interrupted deposit escrowed.
@@ -157,7 +150,7 @@ namespace KMHServerAddon.Features.Global.Treasury
         private static readonly HashSet<string> NothingLandedCodes = new HashSet<string>(StringComparer.Ordinal)
         {
             "KMH-TRS-951", "KMH-TRS-952", "KMH-TRS-953", "KMH-TRS-954", "KMH-TRS-956", "KMH-TRS-957",
-            "KMH-TRS-964", "KMH-TRS-966", "KMH-TRS-967", "KMH-TRS-970", "KMH-TRS-972", "KMH-TRS-980",
+            "KMH-TRS-964", "KMH-TRS-966", "KMH-TRS-967", "KMH-TRS-970", "KMH-TRS-972", "KMH-TRS-974", "KMH-TRS-980",
         };
 
         // The guild routes check the link before the ledger, and have no owner check, so 953 proves nothing there.
@@ -189,11 +182,12 @@ namespace KMHServerAddon.Features.Global.Treasury
         {
             ConnectedResult bad = Validate(player, userId, amount);
             if (bad != null) return bad;
+            // Paid as one delivery, which the client refuses above this: Global's hold would never be settled.
+            if (amount > Features.Treasury.TreasuryHandler.MaxSilverPerWithdrawal) return ConnectedResult.Fail("amount.invalid");
             if (string.IsNullOrWhiteSpace(grant)) return ConnectedResult.Fail("grant.missing");
 
             ConnectedOp op = ConnectedTreasuryStore.Open(player, userId, ConnectedOpKind.Withdraw, amount, grant.Trim());
             if (op == null) return ConnectedResult.Fail("persistence.refused");
-            if (!ConnectedTreasuryStore.TryClaimWork(op.Id)) return ConnectedResult.Waiting(op, "operation.busy");
             try { return await PushReserveAsync(op, ct).ConfigureAwait(false); }
             finally { ConnectedTreasuryStore.ReleaseWork(op.Id); }
         }
@@ -408,16 +402,6 @@ namespace KMHServerAddon.Features.Global.Treasury
             if (amount <= 0 || amount > MaxOperationSilver) return ConnectedResult.Fail("amount.invalid");
             if (ConnectedTreasuryStore.OpenOpFor(player) != null) return ConnectedResult.Fail("operation.inflight");
             return null;
-        }
-
-        private static string Why(GlobalCallResult r)
-            => r == null ? "no response" : (r.Unreachable ? "global unreachable" : r.ErrorCode);
-
-        private static string ValueOf(JObject body, string key)
-        {
-            if (body == null) return "";
-            JToken t = body[key];
-            return t == null || t.Type == JTokenType.Null ? "" : t.ToString();
         }
     }
 }

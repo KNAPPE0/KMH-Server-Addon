@@ -29,6 +29,12 @@ namespace KMHServerAddon.Features.Chat
             return copy;
         }
 
+        // Enforcement asks these: switched off, nobody is filtered, but every list is kept and comes back with the switch.
+        public static bool Enforces(string blocker, string blocked) => ChatConfig.Current.Blocking.Enabled && IsBlocked(blocker, blocked);
+
+        public static HashSet<string> EnforcedSetFor(string blocker)
+            => ChatConfig.Current.Blocking.Enabled ? BlockedSetFor(blocker) : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         public static List<string> BlockedBy(string blocker)
         {
             List<string> outList = new List<string>(BlockedSetFor(blocker));
@@ -44,12 +50,29 @@ namespace KMHServerAddon.Features.Chat
             => willChange && window != null && cfg != null
                && !window.Allow(blocker, nowTicks, cfg.Blocking.MaxChangesPerWindow, cfg.Blocking.ChangeWindowSeconds);
 
-        // Nothing checks the target is a real player, so without the caps below a script could grow this file unbounded.
+        // A season reset empties the standings but not RWT's accounts, so a player not seen since still counts.
+        internal static bool IsKnownPlayer(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            if (PlayerStats.PlayerStatsStore.HasPlayer(name)) return true;
+            Dictionary<string, Identity.StaffRegistry.RwtAccount> all = Identity.StaffRegistry.Accounts(TimeSpan.FromMinutes(1));
+            if (all == null) return false;
+            if (all.ContainsKey(name)) return true;
+            foreach (string account in all.Keys) if (Identity.StaffRegistry.SameAccount(account, name)) return true;
+            return false;
+        }
+
+        // Only known players can be added, so a script cannot fill the file; removal is never refused.
         public static bool SetBlock(string blocker, string target, bool on, out string refusal)
         {
             refusal = null;
             if (string.IsNullOrEmpty(blocker) || string.IsNullOrEmpty(target)
                 || string.Equals(blocker, target, StringComparison.OrdinalIgnoreCase)) return false;
+            if (on && (target.Length > Util.KmhSafe.MaxUsernameLength || !IsKnownPlayer(target)))
+            {
+                refusal = "There's no player by that name on this server.";
+                return false;
+            }
             bool changed;
             ChatConfig cfg = ChatConfig.Current;
             int max = cfg.Blocking.MaxPerUser;
@@ -106,13 +129,14 @@ namespace KMHServerAddon.Features.Chat
                 {
                     if (string.IsNullOrEmpty(kv.Key) || kv.Value == null) continue;
                     HashSet<string> set = new HashSet<string>(kv.Value, StringComparer.OrdinalIgnoreCase);
-                    set.Remove("");
+                    // Older files may hold any name; drop ones no account could have.
+                    set.RemoveWhere(n => string.IsNullOrEmpty(n) || n.Length > Util.KmhSafe.MaxUsernameLength);
                     if (set.Count > 0) _blocks[kv.Key] = set;
                 }
             }
         }
 
-        public static void SaveToDisk()
+        public static bool SaveToDisk()
         {
             PersistedState s = new PersistedState();
             long seq;
@@ -121,7 +145,7 @@ namespace KMHServerAddon.Features.Chat
                 foreach (KeyValuePair<string, HashSet<string>> kv in _blocks) s.Blocks[kv.Key] = new List<string>(kv.Value);
                 seq = JsonFileStore.NextSequence();
             }
-            JsonFileStore.Save(KmhDataPaths.ChatModerationFile, s, seq);
+            return JsonFileStore.Save(KmhDataPaths.ChatModerationFile, s, seq);
         }
     }
 }

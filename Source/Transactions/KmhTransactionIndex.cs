@@ -35,15 +35,6 @@ namespace KMHServerAddon.Transactions
             }
         }
 
-        // Called for a row whose detail is being dropped, so the key survives the row.
-        public void RetireKey(string requestKey, long nowTicks)
-        {
-            if (string.IsNullOrEmpty(requestKey)) return;
-            _spentKeys[requestKey] = nowTicks;
-            if (_spentKeys.Count <= MaxSpentKeys) return;
-            EvictStaleKeys(nowTicks);
-        }
-
         public bool IsDuplicate(string requestKey) => IsDuplicate(requestKey, DateTime.UtcNow.Ticks);
 
         public bool IsDuplicate(string requestKey, long nowTicks)
@@ -81,18 +72,19 @@ namespace KMHServerAddon.Transactions
         // caller; dropped rows' request keys move to the spent set so those operations cannot run twice.
         public int PruneFinished(int maxTerminal, TimeSpan minAge, long nowTicks)
         {
-            var candidates = new List<KmhTransaction>();
-            foreach (KmhTransaction t in _all)
-                if (KmhTxPrune.IsFinished(t) && OlderThan(t, minAge, nowTicks)) candidates.Add(t);
-            int toDrop = candidates.Count - Math.Max(0, maxTerminal);
-            if (toDrop <= 0) return 0;
-            for (int i = 0; i < toDrop; i++)
+            List<KmhTransaction> doomed = Util.KmhRetention.Oldest(
+                _all, t => KmhTxPrune.IsFinished(t) && OlderThan(t, minAge, nowTicks), maxTerminal);
+            if (doomed.Count == 0) return 0;
+            foreach (KmhTransaction t in doomed)
             {
-                KmhTransaction t = candidates[i];
-                _all.Remove(t); _byId.Remove(t.Id);
-                if (!string.IsNullOrEmpty(t.RequestKey)) { _requestKeys.Remove(t.RequestKey); RetireKey(t.RequestKey, nowTicks); }
+                _byId.Remove(t.Id);
+                if (string.IsNullOrEmpty(t.RequestKey)) continue;
+                _requestKeys.Remove(t.RequestKey);
+                _spentKeys[t.RequestKey] = nowTicks;
             }
-            return toDrop;
+            Util.KmhRetention.Remove(_all, doomed);
+            if (_spentKeys.Count > MaxSpentKeys) EvictStaleKeys(nowTicks);
+            return doomed.Count;
         }
 
         private static bool OlderThan(KmhTransaction t, TimeSpan age, long nowTicks)

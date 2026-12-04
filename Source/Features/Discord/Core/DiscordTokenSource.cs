@@ -21,8 +21,7 @@ namespace KMHServerAddon.Features.Discord
         internal static string Describe(string configured = null)
         {
             if (FromEnvironment) return $"environment ({EnvVar})";
-            return string.IsNullOrWhiteSpace(configured) && string.IsNullOrWhiteSpace(TokenFromConfig())
-                ? "not set" : "Config/Discord/DiscordConfig.json";
+            return string.IsNullOrWhiteSpace(configured ?? TokenFromConfig()) ? "not set" : "Config/Discord/DiscordConfig.json";
         }
 
         private static string TokenFromConfig()

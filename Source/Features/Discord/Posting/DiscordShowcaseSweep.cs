@@ -16,6 +16,23 @@ namespace KMHServerAddon.Features.Discord
 
         private static DateTime _lastShowcases = DateTime.MinValue;
 
+        // A banned or frozen player's showcase stays as staff left it, never refreshed back into view.
+        internal static bool SweepKeeps(string username)
+            => !Moderation.BanGate.IsBannedAccount(username) && !Moderation.KmhEconomyGuard.IsFrozen(username);
+
+        private static readonly Dictionary<string, (ulong Message, string Text)> _lastText = new Dictionary<string, (ulong, string)>(StringComparer.OrdinalIgnoreCase);
+
+        // Skips the Discord call for unchanged text; the first look after a restart still edits.
+        internal static bool Unchanged(string username, ulong messageId, string text)
+        {
+            lock (_lastText)
+            {
+                if (_lastText.TryGetValue(username, out var last) && last.Message == messageId && last.Text == text) return true;
+                _lastText[username] = (messageId, text);
+                return false;
+            }
+        }
+
         // A full interval first, so item labels have arrived from a client before anything is drawn.
         internal static void ResetSchedule(DateTime now) => _lastShowcases = now;
 
@@ -130,29 +147,29 @@ namespace KMHServerAddon.Features.Discord
 
             int refreshed = 0;
             int cleared   = 0;
+            // The public view, once per sweep: a showcase is posted where the whole server reads it.
+            List<MarketplaceListing> listings = MarketplaceStore.BuildSnapshot("")?.Listings;
             foreach (string username in users)
             {
-                DiscordUserState.GetShowcase(username, out ulong channelId, out ulong messageId, out string tagline);
+                DiscordUserState.GetBoard(username, DiscordBoard.Showcase, out ulong channelId, out ulong messageId, out string tagline);
                 if (channelId == 0 || messageId == 0) continue;
+                if (!SweepKeeps(username)) continue;
 
-                // The public view: a showcase is posted where the whole server reads it.
-                MarketplaceSnapshot snap = MarketplaceStore.BuildSnapshot("");
-                List<MarketplaceListing> mine = DiscordShowcaseBuilder.ListingsBy(snap?.Listings, username);
+                List<MarketplaceListing> mine = DiscordShowcaseBuilder.ListingsBy(listings, username);
 
                 string text = DiscordCompactText.Render(DiscordShowcaseBuilder.Build(username, tagline, mine));
-                ulong newId = await DiscordBridge.PostOrEditTextAsync(channelId, messageId, text).ConfigureAwait(false);
+                if (Unchanged(username, messageId, text)) continue;
+                // Edit only, so a showcase a moderator deleted stays deleted.
+                ulong newId = await DiscordBridge.PostOrEditTextAsync(channelId, messageId, text, postIfMissing: false).ConfigureAwait(false);
                 if (newId == 0)
                 {
                     // Cleared so the next user action posts fresh rather than editing a message that cannot be reached.
-                    DiscordUserState.ClearShowcase(username);
+                    DiscordUserState.ClearBoardRef(username, DiscordBoard.Showcase);
                     cleared++;
                     continue;
                 }
 
-                if (newId != messageId)
-                {
-                    DiscordUserState.SetShowcase(username, channelId, newId, tagline);
-                }
+                if (newId != messageId) DiscordUserState.SetBoardRef(username, DiscordBoard.Showcase, channelId, newId);
                 refreshed++;
             }
 

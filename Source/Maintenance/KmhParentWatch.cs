@@ -36,8 +36,12 @@ namespace KMHServerAddon.Maintenance
             try { onGone(); } catch (Exception) { }
         }
 
+        // Past the server's three bounded waits and its flush: a launcher that is a container's first process takes the
+        // server with it when it exits, and at 25 s that could be mid-flush. Under systemd's 90 s stop timeout.
+        internal const int StopWaitMs = (3 * KmhShutdown.StepWaitSeconds + 30) * 1000;
+
         // SIGTERM, then wait, so the server finishes saving before the launcher exits.
-        public static bool ForwardStop(Process child, int waitMs = 25000)
+        public static bool ForwardStop(Process child, int waitMs = StopWaitMs)
         {
             try
             {

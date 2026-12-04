@@ -108,6 +108,16 @@ namespace KMHServerAddon.Maintenance
             r.Add(("global setup: the wait polls at a human pace, not a hot loop", paced,
                    $"{(int)KmhGlobalSetupCompleter.PollInterval.TotalSeconds}s"));
 
+            using (var stopped = new System.Threading.CancellationTokenSource())
+            {
+                stopped.Cancel();
+                bool timeoutKeepsWaiting = !KmhGlobalSetupCompleter.EndsWait(new System.OperationCanceledException(), System.Threading.CancellationToken.None)
+                                        && !KmhGlobalSetupCompleter.EndsWait(new System.Threading.Tasks.TaskCanceledException(), System.Threading.CancellationToken.None)
+                                        && KmhGlobalSetupCompleter.EndsWait(new System.OperationCanceledException(), stopped.Token)
+                                        && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhGlobalSetupCompleter", "WaitAsync").Contains("EndsWait");
+                r.Add(("global setup: a timed-out Global call keeps the wait going; only a stop ends it", timeoutKeepsWaiting, ""));
+            }
+
             OwnerDeepLink(r);
             ProductionGuard(r);
         }
@@ -212,6 +222,46 @@ namespace KMHServerAddon.Maintenance
         private static GlobalConfig Cfg(string baseUrl, string host, bool enabled = true, string visibility = "Public")
             => new GlobalConfig { Enabled = enabled, BaseUrl = baseUrl, PublicHost = host, Visibility = visibility };
 
+        private static void ListingClamps(List<(string, bool, string)> r)
+        {
+            MaintenanceConfig mc = MaintenanceConfig.Current;
+            string hadName = mc.ServerName;
+            try
+            {
+                mc.ServerName = new string('n', 63) + "\uD83D\uDE00" + new string('n', 20);
+                GlobalConfig cfg = new GlobalConfig { Listing = new ListingSettings
+                    { Region = new string('r', 80), Languages = new[] { "en", new string('x', 40), " ", "de" } } };
+                MetadataBody b = KmhGlobalService.BuildMetadata(cfg);
+                bool name = b.Name.Length == 63 && !char.IsHighSurrogate(b.Name[b.Name.Length - 1]);
+                bool region = b.Region.Length == ListingLimits.Region;
+                bool langs = b.Languages.Length == 2 && b.Languages[0] == "en" && b.Languages[1] == "de";
+                bool finalOnly = KmhGlobalService.MetadataRefusalIsFinal(400) && KmhGlobalService.MetadataRefusalIsFinal(422)
+                              && !KmhGlobalService.MetadataRefusalIsFinal(403)
+                              && !KmhGlobalService.MetadataRefusalIsFinal(401) && !KmhGlobalService.MetadataRefusalIsFinal(429)
+                              && !KmhGlobalService.MetadataRefusalIsFinal(500)
+                              && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhGlobalService", "PushMetadataAsync").Contains("MetadataRefusalIsFinal");
+                bool warned = ListingLimits.Inspect(cfg).Exists(f => f.Code == "LISTING-REGION")
+                           && ListingLimits.Inspect(cfg).Exists(f => f.Code == "LISTING-LANGUAGE");
+                r.Add(("global config: an over-long name, region or language is cut to Global's limits, never refusing the push",
+                       name && region && langs && finalOnly && warned,
+                       $"name={b.Name.Length} region={b.Region.Length} languages=[{string.Join(",", b.Languages)}] finalOnly={finalOnly} warned={warned}"));
+            }
+            finally { mc.ServerName = hadName; }
+
+            string hadPublished = KmhGlobalService.PublishedMetadataForTest;
+            try
+            {
+                KmhGlobalService.PublishedMetadataForTest = null;
+                bool fresh = !KmhGlobalService.DetailsMayPush(false) && KmhGlobalService.DetailsMayPush(true);
+                KmhGlobalService.PublishedMetadataForTest = KmhGlobalService.CurrentMetadataKeyForTest();
+                bool restarted = KmhGlobalService.DetailsMayPush(false)
+                              && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhGlobalService", "LoopAsync").Contains("DetailsMayPush");
+                r.Add(("global config: a heartbeat restart with an unchanged listing still publishes its details",
+                       fresh && restarted, $"fresh={fresh} restarted={restarted}"));
+            }
+            finally { KmhGlobalService.PublishedMetadataForTest = hadPublished; }
+        }
+
         // "Auto" must resolve to a real place, or the public browser shows the literal word.
         private static void Regions(List<(string, bool, string)> r)
         {
@@ -252,6 +302,7 @@ namespace KMHServerAddon.Maintenance
         private static void Findings(List<(string, bool, string)> r)
         {
             Regions(r);
+            ListingClamps(r);
 
             var off = GlobalConfigCheck.Inspect(Cfg(GlobalConfigCheck.OfficialBaseUrl, "", enabled: false), registered: false);
             r.Add(("global config: a disabled directory says how to turn it on and nothing else",

@@ -27,8 +27,7 @@ namespace KMHServerAddon.Features.Discord
         {
             if (JsonFileStore.TryLoad(FilePath, out DiscordLeaderboardState s) && s != null)
             {
-                s.Boards ??= new List<DiscordLiveSlot>();
-                s.Boards.RemoveAll(b => b == null || string.IsNullOrEmpty(b.Key));
+                KmhLoadRepair.Defaults(s).Boards.RemoveAll(b => string.IsNullOrEmpty(b.Key));
                 return s;
             }
             return new DiscordLeaderboardState();

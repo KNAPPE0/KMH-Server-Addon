@@ -47,6 +47,7 @@ namespace KMHServerAddon.AdminCommands
             new Entry { Topic = "server", Command = "kmh federation", Args = "<status|sync>", Desc = "Guild Federation links, queued reports and last sync" },
             new Entry { Topic = "server", Command = "kmh reports",    Args = "[list [open|all|bug|suggestion|question]|show <ref>|status <ref> <state> [note]|delete <ref>|retry|forward <on|off>]", Desc = "Bug reports, suggestions and questions players sent, and their triage", Featured = true },
             new Entry { Topic = "server", Command = "kmh perf",       Desc = "Transport traffic, send queues and save timings" },
+            new Entry { Topic = "server", Command = "kmh discord test", Desc = "Post one test line to the Discord Admin channel and say whether it arrived" },
 
             new Entry { Topic = "frontier", Command = "kmh frontier status", Desc = "Director state, budget and next action", Featured = true },
             new Entry { Topic = "frontier", Command = "kmh frontier list",   Desc = "Outposts and active operations" },
@@ -77,6 +78,7 @@ namespace KMHServerAddon.AdminCommands
             new Entry { Topic = "players", Command = "kmh joins",          Args = "[count]", Desc = "Recent refused joins with the reason (full, mods, version), renamed Workshop mods matched by id, and connections RimWorld Together dropped on an error" },
             new Entry { Topic = "players", Command = "kmh give-silver",    Args = "<user> <amount>", Desc = "Grant silver (owner or console only)" },
             new Entry { Topic = "players", Command = "kmh treasury-reset", Args = "<user|all> <dry|confirm>", Desc = "One player: the same as wipe-economy; all: every personal vault, nothing else" },
+            new Entry { Topic = "players", Command = "kmh treasury-store", Args = "[status|export-legacy|import-legacy confirm]", Desc = "Saved-gear room; export the single-file Treasury.json an older build reads, or adopt one after a downgrade (owner/console)" },
             new Entry { Topic = "players", Command = "kmh reset-preview",  Args = "<user>", Desc = "Preview what a save-reset clears" },
             new Entry { Topic = "players", Command = "kmh wipe-economy",   Args = "<user> <dry|confirm>", Desc = "Clear a player's economy" },
             new Entry { Topic = "players", Command = "kmh freeze",         Args = "<user> [reason] | <user> undo <dry|confirm>",
@@ -89,6 +91,8 @@ namespace KMHServerAddon.AdminCommands
             new Entry { Topic = "players", Command = "kmh reset-cleanup",  Args = "<user> <dry|confirm>", Desc = "Full rollback-abuse fix" },
             new Entry { Topic = "players", Command = "kmh remove-player-guilds", Args = "<user> <dry|confirm>", Desc = "Remove a player from every guild" },
             new Entry { Topic = "players", Command = "kmh unlink-player", Args = "<user> <dry|confirm>", Desc = "Unlink a player's Discord account" },
+            new Entry { Topic = "players", Command = "kmh links status",  Args = "[user]", Desc = "Discord links: legacy, adopted, confirmed, pending, declined and conflicting accounts" },
+            new Entry { Topic = "players", Command = "kmh links migrate", Args = "--dry-run", Desc = "What each legacy Discord link becomes when its player joins verified; changes nothing" },
 
             new Entry { Topic = "config", Command = "kmh config",        Args = "[area] [all]", Desc = "Show settings changed from default", Featured = true },
             new Entry { Topic = "config", Command = "kmh config reload", Args = "<area>", Desc = "Reload one config area", Featured = true },
@@ -98,6 +102,7 @@ namespace KMHServerAddon.AdminCommands
                         Desc = "Console only: open an owner's in-game settings access for a while" },
             new Entry { Topic = "config", Command = "kmh setup", Args = "[owner <name>]",
                         Desc = "What is left to set up, with the command for each step", Featured = true },
+            new Entry { Topic = "config", Command = "kmh setup info", Desc = "What this server sends to Colony Nexus Global, and when" },
             new Entry { Topic = "config", Command = "kmh maintenance",   Desc = "Maintenance-mode gate" },
             new Entry { Topic = "config", Command = "kmh migration-report", Desc = "Last data-migration report" },
             new Entry { Topic = "config", Command = "kmh enforce",       Args = "<on|off|status|publish>", Desc = "Lock players' Mod Options" },

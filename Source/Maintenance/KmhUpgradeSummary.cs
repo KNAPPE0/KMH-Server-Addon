@@ -26,7 +26,8 @@ namespace KMHServerAddon.Maintenance
                 ServerLog.Info($"  configs: {KmhConfigRegeneration.Regenerated.Count} regenerated from v1.3.1 defaults, "
                              + $"{KmhConfigRegeneration.Preserved.Count} kept (identity and credentials)");
 
-            ServerLog.Info($"  economy profile: {Features.Economy.EconomyConfig.Current.EconomyMode ?? "Standard"}");
+            // The mode in force, not the raw field: an unknown or empty one runs Balanced.
+            ServerLog.Info($"  economy profile: {Features.Economy.EconomyConfig.Current.ResolvePolicy().Mode}");
 
             Features.Global.GlobalConfig g = Features.Global.GlobalConfig.Current;
             ServerLog.Info("  Colony Nexus Global: " + (!g.Enabled

@@ -21,8 +21,7 @@ namespace KMHServerAddon.Features.Sites
 
             var legacy = new SiteEntry { Tile = 42, OwnerUsername = "amy", ItemDefName = "Steel", OutputTier = 2 };
             r.Add(("Frontier: a legacy site reads as Custom",
-                   SiteArchetypes.Normalize(legacy.Archetype) == SiteArchetypes.Custom
-                   && !SiteArchetypes.IsBuiltIn(legacy.Archetype), $"'{legacy.Archetype}'"));
+                   SiteArchetypes.Normalize(legacy.Archetype) == SiteArchetypes.Custom, $"'{legacy.Archetype}'"));
             r.Add(("Frontier: a legacy site reads as healthy, not damaged",
                    legacy.Stability == SiteStability.Healthy
                    && SiteStability.OutputFactor(legacy.Stability) == 1.0, "absent must never mean broken"));
@@ -39,8 +38,8 @@ namespace KMHServerAddon.Features.Sites
                    && SiteArchetypes.DefaultSkillFor(SiteArchetypes.Roadworks) == "Construction", ""));
             // No archetype may take a capability away from another - Roadworks is defined by what it builds.
             r.Add(("Frontier: Roadworks is an archetype, not a nerf or a special case",
-                   SiteArchetypes.IsBuiltIn(SiteArchetypes.Roadworks)
-                   && SiteArchetypes.DisplayName(SiteArchetypes.Roadworks) == "Roadworks", ""));
+                   SiteArchetypes.Normalize(SiteArchetypes.Roadworks) == SiteArchetypes.Roadworks
+                   && SiteArchetypeRegistry.Get(SiteArchetypes.Roadworks).DisplayName == "Roadworks", ""));
             r.Add(("Frontier: an unknown archetype degrades to Custom",
                    SiteArchetypes.Normalize("orbital_elevator") == SiteArchetypes.Custom
                    && SiteArchetypes.Normalize(null) == SiteArchetypes.Custom
@@ -226,7 +225,7 @@ namespace KMHServerAddon.Features.Sites
                    !SiteOwnership.CanManage(sys, "Ada") && !SiteOwnership.CanManage(neut, "Ada")
                    && !SiteOwnership.IsOwnedBy(sys, "Ada"), ""));
             r.Add(("Ownership: system and neutral are not player-controlled",
-                   SiteOwnership.IsSystemControlled(sys) && SiteOwnership.IsSystemControlled(neut)
+                   !SiteOwnership.IsPlayerControlled(sys) && !SiteOwnership.IsPlayerControlled(neut)
                    && SiteOwnership.IsPlayerControlled(mine), ""));
             r.Add(("Ownership: an unknown kind degrades to player, never to system",
                    SiteOwnership.NormalizeKind("overlord") == SiteEntry.OwnerPlayer
@@ -244,6 +243,10 @@ namespace KMHServerAddon.Features.Sites
                    "the site's own name once stood in as its controller, so a ruin was held by itself"));
 
             var guildSite = new SiteEntry { OwnerKind = SiteEntry.OwnerGuildKind, ControllingGuild = "__kmh_no_such_guild__" };
+            r.Add(("Ownership: the controller label names whoever holds each kind of site",
+                   SiteOwnership.ControllerLabel(mine) == "Ada" && SiteOwnership.ControllerLabel(guildSite) == "__kmh_no_such_guild__"
+                   && SiteOwnership.ControllerLabel(neut) == "Unclaimed" && SiteOwnership.ControllerLabel(sys) == "raiders"
+                   && SiteOwnership.ControllerLabel(null) == "", ""));
             r.Add(("Ownership: a guild site is not owned by any individual",
                    !SiteOwnership.IsOwnedBy(guildSite, "Ada")
                    && !SiteOwnership.CanManage(guildSite, "Ada"), "no such guild, so no current member"));

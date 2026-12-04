@@ -8,8 +8,9 @@ namespace KMHServerAddon.SubProtocol
     // reject or default, bounded allocation, no throw on the network thread, and no state change.
     internal static class KmhWireFuzzSelfTest
     {
-        // Deterministic on purpose: a fuzz case that only fails on some runs is a case nobody can reproduce.
-        private static int _seed = 0x5EED;
+        // Deterministic on purpose, from the same seed every run: a case that only fails on some runs nobody can reproduce.
+        private const int Seed = 0x5EED;
+        private static int _seed = Seed;
         private static int Next(int bound)
         {
             _seed = unchecked(_seed * 1103515245 + 12345);
@@ -29,6 +30,7 @@ namespace KMHServerAddon.SubProtocol
 
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
+            _seed = Seed;
             var r = new List<(string, bool, string)>();
             void Check(string name, Func<(bool ok, string detail)> probe)
             {
@@ -260,7 +262,127 @@ namespace KMHServerAddon.SubProtocol
                                                            : string.Join(" | ", threw));
             });
 
+            Check("Fuzz: every handler a client reaches survives hostile fields, and nothing of value moves", HandlerFuzz);
+
             return r;
+        }
+
+        // Outside calls (Global, Discord, downloads), admin config and the handshake are left to their own suites, and so
+        // are deposits: they are the colony's word by design, bounded by the daily deposit limit, so value may appear there.
+        private static readonly string[] NotFuzzed =
+        {
+            "kmh.hello", "kmh.ping", "kmh.debug.", "kmh.report.", "kmh.enforcement.", "kmh.connected.", "kmh.guild.connected.",
+            "kmh.federation.", "kmh.config.", "kmh.player.ticket", "kmh.chat.media.", "kmh.chat.video.", "kmh.linked_accounts.", "kmh.link.",
+            "kmh.treasury.deposit",
+        };
+
+        // Each handler is fed the fields it was seen to read, so later rounds get past its first checks.
+        private static (bool, string) HandlerFuzz()
+        {
+            _seed = Seed;
+            string who = "selftest_fuzz_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            var client = new ServerClient(null, null, createListener: false);
+            client.GetData<UserFile>(new UserFile { Username = who });
+            var hadOut = KmhRouter.OutboundForTest;
+            var threw = new List<string>();
+            int calls = 0, kinds = 0;
+            long silverBefore = Features.Treasury.TreasuryStore.TotalSilverHeld();
+            string firstMove = null;
+            try
+            {
+                KmhRouter.OutboundForTest = (c, k, d) => { };
+                List<string> all = KmhRouter.HandlerKindsForTest();
+                all.Sort(StringComparer.Ordinal);
+                foreach (string kind in all)
+                {
+                    if (!kind.StartsWith("kmh.", StringComparison.Ordinal) || Array.Exists(NotFuzzed, p => kind.StartsWith(p, StringComparison.Ordinal))) continue;
+                    kinds++;
+                    // Seeded per kind, so a kind gets the same payloads whatever else is registered, and a failure reproduces.
+                    _seed = Seed;
+                    foreach (char ch in kind) _seed = unchecked(_seed * 31 + ch);
+                    var keys = new HashSet<string>(StringComparer.Ordinal) { "ctx_known", "ctx_has_colony" };
+                    for (int round = 0; round < 12; round++)
+                    {
+                        var data = new Newtonsoft.Json.Linq.JObject();
+                        foreach (string k in keys) if (Next(5) > 0) data[k] = ValueFor(k, who, calls);
+                        var read = new HashSet<string>(StringComparer.Ordinal);
+                        KmhEnvelope.ReadForTest = k => { lock (read) read.Add(k); };
+                        var env = new KmhEnvelope { Kind = kind, Version = KmhProtocol.CurrentVersion, OpId = "fuzz-op-" + calls, Data = data };
+                        calls++;
+                        try { KmhRouter.InvokeHandlerForTest(kind, client, env); }
+                        catch (Exception ex) { threw.Add($"{kind} {Short(Newtonsoft.Json.JsonConvert.SerializeObject(data))}: {ex.GetType().Name}: {ex.Message}"); break; }
+                        finally { KmhEnvelope.ReadForTest = null; }
+                        keys.UnionWith(read);
+                        if (firstMove == null)
+                        {
+                            long mine = Features.Treasury.TreasuryStore.GetPersonalSilver(who), held = Features.Treasury.TreasuryStore.TotalSilverHeld();
+                            if (mine != 0 || held != silverBefore)
+                            {
+                                string sent = Newtonsoft.Json.JsonConvert.SerializeObject(data);
+                                firstMove = $"{kind} {(sent.Length > 300 ? sent.Substring(0, 300) : sent)} -> sender {mine}, held {silverBefore} -> {held}";
+                            }
+                        }
+                    }
+                }
+
+                (long silver, int stacks, int _) = Features.Treasury.TreasuryStore.PersonalSummary(who);
+                (int listings, int _) = Features.Marketplace.MarketplaceStore.AdminPurgeSeller(who, dryRun: true);
+                int auctions = 0;
+                foreach (Features.Auctions.Dto.AuctionDto a in Features.Auctions.AuctionStore.AllForAdmin())
+                    if (string.Equals(a?.SellerUsername, who, StringComparison.OrdinalIgnoreCase)) auctions++;
+                long silverAfter = Features.Treasury.TreasuryStore.TotalSilverHeld();
+                bool ok = threw.Count == 0 && silver == 0 && stacks == 0 && listings == 0 && auctions == 0 && silverAfter == silverBefore;
+                return (ok, $"{kinds} handler(s), {calls} call(s); threw {threw.Count}"
+                          + (threw.Count > 0 ? " [" + string.Join(" | ", threw.GetRange(0, Math.Min(6, threw.Count))) + "]" : "")
+                          + $"; the sender now holds {silver} silver, {stacks} item stack(s), {listings} listing(s), {auctions} auction(s);"
+                          + $" silver held {silverBefore} -> {silverAfter}" + (firstMove != null ? $"; first move: {firstMove}" : ""));
+            }
+            finally
+            {
+                KmhRouter.OutboundForTest = hadOut;
+                KmhEnvelope.ReadForTest = null;
+                Purge(who);
+            }
+        }
+
+        // Plausible often enough to get past a handler's first checks, hostile the rest of the time; ids never repeat,
+        // so no confirmation ever names a deposit this sender booked (a client-trusted deposit is not a value bug).
+        private static Newtonsoft.Json.Linq.JToken ValueFor(string key, string self, int call)
+        {
+            if (Next(3) == 0) return Newtonsoft.Json.Linq.JToken.Parse(Scalars[Next(Scalars.Length)]);
+            string k = key.ToLowerInvariant();
+            if (k.StartsWith("ctx_", StringComparison.Ordinal)) return k == "ctx_known" || k == "ctx_has_colony" || Next(4) == 0;
+            if (k.Contains("amount") || k.Contains("qty") || k.Contains("count") || k.Contains("price") || k.Contains("silver")
+                || k.Contains("bid") || k.Contains("level") || k.Contains("tile") || k.Contains("hours") || k.Contains("epoch"))
+                return new[] { 1, 2, 5, 50, 1000, 0, -5 }[Next(7)];
+            if (k.Contains("def") || k == "item" || k.Contains("stuff")) return new[] { "Steel", "Silver", "MedicineIndustrial", "Gun_Revolver" }[Next(4)];
+            if (k.Contains("user") || k == "to" || k.Contains("target") || k.Contains("member") || k.Contains("recipient")
+                || k.Contains("owner") || k.Contains("buyer") || k.Contains("seller"))
+                return new[] { self, self.ToUpperInvariant(), "selftest_fuzz_victim", "" }[Next(4)];
+            if (k.EndsWith("ids", StringComparison.Ordinal) || k == "items") return new Newtonsoft.Json.Linq.JArray($"fuzz-{call}-a", $"fuzz-{call}-b");
+            if (k.Contains("id")) return $"fuzz-{call}-{Next(1000)}";
+            return new[] { "", "Fuzz Name", "<b>bold</b>", new string('x', 300) }[Next(4)];
+        }
+
+        private static void Purge(string who)
+        {
+            Transactions.KmhTransactionRepository.AbortAllFor(who);
+            Features.Delivery.DeliveryStore.PurgeUser(who);
+            Features.Mail.MailStore.PurgeUser(who);
+            Features.Marketplace.MarketplaceStore.AdminPurgeSeller(who, dryRun: false);
+            foreach (Features.Auctions.Dto.AuctionDto a in Features.Auctions.AuctionStore.AllForAdmin())
+                if (string.Equals(a?.SellerUsername, who, StringComparison.OrdinalIgnoreCase)) Features.Auctions.AuctionStore.AdminVoid(a.Id);
+            foreach (Features.WantBoard.Dto.WantDto w in Features.WantBoard.WantStore.AllForAdmin())
+                if (string.Equals(w?.BuyerUsername, who, StringComparison.OrdinalIgnoreCase)) Features.WantBoard.WantStore.AdminCancel(w.Id);
+            Features.Economy.KmhEscrowPurge.BurnAll(who);
+            Features.Guilds.GuildStore.LeaveForReset(who, out _, out _);
+            Features.Sites.SiteStore.PurgeOwner(who, dryRun: false);
+            Features.Sites.SiteStore.RemoveWorkerEverywhere(who, dryRun: false);
+            Features.PlayerStats.PlayerStatsStore.RemoveUser(who);
+            Features.Reputation.ReputationStore.RemoveUser(who);
+            Features.Notifications.NotificationStore.ClearUser(who);
+            Features.Recovery.RecoveryStore.ClearUser(who);
+            Features.Treasury.TreasuryStore.PurgeOwnerForTest(who);
         }
 
         private static string Short(string s)

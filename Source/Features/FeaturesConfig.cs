@@ -21,12 +21,14 @@ namespace KMHServerAddon.Features
         public bool Wealth      { get; set; } = true;
         public bool Mail        { get; set; } = true;
         public bool Chat        { get; set; } = true;
-        // Moves nothing between servers, so it is on by default.
+        // Moves no silver; reaches Global only once the owner turns on Global.json BackendIdentity or Enabled.
         public bool GuildFederation   { get; set; } = true;
         // Off by default: moving real silver between servers is the one thing here that switching back off cannot undo.
         public bool ConnectedTreasury { get; set; } = false;
         // Off hides the Report button and refuses new reports; stored ones stay.
         public bool Reports           { get; set; } = true;
+        // RimWorld's fourth game speed for every player; off leaves it to RimWorld Together admins in development mode.
+        public bool FourthSpeed       { get; set; } = true;
 
         private static FeaturesConfig _current;
         public static FeaturesConfig Current => _current ?? (_current = LoadOrDefault());
@@ -47,11 +49,7 @@ namespace KMHServerAddon.Features
             return cfg;
         }
 
-        public static void EnsureGenerated()
-        {
-            if (!System.IO.File.Exists(KmhDataPaths.FeaturesConfigFile))
-                JsonFileStore.Save(KmhDataPaths.FeaturesConfigFile, new FeaturesConfig());
-        }
+        public static void EnsureGenerated() => JsonFileStore.SaveIfMissing(KmhDataPaths.FeaturesConfigFile, () => new FeaturesConfig());
 
         public static void Reload() => _current = LoadOrDefault();
 
@@ -73,6 +71,7 @@ namespace KMHServerAddon.Features
                 case "federation":  return GuildFederation;
                 case "connected":   return ConnectedTreasury;
                 case "reports":     return Reports;
+                case "fourth_speed": return FourthSpeed;
                 default:            return true;
             }
         }
@@ -82,17 +81,13 @@ namespace KMHServerAddon.Features
             string main = FeatureForKind(kind);
             if (main == null) return null;
             // A federation acts for a guild, and a guild treasury for a federation, so each also needs the one below it.
-            if (main == "federation") return new[] { "guilds", "federation" };
-            if (main == "connected" && kind.StartsWith("kmh.guild.connected")) return new[] { "guilds", "federation", "connected" };
+            if (main == "federation") return FederationNeeds;
+            if (main == "connected" && kind.StartsWith("kmh.guild.connected", StringComparison.Ordinal)) return GuildTreasuryNeeds;
             return new[] { main };
         }
 
-        public bool AllEnabled(string[] features)
-        {
-            if (features == null) return true;
-            foreach (string f in features) if (!IsEnabled(f)) return false;
-            return true;
-        }
+        private static readonly string[] FederationNeeds = { "guilds", "federation" };
+        private static readonly string[] GuildTreasuryNeeds = { "guilds", "federation", "connected" };
 
         public string FirstDisabled(string[] features)
         {
@@ -105,26 +100,28 @@ namespace KMHServerAddon.Features
         public static string FeatureForKind(string kind)
         {
             if (string.IsNullOrEmpty(kind)) return null;
-            if (kind.StartsWith("kmh.treasury"))    return "treasury";
-            if (kind.StartsWith("kmh.marketplace")) return "marketplace";
+            // Ordinal: wire ids are not words, and this runs for every inbound message.
+            const StringComparison O = StringComparison.Ordinal;
+            if (kind.StartsWith("kmh.treasury", O))    return "treasury";
+            if (kind.StartsWith("kmh.marketplace", O)) return "marketplace";
             // Before the plain guild rule. The guild treasury needs guilds and federation too; see FeaturesForKind.
-            if (kind.StartsWith("kmh.guild.connected")) return "connected";
-            if (kind.StartsWith("kmh.guild"))       return "guilds";
-            if (kind.StartsWith("kmh.federation"))  return "federation";
-            if (kind.StartsWith("kmh.quest"))       return "quests";
-            if (kind.StartsWith("kmh.auction"))     return "auctions";
-            if (kind.StartsWith("kmh.want"))        return "wantboard";
-            if (kind.StartsWith("kmh.world"))       return "world";
-            if (kind.StartsWith("kmh.player_stats")
-             || kind.StartsWith("kmh.colonist")
-             || kind.StartsWith("kmh.records")      // colonist records board
-             || kind.StartsWith("kmh.archive")      // season archive
-             || kind.StartsWith("kmh.season")
-             || kind.StartsWith("kmh.leaderboards")) return "standings";
-            if (kind.StartsWith("kmh.mail"))        return "mail";
-            if (kind.StartsWith("kmh.chat"))        return "chat";
-            if (kind.StartsWith("kmh.connected"))   return "connected";
-            if (kind.StartsWith("kmh.report"))      return "reports";
+            if (kind.StartsWith("kmh.guild.connected", O)) return "connected";
+            if (kind.StartsWith("kmh.guild", O))       return "guilds";
+            if (kind.StartsWith("kmh.federation", O))  return "federation";
+            if (kind.StartsWith("kmh.quest", O))       return "quests";
+            if (kind.StartsWith("kmh.auction", O))     return "auctions";
+            if (kind.StartsWith("kmh.want", O))        return "wantboard";
+            if (kind.StartsWith("kmh.world", O))       return "world";
+            if (kind.StartsWith("kmh.player_stats", O)
+             || kind.StartsWith("kmh.colonist", O)
+             || kind.StartsWith("kmh.records", O)      // colonist records board
+             || kind.StartsWith("kmh.archive", O)      // season archive
+             || kind.StartsWith("kmh.season", O)
+             || kind.StartsWith("kmh.leaderboards", O)) return "standings";
+            if (kind.StartsWith("kmh.mail", O))        return "mail";
+            if (kind.StartsWith("kmh.chat", O))        return "chat";
+            if (kind.StartsWith("kmh.connected", O))   return "connected";
+            if (kind.StartsWith("kmh.report", O))      return "reports";
             return null;
         }
 
@@ -146,6 +143,8 @@ namespace KMHServerAddon.Features
             // An older client hides both of its Connected buttons on this one name, which is right for it.
             if (!ConnectedTreasury) d.Add("connected");
             if (!Reports)           d.Add("reports");
+            // An older client never asks for this key, so it ignores it like any name it does not know.
+            if (!FourthSpeed)       d.Add("fourth_speed");
             return d;
         }
     }

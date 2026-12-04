@@ -11,6 +11,28 @@ namespace KMHServerAddon.Maintenance
     // A client-influenced outbound request is the shape of a Server-Side Request Forgery, so the address checks matter most.
     internal static class KmhMediaSelfTest
     {
+        // A slow-header peer: one byte now and then, never a blank line, and a write that never completes.
+        private sealed class TrickleStream : Stream
+        {
+            private int _left = 200;
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => 0;
+            public override long Position { get => 0; set { } }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => 0;
+            public override void SetLength(long value) { }
+            public override void Write(byte[] buffer, int offset, int count) { }
+            public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer, offset, count).GetAwaiter().GetResult();
+            public override System.Threading.Tasks.Task<int> ReadAsync(byte[] buffer, int offset, int count, System.Threading.CancellationToken ct)
+                => System.Threading.Tasks.Task.Delay(20).ContinueWith(_ => { if (--_left < 0) return 0; buffer[offset] = (byte)'a'; return 1; });
+            public override System.Threading.Tasks.Task WriteAsync(byte[] buffer, int offset, int count, System.Threading.CancellationToken ct)
+                => new System.Threading.Tasks.TaskCompletionSource<bool>().Task;
+        }
+
+        private sealed class Closer : IDisposable { public bool Closed; public void Dispose() => Closed = true; }
+
         public static List<(string, bool, string)> Run()
         {
             var r = new List<(string, bool, string)>();
@@ -170,6 +192,47 @@ namespace KMHServerAddon.Maintenance
                    && !Features.Media.KmhMediaCache.ExpiresOnTtl(false, fresh, cut), ""));
             r.Add(("media: registrations are still bounded, far above anything a chat ring can hold",
                    Features.Media.KmhMediaCache.MaxRegistrations >= 10_000, ""));
+
+            {
+                // The real eviction, not just its rule: bytes over the cap go, the id still names its url.
+                string evictUrl = "https://selftest.invalid/evict/" + System.Guid.NewGuid().ToString("N") + ".gif";
+                string evictId = Features.Media.KmhMediaCache.Register(evictUrl);
+                var capCfg = new Features.Media.MediaConfig();
+                capCfg.Cache.MaxMegabytes = 1;
+                var oversized = new Features.Media.KmhMediaTranscode.Result { Ok = true, Bytes = new byte[2 * 1024 * 1024], Mime = "image/webp", Animated = true };
+                oversized.Bytes[0] = (byte)System.DateTime.UtcNow.Ticks;
+                Features.Media.KmhMediaCache.Store(evictId, evictUrl, oversized, capCfg);
+                bool bytesGone = Features.Media.KmhMediaCache.Get(evictId) == null;
+                bool stillNamed = Features.Media.KmhMediaCache.SourceUrlFor(evictId) == evictUrl;
+                r.Add(("media: evicting a cached image keeps its id, so a later viewer can ask for the animation again",
+                       bytesGone && stillNamed, $"bytes released={bytesGone} id still names its url={stillNamed}"));
+                Features.Media.KmhMediaCache.DropRegistrationsForTest("https://selftest.invalid/evict/");
+            }
+
+            const string regPrefix = "https://selftest.invalid/reg/";
+            try
+            {
+                int cap = Features.Media.KmhMediaCache.MaxRegistrations;
+                for (int i = 0; i < cap + cap / 5; i++) Features.Media.KmhMediaCache.Register(regPrefix + i + ".webp");
+                int held = Features.Media.KmhMediaCache.Stats().entries;
+                r.Add(("media: registrations stay bounded even when no resolve ever succeeds",
+                       held <= cap + cap / 10, $"{held} held, cap {cap}"));
+            }
+            finally { Features.Media.KmhMediaCache.DropRegistrationsForTest(regPrefix); }
+
+            string videoDir = System.IO.Path.Combine(KMHServerAddon.Persistence.KmhDataPaths.MediaCacheDir, "Video");
+            string keptVideo = System.IO.Path.Combine(videoDir, "selftest-keep.mp4");
+            string staleBin = System.IO.Path.Combine(KMHServerAddon.Persistence.KmhDataPaths.MediaCacheDir, "selftest-drop.bin");
+            try
+            {
+                System.IO.Directory.CreateDirectory(videoDir);
+                System.IO.File.WriteAllBytes(keptVideo, new byte[] { 1 });
+                System.IO.File.WriteAllBytes(staleBin, new byte[] { 1 });
+                Features.Media.KmhMediaCache.ResetOnBoot();
+                r.Add(("media: the boot reset clears converted images and keeps the video cache",
+                       System.IO.File.Exists(keptVideo) && !System.IO.File.Exists(staleBin), ""));
+            }
+            finally { try { System.IO.File.Delete(keptVideo); System.IO.File.Delete(staleBin); } catch (System.Exception) { } }
 
             // Measured on a real 498x498 klipy source: 5.4MB of gif became 2.5MB at 320px, with all 42 frames intact.
             var capped = Img(i => i.AnimationMaxHeight = 64); capped.Clamp();
@@ -372,6 +435,104 @@ namespace KMHServerAddon.Maintenance
                         && told.Exists(t => ReferenceEquals(t.Client, second) && t.Url == "https://www.youtube.com/watch?v=abc123defgh&t=9");
                 r.Add(("video: each player waiting on one fetch is answered with the link they sent", own,
                        string.Join(" | ", told.ConvertAll(t => t.Url))));
+            }
+
+            {
+                var reader = new Closer();
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var head = Features.Media.KmhVideoRelay.ReadHeadAsync(reader, new TrickleStream(), null, 300);
+                bool ended = head.Wait(3000);
+                long took = sw.ElapsedMilliseconds;
+                var writer = new Closer();
+                var write = Features.Media.KmhVideoRelay.WriteWithinAsync(writer, new TrickleStream(), new byte[16], 16, 300);
+                bool writeEnded = write.Wait(3000);
+                bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Media.KmhVideoRelay", "ServeAsync").Contains("ReadHeadAsync")
+                          && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Media.KmhVideoRelay", "CopyAsync").Contains("WriteWithinAsync");
+                bool ok = ended && head.Result == "" && reader.Closed && writeEnded && !write.Result && writer.Closed && wired;
+                r.Add(("video: a header trickled byte by byte, or a peer that stops reading, is cut off at one deadline", ok,
+                       $"headEnded={ended} head={(ended ? head.Result.Length : -1)} closed={reader.Closed} after={took} ms; "
+                     + $"stalledWrite={(writeEnded ? write.Result.ToString() : "hung")} closed={writer.Closed} wired={wired}"));
+            }
+
+            {
+                DateTime now = DateTime.UtcNow;
+                bool rule = Features.Media.KmhVideoHandler.Joinable(true, now.AddHours(-1), now)
+                         && !Features.Media.KmhVideoHandler.Joinable(false, now.AddMinutes(-11), now)
+                         && Features.Media.KmhVideoHandler.Joinable(false, now.AddMinutes(-1), now);
+                bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Media.KmhVideoHandler", "OnResolve").Contains("Joinable");
+                const string key = "selftest-replaced|360";
+                int left;
+                SubProtocol.KmhRouter.OutboundForTest = (c, kind, data) => { };
+                try
+                {
+                    Features.Media.KmhVideoHandler.WaitForTest(key, "selftest_vjob", new ServerClient(null, null, createListener: false), "https://youtu.be/old");
+                    object stale = Features.Media.KmhVideoHandler.JobForTest(key);
+                    Features.Media.KmhVideoHandler.ForgetForTest("selftest_vjob");
+                    Features.Media.KmhVideoHandler.WaitForTest(key, "selftest_vjob", new ServerClient(null, null, createListener: false), "https://youtu.be/new");
+                    Features.Media.KmhVideoHandler.FinishForTest(stale, "selftest: the old fetch failed");
+                    left = Features.Media.KmhVideoHandler.WaitersForTest(key);
+                }
+                finally
+                {
+                    SubProtocol.KmhRouter.OutboundForTest = null;
+                    Features.Media.KmhVideoHandler.ForgetForTest("selftest_vjob");
+                }
+                r.Add(("video: a running fetch is never given up, and a replaced one cannot answer for its successor", rule && wired && left == 1,
+                       $"rule={rule} wired={wired} successorWaiters={left} (1 expected)"));
+            }
+
+            {
+                const string url = "https://cdn.discordapp.com/attachments/1/3/selftest.png";
+                bool vets = Features.Chat.ChatImagePolicy.Vet(Features.Chat.ChatConfig.Current, url, false, true, out string vetWhy).Length > 0;
+                int fetches = 0;
+                var gate = new System.Threading.Tasks.TaskCompletionSource<string>();
+                Features.Chat.ChatMediaRefresh.ResetForTest();
+                Features.Chat.ChatMediaRefresh.ReacquireForTest = (c, m, a) => { System.Threading.Interlocked.Increment(ref fetches); return gate.Task; };
+                try
+                {
+                    DateTime now = DateTime.UtcNow;
+                    var first = Features.Chat.ChatMediaRefresh.Resolve("selftest_ra", "selftest-ref", 1, 2, 3, now);
+                    var second = Features.Chat.ChatMediaRefresh.Resolve("selftest_rb", "selftest-ref", 1, 2, 3, now);
+                    gate.SetResult(url);
+                    bool done = first.Wait(3000) && second.Wait(3000);
+                    var again = Features.Chat.ChatMediaRefresh.Resolve("selftest_rc", "selftest-ref", 1, 2, 3, now);
+                    bool answered = done && again.Wait(3000) && first.Result.Url.Length > 0 && again.Result.Url == first.Result.Url;
+                    int shared = fetches;
+                    Features.Chat.ChatMediaRefresh.ReacquireForTest = (c, m, a) => System.Threading.Tasks.Task.FromResult(url);
+                    int rationed = 0;
+                    for (int i = 0; i <= Features.Chat.ChatMediaRefresh.RefreshesPerMinute; i++)
+                        if (Features.Chat.ChatMediaRefresh.Resolve("selftest_flood", "selftest-flood-" + i, 1, 2, 3, now) == null) rationed++;
+                    bool ok = vets && answered && shared == 1 && rationed == 1;
+                    r.Add(("chat media: a refresh is fetched once, shared, remembered, and one player's fresh lookups are rationed", ok,
+                           $"vets={vets}{(vets ? "" : " (" + vetWhy + ")")} answered={answered} discordCalls={shared} (1 expected) refusedOfFlood={rationed}"));
+                }
+                finally
+                {
+                    Features.Chat.ChatMediaRefresh.ReacquireForTest = null;
+                    Features.Chat.ChatMediaRefresh.ResetForTest();
+                }
+            }
+
+            {
+                Features.Media.KmhMediaHandler.ResetBudgetForTest();
+                long now = DateTime.UtcNow.Ticks, mb = 1024 * 1024;
+                bool lone = Features.Media.KmhMediaHandler.ChargeBytes("selftest_mb", 40 * mb, now);
+                bool over = Features.Media.KmhMediaHandler.ChargeBytes("selftest_mb", mb, now);
+                bool other = Features.Media.KmhMediaHandler.ChargeBytes("selftest_mc", 16 * mb, now)
+                          && Features.Media.KmhMediaHandler.ChargeBytes("selftest_mc", 16 * mb, now)
+                          && !Features.Media.KmhMediaHandler.ChargeBytes("selftest_mc", mb, now);
+                bool later = Features.Media.KmhMediaHandler.ChargeBytes("selftest_mb", mb, now + TimeSpan.FromMinutes(2).Ticks);
+                Features.Media.KmhMediaHandler.ResetBudgetForTest();
+                long queued = 4 * mb;
+                var paced = Features.Media.KmhMediaHandler.WaitForRoomAsync(() => queued -= mb / 2, mb, 5000);
+                bool waitedForRoom = paced.Wait(3000) && paced.Result && queued <= mb;
+                var stuck = Features.Media.KmhMediaHandler.WaitForRoomAsync(() => 4 * mb, mb, 100);
+                bool gaveUp = stuck.Wait(3000) && !stuck.Result;
+                List<string> calls = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Media.KmhMediaHandler", "SendAsync");
+                bool wired = calls.Contains("ChargeBytes") && calls.Contains("WaitForRoomAsync");
+                bool ok = lone && !over && other && later && waitedForRoom && gaveUp && wired;
+                r.Add(("media: every send is charged to a per-player budget and paced against the outbox", ok,
+                       $"loneLarge={lone} overBudget={over} secondPlayer={other} afterWindow={later} paced={waitedForRoom} gaveUp={gaveUp} wired={wired}"));
             }
 
             r.Add(("video: a partial answer declares the span it is actually sending",
@@ -614,6 +775,54 @@ namespace KMHServerAddon.Maintenance
                    && !Features.Media.KmhVideoHelper.Trim("a\u0000b").Contains("\u0000")
                    && Features.Media.KmhVideoHelper.Trim(new string('x', 400)).Length <= 140, ""));
 
+            {
+                string[] raws =
+                {
+                    @"An error occurred trying to start process 'C:\srv\kmh\Tools\yt-dlp.exe' with working directory 'C:\srv\kmh'. Permission denied",
+                    "ERROR: [youtube] abc123defgh: Sign in to confirm you're not a bot",
+                    "ERROR: [youtube] abc123defgh: Requested format is not available",
+                    "ERROR: [youtube] abc123defgh: Private video. Sign in if you've been granted access",
+                    "the configured yt-dlp path points at 'evil.exe', not yt-dlp",
+                    "the video helper failed",
+                };
+                var told = new List<string>();
+                foreach (string raw in raws) told.Add(Features.Media.KmhVideoHelper.PlayerReason(raw));
+                bool clean = told.TrueForAll(t => t.IndexOf('\\') < 0 && t.IndexOf('/') < 0 && !t.Contains("ERROR") && !t.Contains("evil") && !t.Contains("yt-dlp.exe"));
+                bool sorted = told[1].Contains("refused this server") && told[2].Contains("need an update") && told[3].Contains("private")
+                              && told[0].Contains("not set up") && told[4].Contains("not set up");
+                bool hinted = Features.Media.KmhVideoHelper.OwnerHint(raws[2]).Contains("-Force") && Features.Media.KmhVideoHelper.OwnerHint(raws[0]).Contains("chmod");
+                int inRun = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Media.KmhVideoHelper", "Run").FindAll(n => n == "ForPlayer").Count;
+                bool wired = inRun == 3 && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Media.KmhVideoHelper", "Fetch").Contains("ForPlayer")
+                             && Features.Media.KmhVideoHelper.ForPlayer(raws[0]) == told[0];
+                r.Add(("video: a failed fetch tells the player a category, never tool output or a server path, and gives the owner the fix",
+                       clean && sorted && hinted && wired, string.Join(" | ", told) + $" hinted={hinted} wired={wired}"));
+            }
+
+            {
+                var sent = new List<(ServerClient client, string kind, object data)>();
+                var hadOut = SubProtocol.KmhRouter.OutboundForTest;
+                var watchCfg = Features.Media.MediaConfig.Current.Watch;
+                bool was = watchCfg.PagePlayback, ok = false;
+                string detail = "";
+                try
+                {
+                    SubProtocol.KmhRouter.OutboundForTest = (c, k, d) => sent.Add((c, k, d));
+                    watchCfg.PagePlayback = true;
+                    ServerClient c1 = KmhSecurityMinorSelfTest.Client("selftest_yt_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                    Features.Enforcement.EnforcementAdmission.AdmitUnheldForTest(c1);
+                    SubProtocol.KmhHandshakeHandler.SendHelloTo(c1);
+                    var hello = sent.Find(s => s.kind == SubProtocol.KmhProtocol.Kind.Hello);
+                    var j = hello.data == null ? null : Newtonsoft.Json.Linq.JObject.FromObject(hello.data);
+                    bool offered = (bool?)j?["yt_playback"] ?? true, server = (bool?)j?["yt_server"] ?? true;
+                    bool running = Features.Media.KmhVideoRelay.Running;
+                    ok = j != null && offered == running && server == running;
+                    detail = $"relay running={running}, yt_playback={offered}, yt_server={server}";
+                }
+                catch (Exception ex) { detail = ex.GetType().Name + ": " + ex.Message; }
+                finally { SubProtocol.KmhRouter.OutboundForTest = hadOut; watchCfg.PagePlayback = was; }
+                r.Add(("video: the hello offers Play here only while the video relay runs, whatever Watch.PagePlayback says", ok, detail));
+            }
+
             r.Add(("video: a served range keeps the connection open for the next one",
                    Features.Media.KmhVideoRelay.ResponseHead(true, 0, 99, 1000, "video/mp4").Contains("keep-alive")
                    && !Features.Media.KmhVideoRelay.ResponseHead(true, 0, 99, 1000, "video/mp4").Contains("Connection: close"), ""));
@@ -747,6 +956,27 @@ namespace KMHServerAddon.Maintenance
                 catch (UnknownImageFormatException) { tiffVerdict = "refused as an unknown format"; }
                 catch (Exception ex) { tiffVerdict = "threw " + ex.GetType().Name; }
                 r.Add(("media: a TIFF never reaches ImageSharp's TIFF decoder", tiffVerdict == "refused as an unknown format", tiffVerdict));
+            }
+
+            {
+                // A resolve is an outbound fetch made on a player's word, so each player has a window of their own.
+                var limit = new Features.Media.MediaConfig();
+                limit.Fetch.MaxResolvesPerWindow = 2;
+                string who = "selftest_res_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                bool first = Features.Media.KmhMediaHandler.AllowResolve(who, limit) && Features.Media.KmhMediaHandler.AllowResolve(who, limit);
+                bool third = Features.Media.KmhMediaHandler.AllowResolve(who, limit);
+                bool other = Features.Media.KmhMediaHandler.AllowResolve(who + "x", limit);
+                r.Add(("media: resolves are limited per player per window", first && !third && other,
+                       $"first two={first} third={third} another player={other}"));
+            }
+
+            {
+                // A file allowed past the cache size is swept right after its download, then fetched again on the next ask.
+                var v = new Features.Media.MediaVideoSettings { MaxFileMegabytes = 4096, CacheMaxMegabytes = 1024 };
+                bool fetchCapped = v.FetchLimitMegabytes == 1024 && new Features.Media.MediaVideoSettings().FetchLimitMegabytes == 2048;
+                bool used = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Media.KmhVideoHelper", "Fetch").Contains("get_FetchLimitMegabytes");
+                r.Add(("media: a video download never exceeds what the cache can hold", fetchCapped && used,
+                       $"limit with a 1024 MB cache={v.FetchLimitMegabytes}, fetch uses it={used}"));
             }
 
             return r;

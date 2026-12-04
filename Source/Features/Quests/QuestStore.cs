@@ -42,21 +42,25 @@ namespace KMHServerAddon.Features.Quests
         // Deliberately coarse, because being wrong here shows one player another's hidden quest.
         public static HashSet<string> PostersOfNonPublic()
         {
-            HashSet<string> posters = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+            lock (_lock) return Guilds.GuildVisibility.OwnersOfNonPublic(_byId.Values, q => q.PosterUsername, q => q.Visibility);
+        }
+
+        // Built alone in a broadcast: a hidden quest's poster, and whoever holds one, who keeps seeing it outside the guild.
+        public static HashSet<string> ViewersBuiltAlone()
+        {
             lock (_lock)
-                foreach (QuestEntry q in _byId.Values)
-                    if (q != null && !string.IsNullOrEmpty(q.PosterUsername)
-                        && !string.Equals(q.Visibility, Guilds.GuildVisibility.Public, System.StringComparison.OrdinalIgnoreCase))
-                        posters.Add(q.PosterUsername);
-            return posters;
+            {
+                HashSet<string> v = Guilds.GuildVisibility.OwnersOfNonPublic(_byId.Values, q => q.PosterUsername, q => q.Visibility);
+                v.UnionWith(Guilds.GuildVisibility.OwnersOfNonPublic(_byId.Values, q => q.ClaimedByUsername, q => q.Visibility));
+                return v;
+            }
         }
 
         public static QuestSnapshot BuildSnapshot(string callerUsername)
         {
             QuestSnapshot s = new QuestSnapshot();
-            string callerGuild = string.IsNullOrEmpty(callerUsername)
-                ? null
-                : Guilds.GuildStore.CurrentGuildOf(callerUsername);
+            Guilds.GuildVisibility.Reach reach = Guilds.GuildStore.ReachOf(callerUsername,
+                string.IsNullOrEmpty(callerUsername) ? null : PostersOfNonPublic());
             lock (_lock)
             {
                 s.Revision = Util.KmhSnapshotRevision.Next();
@@ -66,15 +70,9 @@ namespace KMHServerAddon.Features.Quests
 
                 s.Quests = new List<QuestEntry>(_byId.Count);
                 foreach (QuestEntry q in _byId.Values)
-                {
-                    bool isMine = !string.IsNullOrEmpty(callerUsername) &&
-                                  string.Equals(q.PosterUsername, callerUsername, System.StringComparison.OrdinalIgnoreCase);
-                    if (!isMine &&
-                        !Guilds.GuildVisibility.IsVisibleTo(q.PosterTreasuryKey, q.Visibility, callerGuild, prefetched: true))
-                        continue;
-
-                    s.Quests.Add(CopyLocked(q));
-                }
+                    if (reach.SeesAs(callerUsername, q.PosterUsername, q.PosterTreasuryKey, q.Visibility)
+                        || (!string.IsNullOrEmpty(q.ClaimedByUsername) && string.Equals(q.ClaimedByUsername, callerUsername, StringComparison.OrdinalIgnoreCase)))
+                        s.Quests.Add(CopyLocked(q));
             }
             return s;
         }
@@ -117,14 +115,14 @@ namespace KMHServerAddon.Features.Quests
             string title = (draft.Title ?? "").Trim();
             string desc  = (draft.Description ?? "").Trim();
             if (string.IsNullOrEmpty(title)) { reason = "Quest needs a title."; return 0; }
-            if (title.Length > QuestsConfig.Current.MaxTitleLength)      title = title.Substring(0, QuestsConfig.Current.MaxTitleLength);
-            if (desc.Length  > QuestsConfig.Current.MaxDescriptionLength) desc = desc.Substring(0, QuestsConfig.Current.MaxDescriptionLength);
+            title = Util.KmhSafe.Cap(title, QuestsConfig.Current.MaxTitleLength);
+            desc  = Util.KmhSafe.Cap(desc, QuestsConfig.Current.MaxDescriptionLength);
 
             string kind = string.IsNullOrEmpty(draft.Kind) ? QuestEntry.KindDeliverItem : draft.Kind;
-            if (draft.BountySilver < 0) draft.BountySilver = 0;
-            if (draft.BountySilver > 10_000_000) draft.BountySilver = 10_000_000;
+            draft.BountySilver = Util.KmhSafe.Clamp(draft.BountySilver, 0, 10_000_000);
 
             if (!ValidateKind(kind, draft, out reason)) return 0;
+            if ((reason = Guilds.GuildVisibility.GuildOnlyRefusal(posterUsername, draft.Visibility)) != null) return 0;
 
             lock (_lock)
             {
@@ -146,7 +144,7 @@ namespace KMHServerAddon.Features.Quests
                 {
                     if (++processed > QuestsConfig.Current.MaxBountyItems) break;
                     if (kv.Value <= 0) continue;
-                    string itemKey = (kv.Key ?? "").Length > 64 ? kv.Key.Substring(0, 64) : (kv.Key ?? "");
+                    string itemKey = Util.KmhSafe.Cap(kv.Key, 64);
                     if (string.IsNullOrEmpty(itemKey)) continue;
                     escrowed.TryGetValue(itemKey, out int had);
                     escrowed[itemKey] = (int)Math.Min(1_000_000L, (long)had + kv.Value);
@@ -173,16 +171,12 @@ namespace KMHServerAddon.Features.Quests
             }
             AtPostPhaseForTest?.Invoke("debited");
 
-            // A solo poster has no guild to scope to, so GuildOnly would hide the quest from everyone.
             string posterKey = Treasury.TreasuryStore.ResolveOwnerKeyFor(posterUsername);
             string visibility = Guilds.GuildVisibility.Normalize(draft.Visibility);
-            bool posterIsGuild = !posterKey.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase);
-            if (visibility == QuestEntry.VisibilityGuildOnly && !posterIsGuild)
-                visibility = QuestEntry.VisibilityPublic;
 
             long now = DateTime.UtcNow.Ticks;
             long assignedId = 0;
-            bool overCap;
+            bool overCap, saved = false;
             lock (_lock)
             {
                 // Re-counted: the escrow released the lock, so two posts racing for one slot can both pass the first check.
@@ -209,9 +203,7 @@ namespace KMHServerAddon.Features.Quests
                     ExpiresUtcTicks   = now + TimeSpan.FromHours(LifetimeHours(expiresInHours)).Ticks,
                     EscortPickupTile        = draft.EscortPickupTile,
                     EscortDropoffTile       = draft.EscortDropoffTile,
-                    EscortTargetDescription = (draft.EscortTargetDescription ?? "").Length > 200
-                                                ? draft.EscortTargetDescription.Substring(0, 200)
-                                                : (draft.EscortTargetDescription ?? ""),
+                    EscortTargetDescription = Util.KmhSafe.Cap(draft.EscortTargetDescription, 200),
                     DefendColonyTile        = draft.DefendColonyTile,
                     DefendDurationGameTicks = draft.DefendDurationGameTicks,
                     HuntTargetKind          = string.IsNullOrEmpty(draft.HuntTargetKind) ? QuestEntry.HuntNone : Util.KmhSafe.Cap(draft.HuntTargetKind, 32),
@@ -224,6 +216,10 @@ namespace KMHServerAddon.Features.Quests
                 };
                 if (tx != null) _postTx[assignedId] = tx.Id;
                 _lifetimeQuestsPosted += 1;
+                // Saved before the lock is let go: a claim or cancel between the insert and a failed save was paid
+                // from the bounty the rollback then refunded whole.
+                saved = SaveToDisk();
+                if (!saved) { _byId.Remove(assignedId); _postTx.Remove(assignedId); _lifetimeQuestsPosted -= 1; }
                 }
             }
             // Lost the race for the last slot, so the escrow goes straight back rather than being kept for nothing.
@@ -234,9 +230,8 @@ namespace KMHServerAddon.Features.Quests
                 return 0;
             }
             // The bounty already left the poster's treasury, so an unwritten post hands the whole escrow straight back.
-            if (!SaveToDisk())
+            if (!saved)
             {
-                lock (_lock) { _byId.Remove(assignedId); _postTx.Remove(assignedId); _lifetimeQuestsPosted -= 1; }
                 RefundPost(tx);
                 reason = "The server couldn't save that quest - your bounty was returned. Try again shortly.";
                 return 0;
@@ -287,9 +282,11 @@ namespace KMHServerAddon.Features.Quests
             {
                 case QuestEntry.KindDeliverItem:
                     if (string.IsNullOrEmpty(d.TargetItemDefName)) { reason = "Pick an item to deliver."; return false; }
+                    // Drawn on every viewer's board: an item key only, never text that renders as markup.
+                    if (!Util.KmhSafe.IsItemKey(d.TargetItemDefName)) { reason = "That item isn't valid."; return false; }
                     if (d.TargetItemQty <= 0)                      { reason = "Quantity must be > 0.";    return false; }
-                    if (d.TargetItemDefName.Length > 64) d.TargetItemDefName = d.TargetItemDefName.Substring(0, 64);
-                    if (d.TargetItemQty > 100_000) d.TargetItemQty = 100_000;
+                    d.TargetItemDefName = Util.KmhSafe.Cap(d.TargetItemDefName, 64);
+                    d.TargetItemQty = Math.Min(d.TargetItemQty, 100_000);
                     d.TargetQualityIndex = Util.ItemKey.Clamp(d.TargetQualityIndex);
                     return true;
 
@@ -312,18 +309,22 @@ namespace KMHServerAddon.Features.Quests
                 case QuestEntry.KindHunt:
                     if (string.IsNullOrEmpty(d.HuntTargetKind) || d.HuntTargetKind == QuestEntry.HuntNone)
                         { reason = "Pick what to hunt."; return false; }
+                    if (d.HuntTargetKind != QuestEntry.HuntAnimalSpecies && d.HuntTargetKind != QuestEntry.HuntPawnKind
+                        && d.HuntTargetKind != QuestEntry.HuntNamedRaider) { reason = "That hunt type isn't valid."; return false; }
                     if (string.IsNullOrEmpty(d.HuntTargetDefName)) { reason = "Pick the hunt target."; return false; }
-                    if (d.HuntTargetDefName.Length > 64) d.HuntTargetDefName = d.HuntTargetDefName.Substring(0, 64);
-                    if (d.HuntTargetCount <= 0) d.HuntTargetCount = 1;
-                    if (d.HuntTargetCount > 50) d.HuntTargetCount = 50;
+                    // A species or pawn kind is a def; a named raider is a name the poster typed.
+                    if (d.HuntTargetKind != QuestEntry.HuntNamedRaider && !Util.KmhSafe.IsDefName(d.HuntTargetDefName))
+                        { reason = "That hunt target isn't valid."; return false; }
+                    d.HuntTargetDefName = Util.KmhSafe.Cap(d.HuntTargetDefName, 64);
+                    d.HuntTargetCount = Util.KmhSafe.Clamp(d.HuntTargetCount, 1, 50);
                     return true;
 
                 case QuestEntry.KindBuild:
                     if (d.BuildAtTile < 0) { reason = "Pick a build tile."; return false; }
                     if (string.IsNullOrEmpty(d.BuildStructureDefName)) { reason = "Pick a structure to build."; return false; }
-                    if (d.BuildStructureDefName.Length > 64) d.BuildStructureDefName = d.BuildStructureDefName.Substring(0, 64);
-                    if (d.BuildCount <= 0) d.BuildCount = 1;
-                    if (d.BuildCount > 100) d.BuildCount = 100;
+                    if (!Util.KmhSafe.IsDefName(d.BuildStructureDefName)) { reason = "That structure isn't valid."; return false; }
+                    d.BuildStructureDefName = Util.KmhSafe.Cap(d.BuildStructureDefName, 64);
+                    d.BuildCount = Util.KmhSafe.Clamp(d.BuildCount, 1, 100);
                     return true;
 
                 case QuestEntry.KindCustom:
@@ -345,12 +346,24 @@ namespace KMHServerAddon.Features.Quests
                     : ("", "", "", "");
         }
 
+        // A frozen poster's escrow may be minted silver, so their quests wait for staff.
+        // Checked outside the quest lock so it never nests with the guard's.
+        internal static bool PosterFrozen(long questId)
+        {
+            string poster;
+            lock (_lock) poster = _byId.TryGetValue(questId, out QuestEntry q) ? q.PosterUsername : null;
+            return poster != null && Moderation.KmhEconomyGuard.IsFrozen(poster);
+        }
+
         public static bool Claim(string claimerUsername, long questId)
         {
             if (string.IsNullOrEmpty(claimerUsername)) return false;
+            if (PosterFrozen(questId)) return false;
 
             // Resolved before the lock, like the snapshot does: the guild store has a lock of its own.
-            string callerGuild = Guilds.GuildStore.CurrentGuildOf(claimerUsername);
+            string peekPoster;
+            lock (_lock) peekPoster = _byId.TryGetValue(questId, out QuestEntry peek) ? peek?.PosterUsername : null;
+            Guilds.GuildVisibility.Reach reach = Guilds.GuildStore.ReachOf(claimerUsername, new[] { peekPoster });
             bool ok = false;
             lock (_lock)
             {
@@ -359,7 +372,7 @@ namespace KMHServerAddon.Features.Quests
                 // Ids are sequential, so without a cap one player could claim every bounty on the board.
                 if (ActiveClaimsLocked(claimerUsername) >= MaxActiveClaims) goto done;
                 // The board hides guild-only quests from outsiders, but ids are sequential, so the claim must check too.
-                if (!Guilds.GuildVisibility.IsVisibleTo(q.PosterTreasuryKey, q.Visibility, callerGuild, prefetched: true))
+                if (!reach.Sees(q.PosterUsername, q.PosterTreasuryKey, q.Visibility))
                     goto done;
                 if (string.Equals(q.PosterUsername, claimerUsername, StringComparison.OrdinalIgnoreCase))
                     goto done;
@@ -385,6 +398,7 @@ namespace KMHServerAddon.Features.Quests
         {
             posterAffected = null;
             if (string.IsNullOrEmpty(claimerUsername)) return false;
+            if (PosterFrozen(questId)) return false;
 
             string kind;
             string targetDef = null, poster = null, deliveryMarker = null;
@@ -588,11 +602,9 @@ namespace KMHServerAddon.Features.Quests
 
         internal static string StateForTest(long questId) { lock (_lock) return _byId.TryGetValue(questId, out QuestEntry q) ? q.State : "(gone)"; }
 
-        internal static int OwedCountForTest => _owed.Count;
         internal static (long Silver, int Units) OwedTotalsForTest(string user = null) { lock (_lock) return _owed.TotalsLocked(user); }
         internal static (long Silver, int Units) UnpaidOwedForTest(string user) => _owed.UnpaidTotals(user);
         internal static Action<string> AtPayoutPhaseForTest { set => _owed.AtPhaseForTest = value; }
-        internal static string DeliveryMarkerForTest(long questId) { lock (_lock) return _byId.TryGetValue(questId, out QuestEntry q) ? MarkerFor(q, "delivery") : null; }
 
         // The caller saves: a reset writes this down as one of its steps.
         internal static int DropOwedFor(string user) { lock (_lock) return _owed.DropForLocked(user); }
@@ -620,6 +632,7 @@ namespace KMHServerAddon.Features.Quests
             }
             _owed.Settle(refund);
             posterAffected = poster;
+            Extensibility.KmhEventBus.Instance.RaiseQuestCancelled(new KMH.Sdk.Server.Events.QuestCancelledEvent { QuestId = questId, PosterUsername = poster ?? "", ExpiredAutomatically = true });
             return true;
         }
 
@@ -681,6 +694,53 @@ namespace KMHServerAddon.Features.Quests
             return released;
         }
 
+        // Via Abandon, so a handed-over delivery is never reopened and the squatter pays the reputation.
+        // The claim timeout arrived in v1.4.0: a claim made under an older build gets a full window from the upgrade, not none.
+        internal static int AfterUpgrade(string previousBuild, long nowTicks)
+        {
+            if (!Version.TryParse(previousBuild ?? "", out Version was) || was >= new Version(1, 4, 0)) return 0;
+            int restarted = 0;
+            lock (_lock)
+                foreach (QuestEntry q in _byId.Values)
+                    if (q.State == QuestEntry.StateClaimed && !string.IsNullOrEmpty(q.ClaimedByUsername)) { q.ClaimedUtcTicks = nowTicks; restarted++; }
+            if (restarted > 0)
+            {
+                SaveToDisk();
+                Diagnostics.ServerLog.Info($"Quests: {restarted} claim(s) made before v1.4.0 start their {QuestsConfig.Current.ClaimTimeoutHours} h claim window now.");
+            }
+            return restarted;
+        }
+
+        public static List<(long Id, string Claimer, string Poster)> ReleaseStaleClaims(long nowTicks)
+        {
+            var released = new List<(long, string, string)>();
+            int hours = QuestsConfig.Current.ClaimTimeoutHours;
+            if (hours <= 0) return released;
+            long cutoff = nowTicks - TimeSpan.FromHours(hours).Ticks;
+            var stale = new List<(long Id, string Claimer)>();
+            bool stamped = false;
+            lock (_lock)
+                foreach (QuestEntry q in _byId.Values)
+                {
+                    if (q.State != QuestEntry.StateClaimed || _submitting.Contains(q.Id) || string.IsNullOrEmpty(q.ClaimedByUsername)) continue;
+                    // Expiry settles it this same pass; releasing it first would reopen it.
+                    if (q.ExpiresUtcTicks > 0 && nowTicks >= q.ExpiresUtcTicks) continue;
+                    // An older row with no claim time starts its clock now instead of reopening at once.
+                    if (q.ClaimedUtcTicks <= 0) { q.ClaimedUtcTicks = nowTicks; stamped = true; continue; }
+                    if (q.ClaimedUtcTicks <= cutoff) stale.Add((q.Id, q.ClaimedByUsername));
+                }
+            if (stamped) SaveToDisk();
+            foreach ((long id, string claimer) in stale)
+            {
+                BeforeStaleReleaseForTest?.Invoke(id);
+                // Still a stale claim when the lock is taken again: a proof or a new claim landing in between is kept.
+                if (AbandonCore(claimer, id, out string poster, staleBefore: cutoff)) released.Add((id, claimer, poster));
+            }
+            return released;
+        }
+
+        internal static Action<long> BeforeStaleReleaseForTest;
+
         internal static void BackdateReviewForTest(long questId, TimeSpan by)
         {
             lock (_lock) if (_byId.TryGetValue(questId, out QuestEntry q) && q.ProofSubmittedUtcTicks > 0) q.ProofSubmittedUtcTicks -= by.Ticks;
@@ -716,10 +776,7 @@ namespace KMHServerAddon.Features.Quests
                 {
                     if (q == null || !HoldsEscrow(q)) continue;
                     if (!string.Equals(q.PosterUsername, username, StringComparison.OrdinalIgnoreCase)) continue;
-                    v += q.BountySilver;
-                    if (q.BountyItems != null)
-                        foreach (System.Collections.Generic.KeyValuePair<string, int> kv in q.BountyItems)
-                            v += Items.KmhItemSafety.GetTrustedMarketValue((kv.Key ?? "").Split('|')[0]) * kv.Value;
+                    v += q.BountySilver + Items.KmhItemSafety.ValueOfItems(q.BountyItems);
                 }
             return v;
         }
@@ -784,7 +841,7 @@ namespace KMHServerAddon.Features.Quests
 
             int bountySilver;
             string claimer, owed;
-            string kind = "";
+            string kind = "", visibility = "";
             lock (_lock)
             {
                 if (!_byId.TryGetValue(questId, out QuestEntry q)) return false;
@@ -795,6 +852,7 @@ namespace KMHServerAddon.Features.Quests
                 bountySilver = q.BountySilver;
                 claimer      = q.ClaimedByUsername;
                 kind         = q.Kind;
+                visibility   = q.Visibility;
                 string wasState = q.State, wasReview = q.ReviewState;
 
                 // Recorded atomically with the eligibility check, or a concurrent Approve could double-pay.
@@ -825,11 +883,14 @@ namespace KMHServerAddon.Features.Quests
             claimerAffected = claimer;
             SaveToDisk();
             Global.Federation.FederationService.RecordQuestCompletion(claimer, callerUsername);
-            Extensibility.KmhEventBus.Instance.RaiseQuestApproved(new KMH.Sdk.Server.Events.QuestApprovedEvent { QuestId = questId, PosterUsername = callerUsername, ClaimerUsername = claimer ?? "", BountyPaidSilver = bountySilver });
+            Extensibility.KmhEventBus.Instance.RaiseQuestApproved(new KMH.Sdk.Server.Events.QuestApprovedEvent { QuestId = questId, PosterUsername = callerUsername, ClaimerUsername = claimer ?? "", BountyPaidSilver = bountySilver, Visibility = Guilds.GuildVisibility.Normalize(visibility) });
             return true;
         }
 
         public static bool Abandon(string claimerUsername, long questId, out string posterAffected)
+            => AbandonCore(claimerUsername, questId, out posterAffected, staleBefore: 0);
+
+        private static bool AbandonCore(string claimerUsername, long questId, out string posterAffected, long staleBefore)
         {
             posterAffected = null;
             if (string.IsNullOrEmpty(claimerUsername)) return false;
@@ -844,6 +905,8 @@ namespace KMHServerAddon.Features.Quests
                     && q.State != QuestEntry.StatePendingReview) return false;
                 if (_submitting.Contains(questId) || EpochLocked(questId) != epoch) return false;
                 if (!string.Equals(q.ClaimedByUsername, claimerUsername, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                if (staleBefore > 0 && (q.State != QuestEntry.StateClaimed || q.ClaimedUtcTicks <= 0 || q.ClaimedUtcTicks > staleBefore))
                     return false;
                 q.State             = QuestEntry.StateOpen;
                 q.ClaimedByUsername = "";
@@ -870,15 +933,17 @@ namespace KMHServerAddon.Features.Quests
         {
             posterAffected = null;
             if (string.IsNullOrEmpty(claimerUsername)) return false;
+            if (PosterFrozen(questId)) return false;
 
             QuestsConfig cfg = QuestsConfig.Current;
-            int bounty = 0; string poster, owed = null;
+            int bounty = 0; string poster, owed = null, kind;
             bool routedToReview = false;
             lock (_lock)
             {
                 if (!_byId.TryGetValue(questId, out QuestEntry q)) return false;
                 if (q.Kind != QuestEntry.KindEscort && q.Kind != QuestEntry.KindDefend
                     && q.Kind != QuestEntry.KindHunt && q.Kind != QuestEntry.KindBuild) return false;
+                kind = q.Kind;
                 if (q.State != QuestEntry.StateClaimed) return false;
                 if (!string.Equals(q.ClaimedByUsername, claimerUsername, StringComparison.OrdinalIgnoreCase))
                     return false;
@@ -887,7 +952,9 @@ namespace KMHServerAddon.Features.Quests
                     && DateTime.UtcNow.Ticks - q.ClaimedUtcTicks < TimeSpan.FromSeconds(cfg.AutoVerifyMinClaimSeconds).Ticks)
                     return false;
                 poster = q.PosterUsername;
-                if (cfg.AutoVerifyRequiresPosterReview || q.BountySilver > cfg.AutoVerifyMaxBountySilver || HasBountyItems(q))
+                // The client also counts structures that stood before the claim, so a build needs the poster's review.
+                if (cfg.AutoVerifyRequiresPosterReview || q.Kind == QuestEntry.KindBuild
+                    || q.BountySilver > cfg.AutoVerifyMaxBountySilver || HasBountyItems(q))
                 {
                     q.State                  = QuestEntry.StatePendingReview;
                     q.ReviewState            = QuestEntry.ReviewPending;
@@ -922,7 +989,8 @@ namespace KMHServerAddon.Features.Quests
 
             _owed.Settle(owed);
 
-            PlayerStats.PlayerStatsStore.BumpQuestsCompleted(claimerUsername);
+            // As every other completion path: the streak and per-kind boards count it too.
+            PlayerStats.PlayerStatsStore.RecordContractCompleted(claimerUsername, kind);
             Reputation.ReputationStore.RecordCompleted(claimerUsername);
             posterAffected = poster;
             Extensibility.KmhEventBus.Instance.RaiseQuestSubmitted(new KMH.Sdk.Server.Events.QuestSubmittedEvent { QuestId = questId, ClaimerUsername = claimerUsername, AutoCompleted = true });
@@ -940,23 +1008,25 @@ namespace KMHServerAddon.Features.Quests
             posterAffected = null;
             if (string.IsNullOrEmpty(claimerUsername)) return false;
 
-            string text = (proofText ?? "").Trim();
-            if (text.Length > QuestsConfig.Current.MaxDescriptionLength) text = text.Substring(0, QuestsConfig.Current.MaxDescriptionLength);
+            string text = Util.KmhSafe.Cap((proofText ?? "").Trim(), QuestsConfig.Current.MaxDescriptionLength);
             string url = (proofImageUrl ?? "").Trim();
             if (url.Length > 0 && !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) url = "";
-            if (url.Length > 512) url = url.Substring(0, 512);
+            url = Util.KmhSafe.Cap(url, 512);
 
             string poster = null;
             bool ok = false;
             lock (_lock)
             {
                 if (!_byId.TryGetValue(questId, out QuestEntry q)) return false;
+                // A delivery settles through its hand-over; a proof would race that and reroute it to review.
+                if (q.Kind == QuestEntry.KindDeliverItem) return false;
                 if (q.State != QuestEntry.StateClaimed && q.State != QuestEntry.StatePendingReview) return false;
                 if (!string.Equals(q.ClaimedByUsername, claimerUsername, StringComparison.OrdinalIgnoreCase))
                     return false;
                 q.ProofText              = text;
                 q.ProofImageUrl          = url;
-                q.ProofSubmittedUtcTicks = DateTime.UtcNow.Ticks;
+                // A re-sent proof keeps the clock, or a claimer could hold the poster's escrow forever.
+                if (q.State == QuestEntry.StateClaimed || q.ProofSubmittedUtcTicks <= 0) q.ProofSubmittedUtcTicks = DateTime.UtcNow.Ticks;
                 q.State                  = QuestEntry.StatePendingReview;
                 q.ReviewState            = QuestEntry.ReviewPending;
                 poster                   = q.PosterUsername;
@@ -979,11 +1049,10 @@ namespace KMHServerAddon.Features.Quests
         {
             claimerAffected = null; posterOut = null;
             if (string.IsNullOrEmpty(actor)) return false;
-            string reviewNote = (note ?? "").Trim();
-            if (reviewNote.Length > 256) reviewNote = reviewNote.Substring(0, 256);
+            string reviewNote = Util.KmhSafe.Cap((note ?? "").Trim(), 256);
 
             int bounty = 0;
-            string claimer, owed = null, posterUsername;
+            string claimer, owed = null, posterUsername, visibility, kind;
             lock (_lock)
             {
                 if (!_byId.TryGetValue(questId, out QuestEntry q)) return false;
@@ -992,6 +1061,8 @@ namespace KMHServerAddon.Features.Quests
                     return false;
                 posterUsername = q.PosterUsername;
                 claimer = q.ClaimedByUsername;
+                visibility = q.Visibility;
+                kind = q.Kind;
                 string wasState = q.State, wasProof = q.ProofText, wasImage = q.ProofImageUrl;
                 long wasClaimed = q.ClaimedUtcTicks, wasSubmitted = q.ProofSubmittedUtcTicks;
 
@@ -1047,11 +1118,11 @@ namespace KMHServerAddon.Features.Quests
                 _owed.Settle(owed);
                 if (!string.IsNullOrEmpty(claimer))
                 {
-                    PlayerStats.PlayerStatsStore.RecordContractCompleted(claimer, "");
+                    PlayerStats.PlayerStatsStore.RecordContractCompleted(claimer, kind);
                     Reputation.ReputationStore.RecordCompleted(claimer);
                 }
                 Global.Federation.FederationService.RecordQuestCompletion(claimer, posterUsername);
-                Extensibility.KmhEventBus.Instance.RaiseQuestApproved(new KMH.Sdk.Server.Events.QuestApprovedEvent { QuestId = questId, PosterUsername = posterUsername, ClaimerUsername = claimer ?? "", BountyPaidSilver = bounty });
+                Extensibility.KmhEventBus.Instance.RaiseQuestApproved(new KMH.Sdk.Server.Events.QuestApprovedEvent { QuestId = questId, PosterUsername = posterUsername, ClaimerUsername = claimer ?? "", BountyPaidSilver = bounty, Visibility = Guilds.GuildVisibility.Normalize(visibility) });
             }
             else
             {
@@ -1214,50 +1285,15 @@ namespace KMHServerAddon.Features.Quests
 
         internal static QuestEntry CopyForTest(QuestEntry q) => CopyLocked(q);
 
+        // Every field by construction; only the bounty dictionary is owned by the row and needs its own copy.
         private static QuestEntry CopyLocked(QuestEntry q)
         {
-            return new QuestEntry
-            {
-                Id                  = q.Id,
-                Kind                = q.Kind,
-                State               = q.State,
-                Visibility          = q.Visibility,
-                PosterUsername      = q.PosterUsername,
-                PosterTreasuryKey   = q.PosterTreasuryKey,
-                Title               = q.Title,
-                Description         = q.Description,
-                BountySilver        = q.BountySilver,
-                // A hand-edited Quests.json can say null here, and one throw would empty the board for every viewer.
-                BountyItems         = q.BountyItems == null
-                                      ? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
-                                      : new Dictionary<string, int>(q.BountyItems, StringComparer.OrdinalIgnoreCase),
-                TargetItemDefName   = q.TargetItemDefName,
-                TargetItemQty       = q.TargetItemQty,
-                TargetQualityIndex  = q.TargetQualityIndex,
-                TargetTreasuryKey   = q.TargetTreasuryKey,
-                PostedUtcTicks      = q.PostedUtcTicks,
-                ExpiresUtcTicks     = q.ExpiresUtcTicks,
-                ClaimedByUsername   = q.ClaimedByUsername,
-                ClaimedUtcTicks     = q.ClaimedUtcTicks,
-                CompletedUtcTicks   = q.CompletedUtcTicks,
-                EscortPickupTile        = q.EscortPickupTile,
-                EscortDropoffTile       = q.EscortDropoffTile,
-                EscortTargetDescription = q.EscortTargetDescription,
-                DefendColonyTile        = q.DefendColonyTile,
-                DefendDurationGameTicks = q.DefendDurationGameTicks,
-                HuntTargetKind          = q.HuntTargetKind,
-                HuntTargetDefName       = q.HuntTargetDefName,
-                HuntTargetCount         = q.HuntTargetCount,
-                BuildAtTile             = q.BuildAtTile,
-                BuildStructureDefName   = q.BuildStructureDefName,
-                BuildCount              = q.BuildCount,
-                ProofText               = q.ProofText,
-                ProofImageUrl           = q.ProofImageUrl,
-                ProofSubmittedUtcTicks  = q.ProofSubmittedUtcTicks,
-                ReviewState             = q.ReviewState,
-                ReviewNote              = q.ReviewNote,
-                ReviewSubmittedUtcTicks = q.ReviewSubmittedUtcTicks,
-            };
+            QuestEntry c = q.ShallowClone();
+            // A hand-edited Quests.json can say null here, and one throw would empty the board for every viewer.
+            c.BountyItems = q.BountyItems == null
+                ? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, int>(q.BountyItems, StringComparer.OrdinalIgnoreCase);
+            return c;
         }
     }
 }

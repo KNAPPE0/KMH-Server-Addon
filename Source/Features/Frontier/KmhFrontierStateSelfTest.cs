@@ -16,11 +16,7 @@ namespace KMHServerAddon.Features.Frontier
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             void Restart() { KmhWorldDirector.LoadFromDisk(); }
 
@@ -237,6 +233,19 @@ namespace KMHServerAddon.Features.Frontier
                 bool ok = changed && corrected && noopWhenAgreed && tiles == 2 && ops == 2;
                 return (ok, ok ? $"adopted the authoritative lists ({tiles} tile diff(s), {ops} operation diff(s)), then held steady"
                               : $"changed={changed}, corrected={corrected}, idempotent={noopWhenAgreed}, tiles={tiles}, ops={ops}");
+            });
+
+            Check("Frontier: a completed reclaim with no journal record is applied at boot, once, only while its outpost still waits", () =>
+            {
+                string derelict = Sites.Dto.SiteEntry.OutpostDerelict;
+                bool rule = KmhWorldDirector.ShouldRecoverConsequence(false, derelict)
+                         && !KmhWorldDirector.ShouldRecoverConsequence(true, derelict)
+                         && !KmhWorldDirector.ShouldRecoverConsequence(false, Sites.Dto.SiteEntry.OutpostClaimable)
+                         && !KmhWorldDirector.ShouldRecoverConsequence(false, "");
+                List<string> calls = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Frontier.KmhWorldDirector", "Reconcile");
+                int apply = calls.IndexOf("Apply"), release = calls.IndexOf("ReleaseOrphanedLocations");
+                bool wired = calls.Contains("CompletedOperations") && calls.Contains("ShouldRecoverConsequence") && apply >= 0 && release > apply;
+                return (rule && wired, $"rule={rule} appliedBeforeRelease={wired}");
             });
 
             return r;

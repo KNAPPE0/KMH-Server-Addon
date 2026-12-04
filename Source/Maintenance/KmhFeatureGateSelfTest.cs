@@ -12,13 +12,14 @@ namespace KMHServerAddon.Maintenance
         private static readonly string[] IntentionallyUngated =
         {
             "kmh.hello", "kmh.ping", "kmh.pong", "kmh.notice", "kmh.notify", "kmh.op.result",   // lifecycle
+            "kmh.unchanged",                                                    // stands in for the reply to a request already gated
             "kmh.delivery",                                                     // receipt for value already debited
             "kmh.item_labels", "kmh.item_values", "kmh.condition_defs",         // catalog intake
             "kmh.colony.report", "kmh.debug",                                   // telemetry
             "kmh.enforcement",                                                  // admin config, must always work
             // Owner-gated, not toggle-gated: the toggles live in the files it edits, so one could switch off its own way back.
             "kmh.config",
-            "kmh.link", "kmh.linked_accounts",                                  // Discord linking
+            "kmh.link", "kmh.linked_accounts", "kmh.discord.global_",           // Discord linking
             // Identity, not a feature: a toggle here would stop the server learning who is banned from it.
             "kmh.player.ticket", "kmh.player.verified",
             "kmh.reputation", "kmh.site",                                       // no owner toggle exists for these
@@ -78,6 +79,31 @@ namespace KMHServerAddon.Maintenance
                 "__kmh_gate_probe__diag", "no-such-token", 1, 0, "fp", out string whyProp);
             r.Add(("Feature gate: a placement proposal with no open question is refused", !recorded,
                    recorded ? "a proposal was accepted with nothing asked" : $"refused with: {whyProp}"));
+
+            // The boot's Register list is hand-written: a handler left off it boots with its kinds unanswered, and the
+            // source-level kind checks still see a RegisterHandler call. So the boot's reach is read from IL.
+            var reached = new HashSet<Type>();
+            var walk = new Stack<MethodBase>();
+            walk.Push(typeof(Main_).GetMethod("RunKmhBoot", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static));
+            while (walk.Count > 0)
+                foreach (MethodBase c in KmhIlReader.Targets(walk.Pop()))
+                    if (c.Name == "Register" && c.GetParameters().Length == 0 && c.DeclaringType != null && reached.Add(c.DeclaringType)) walk.Push(c);
+            var handlers = new List<string>();
+            var unreached = new List<string>();
+            foreach (Type t in typeof(KmhRouter).Assembly.GetTypes())
+            {
+                if (t.Name.EndsWith("SelfTest", StringComparison.Ordinal)) continue;
+                MethodInfo reg = t.GetMethod("Register", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, Type.EmptyTypes, null);
+                if (reg == null) continue;
+                bool registersKinds = false;
+                foreach (MethodBase c in KmhIlReader.Targets(reg))
+                    if (c.Name == nameof(KmhRouter.RegisterHandler) && c.DeclaringType == typeof(KmhRouter)) { registersKinds = true; break; }
+                if (!registersKinds) continue;
+                handlers.Add(t.Name);
+                if (!reached.Contains(t)) unreached.Add(t.Name);
+            }
+            r.Add(("Feature gate: every handler that registers kinds is registered at boot", unreached.Count == 0 && handlers.Count >= 25,
+                unreached.Count == 0 ? $"{handlers.Count} handler type(s) reached from RunKmhBoot" : "NEVER REGISTERED: " + string.Join(", ", unreached)));
 
             return r;
         }

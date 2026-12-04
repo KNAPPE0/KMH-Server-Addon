@@ -6,9 +6,11 @@ namespace KMHServerAddon.Transactions
     // The row naming the instances is written after the take, so at boot the row decides ownership, never a guess.
     internal static class KmhPayloadTakeRecovery
     {
-        public static void RecoverOnBoot()
+        // onlyUser scopes a self-test to its own player, so other suites' leftovers are never settled under it.
+        public static void RecoverOnBoot(string onlyUser = null)
         {
             List<Features.Treasury.Dto.PendingTake> pending = Features.Treasury.TreasuryStore.AllPendingTakes();
+            if (onlyUser != null) pending.RemoveAll(p => !string.Equals(p.Username, onlyUser, System.StringComparison.OrdinalIgnoreCase));
             if (pending.Count == 0) return;
 
             var named = new HashSet<string>(System.StringComparer.Ordinal);

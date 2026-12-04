@@ -44,6 +44,43 @@ namespace KMHServerAddon.Features.Leaderboards
                 return (bad.Count == 0 && keys.Count >= 20, $"{keys.Count} categories" + (bad.Count > 0 ? "; " + string.Join(", ", bad) : ""));
             });
 
+            Check("leaderboards: requests in one window share one build, and each name is judged hidden once", () =>
+            {
+                int asked = 0;
+                Func<string, bool> hidden = LeaderboardEngine.Memo(n => { asked++; return n == "banned"; });
+                bool memo = hidden("banned") && hidden("BANNED") && !hidden("ann") && !hidden("ann") && asked == 2;
+                LeaderboardEngine.ForgetCacheForTest();
+                int before = LeaderboardHandler.BuildsForTest;
+                LeaderboardsSnapshot a = LeaderboardHandler.Cached(), b = LeaderboardHandler.Cached();
+                int builds = LeaderboardHandler.BuildsForTest - before;
+                bool live = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Leaderboards.LeaderboardEngine", "Live").Contains("Memo")
+                         && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Leaderboards.LeaderboardHandler", "OnRequest").Contains("Cached");
+                return (memo && builds == 1 && ReferenceEquals(a, b) && live, $"lookups={asked} (2 expected) builds={builds} wired={live}");
+            });
+
+            Check("leaderboards: unchanged standings keep their build and time (so a holder is told unchanged); a real change is a new build", () =>
+            {
+                string who = "selftest_lbu_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                try
+                {
+                    LeaderboardEngine.ForgetCacheForTest();
+                    LeaderboardsSnapshot a = LeaderboardHandler.Cached();
+                    LeaderboardEngine.ForgetCacheForTest();
+                    LeaderboardsSnapshot b = LeaderboardHandler.Cached();
+                    string ha = SubProtocol.KmhEnvelope.Hashed(SubProtocol.KmhProtocol.Kind.LeaderboardsSnapshot, a).Hash;
+                    string hb = SubProtocol.KmhEnvelope.Hashed(SubProtocol.KmhProtocol.Kind.LeaderboardsSnapshot, b).Hash;
+                    bool kept = ReferenceEquals(a, b) && ha == hb && a.GeneratedUnix > 0;
+
+                    PlayerStatsStore.EnsurePlayer(who);
+                    PlayerStatsStore.AddSalesEarned(who, 12345);
+                    LeaderboardEngine.ForgetCacheForTest();
+                    LeaderboardsSnapshot c = LeaderboardHandler.Cached();
+                    bool rebuilt = !ReferenceEquals(b, c) && c.GeneratedUnix >= b.GeneratedUnix;
+                    return (kept && rebuilt, $"unchanged kept={kept} (same hash={ha == hb}) changed rebuilt={rebuilt}");
+                }
+                finally { PlayerStatsStore.RemoveUser(who); LeaderboardEngine.ForgetCacheForTest(); }
+            });
+
             Check("leaderboards: highest first, equal values share a rank, the next rank skips, and input order changes nothing", () =>
             {
                 var rows = new List<LeaderboardRowDto> { Row("bob", 50), Row("Alice", 90), Row("carol", 50), Row("dave", 10), Row("Eve", 90) };
@@ -95,7 +132,8 @@ namespace KMHServerAddon.Features.Leaderboards
                            && !Simulation.SimulatedAccounts.IsPerson("");
                     bool guildRule = Guilds.GuildStore.AllSimulated(new List<string> { "SIM_ADA" })
                                   && !Guilds.GuildStore.AllSimulated(new List<string> { "sim_ada", "ann" })
-                                  && !Guilds.GuildStore.AllSimulated(new List<string>());
+                                  && !Guilds.GuildStore.AllSimulated(new List<string>())
+                                  && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Guilds.GuildHandler", "OnLeaderboardRequest").Contains("set_AllSimulated");
                     return (ok && guildRule, $"unranked '{off}', ranked '{on}', roles '{roles}', badges '{badges}', guild rule {guildRule}");
                 }
             });
@@ -147,20 +185,11 @@ namespace KMHServerAddon.Features.Leaderboards
                 finally { PlayerStatsStore.RemoveUser(user); }
             });
 
-            // BuildSnapshot copies fields by hand, so a stored field it forgets silently never reaches any board.
-            const string copied = "leaderboards: every stat the store keeps is copied into the snapshot";
-            string src = Maintenance.KmhSecurityAuditSelfTest.ReadSource(System.IO.Path.Combine("Features", "PlayerStats", "PlayerStatsStore.cs"));
-            if (src == null) r.Add(Diagnostics.KmhSelfTestResult.Skipped(copied, "no source tree beside this build"));
-            else Check(copied, () =>
+            // A stored field the copy forgets never reaches any board; KmhSnapshotCopySelfTest checks Copy field by field.
+            Check("leaderboards: every stat the store keeps is copied into the snapshot", () =>
             {
-                int a = src.IndexOf("public static PlayerStatsSnapshot BuildSnapshot()", StringComparison.Ordinal);
-                int b = a < 0 ? -1 : src.IndexOf("return s;", a, StringComparison.Ordinal);
-                if (b < 0) return (false, "BuildSnapshot not found");
-                string body = src.Substring(a, b - a);
-                var missing = typeof(PlayerLeaderboardEntry).GetProperties()
-                    .Where(p => p.CanWrite && !Regex.IsMatch(body, "\\b" + p.Name + "\\s*="))
-                    .Select(p => p.Name).ToList();
-                return (missing.Count == 0, missing.Count == 0 ? "all fields" : "not copied: " + string.Join(", ", missing));
+                bool viaCopy = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.PlayerStats.PlayerStatsStore", "BuildSnapshot").Contains("Copy");
+                return (viaCopy, viaCopy ? "BuildSnapshot copies through PlayerStatsStore.Copy" : "BuildSnapshot no longer copies through Copy");
             });
 
             Check("leaderboard image: names are text, never markup, and the image stays valid XML", () =>
@@ -349,7 +378,8 @@ namespace KMHServerAddon.Features.Leaderboards
             {
                 LeaderboardEngine.Inputs inputs = Players(("ann", 300), ("bea", 300), ("cal", 0), ("cheat", 900), ("dee", 100));
                 inputs.Hidden = n => n == "cheat";
-                Kmh.Discord.Wire.KmhEmbedSpec e = Discord.DiscordLeaderboardBuilder.Build(10, "sales", inputs, pageFor: _ => "");
+                LeaderboardBoardDto board = LeaderboardEngine.Build(LeaderboardCatalog.Find(Discord.DiscordLeaderboardBuilder.NormalizeSort("sales")), inputs);
+                Kmh.Discord.Wire.KmhEmbedSpec e = Discord.DiscordLeaderboardBuilder.Rows(board, 10, inputs);
                 string d = e?.Description ?? "";
                 bool ok = d.Contains("🥇 **ann**") && d.Contains("🥇 **bea**") && d.Contains("🥉 **dee**")
                        && !d.Contains("**cal**") && !d.Contains("cheat") && !d.Contains("website")
@@ -393,13 +423,15 @@ namespace KMHServerAddon.Features.Leaderboards
                           && Global.KmhGlobalService.PageFor(new Global.GlobalConfig { Enabled = true, PublishLeaderboards = false }, false, page, "trade") == ""
                           && Global.KmhGlobalService.PageFor(on, true, page, "trade") == ""
                           && Global.KmhGlobalService.PageFor(on, false, "", "trade") == "";
-                LeaderboardEngine.Inputs inputs = Players(("ann", 300));
-                Kmh.Discord.Wire.KmhEmbedSpec e = Discord.DiscordLeaderboardBuilder.Build(10, "trade", inputs, pageFor: k => page + "/" + k);
-                string d = e?.Description ?? "";
-                // With a page the board is Global's picture, versioned so Discord fetches a changed ranking; no rows as text.
-                bool linked = d.Contains("[Full standings on the website](" + page + "/trade)") && !d.Contains("**ann**")
-                           && e.ImageUrl == page + "/trade/image.png?v=" + new DateTimeOffset(inputs.Now).ToUnixTimeSeconds();
-                return (parsed && gated && linked, $"parsed={parsed} gated={gated} linked={linked} image={e?.ImageUrl}");
+                var at = new DateTime(2026, 10, 15, 12, 0, 0, DateTimeKind.Utc);
+                string linked = Discord.DiscordLeaderboardPoster.LiveLine("Trade earnings", 15, at.AddHours(12), at, page + "/trade");
+                string unlinked = Discord.DiscordLeaderboardPoster.LiveLine("Trade earnings", 15, at.AddHours(12), at, "");
+                bool lined = linked.EndsWith(" · [full standings](<" + page + "/trade>)", StringComparison.Ordinal)
+                          && !unlinked.Contains("full standings") && !unlinked.Contains("](");
+                var tick = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Discord.DiscordLeaderboardPoster", "TickAsync");
+                var command = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Discord.DiscordLeaderboardPoster", "CommandLine");
+                bool posted = tick.Contains("LiveLine") && tick.Contains("Page") && command.Contains("Page");
+                return (parsed && gated && lined && posted, $"parsed={parsed} gated={gated} liveLineLinks={lined} postPassesPage={posted} | {linked}");
             });
 
             Check("leaderboards on Discord: a player's card ranks from the same boards, and a banned player has none", () =>
@@ -470,6 +502,33 @@ namespace KMHServerAddon.Features.Leaderboards
                 finally { PlayerStatsStore.RemoveUser(user); }
             });
 
+            // The colonist file holds every player's card, roster and fallen, and the save job rewrites it whole when marked.
+            Check("colonist file: a report repeating the last one does not mark it; a new card, roster or death does", () =>
+            {
+                string user = "colfile-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                try
+                {
+                    ColonyReport Report(int lost, int health, params ColonistEntry[] roster) => new ColonyReport
+                    {
+                        SaveId = "save-c", ColonyName = "Vale", ColonyAgeDays = 12, PawnsLost = lost, Roster = roster.ToList(),
+                        Colonist = new ColonistProfile { Name = "Ada", HealthPct = health },
+                    };
+                    bool first = PlayerStatsStore.ApplyColonyReportChanged(user, Report(0, 90, C("Ada", 4, 10), C("Bo", 2, 8)));
+                    long pendingBefore = PlayerStatsStore.PendingWrites.Colonists;
+                    bool repeat = PlayerStatsStore.ApplyColonyReportChanged(user, Report(0, 90, C("Ada", 4, 10), C("Bo", 2, 8)));
+                    // The save job can only lower the count, so a repeat that marked the file shows as a rise.
+                    bool unmarked = PlayerStatsStore.PendingWrites.Colonists <= pendingBefore;
+                    bool card = PlayerStatsStore.ApplyColonyReportChanged(user, Report(0, 70, C("Ada", 4, 10), C("Bo", 2, 8)));
+                    bool roster = PlayerStatsStore.ApplyColonyReportChanged(user, Report(0, 70, C("Ada", 5, 10), C("Bo", 2, 8)));
+                    bool death = PlayerStatsStore.ApplyColonyReportChanged(user, Report(1, 70, C("Ada", 5, 10)));
+                    bool fell = PlayerStatsStore.BuildColonistRoster().Fallen.Any(f => f.Colonist.Owner == user && f.Colonist.Name == "Bo");
+                    bool after = PlayerStatsStore.ApplyColonyReportChanged(user, Report(1, 70, C("Ada", 5, 10)));
+                    bool ok = first && !repeat && unmarked && card && roster && death && fell && !after;
+                    return (ok, $"first={first} repeat={repeat} repeatLeftFileUnmarked={unmarked} card={card} roster={roster} death={death} (fell={fell}) repeatAfterDeath={after}");
+                }
+                finally { PlayerStatsStore.RemoveUser(user); }
+            });
+
             // Nicknames repeat and change; the pawn id does neither, and older clients that send none still match by name.
             Check("colonist memorial: with pawn ids a rename is not a death, and a recruit sharing a fallen colonist's nickname does not erase them", () =>
             {
@@ -519,7 +578,13 @@ namespace KMHServerAddon.Features.Leaderboards
                 var f3 = new List<PlayerStatsStore.FallenRecord> { new PlayerStatsStore.FallenRecord() };
                 PlayerStatsStore.InstallInto(Persistence.JsonFileStore.FromJson<PlayerStatsStore.ColonistState>("{\"Colonists\":{\"ann\":{\"name\":\"Ada\"}}}"), c3, r3, f3);
                 bool old = c3.Count == 1 && r3.Count == 0 && f3.Count == 0;
-                return (kept && old, $"kept={kept} oldFile={old} ({json.Length} chars)");
+
+                var c4 = new Dictionary<string, ColonistProfile>(StringComparer.OrdinalIgnoreCase);
+                PlayerStatsStore.InstallInto(Persistence.JsonFileStore.FromJson<PlayerStatsStore.ColonistState>(
+                    "{\"Colonists\":{\"ann\":{\"name\":\"Ada\",\"skills\":null,\"capacities\":null}}}"),
+                    c4, new Dictionary<string, PlayerStatsStore.RosterState>(), new List<PlayerStatsStore.FallenRecord>());
+                bool lists = c4.TryGetValue("ann", out ColonistProfile p4) && p4.Skills != null && p4.Capacities != null;
+                return (kept && old && lists, $"kept={kept} oldFile={old} nullListsNormalised={lists} ({json.Length} chars)");
             });
 
             Check("colonist records: a simulated player's colonists and fallen are hidden while unranked and shown while ranked; at most 100 fallen go out", () =>
@@ -590,6 +655,96 @@ namespace KMHServerAddon.Features.Leaderboards
                 bool viaGate = HandlerCalls("OnRequest").Contains("ReplyIfChanged") && HandlerCalls("OnColonistRosterRequest").Contains("ReplyIfChanged");
                 bool ok = first && soon && builtSoon == 1 && same && changed && clockBack && quiet && viaGate;
                 return (ok, $"first={first} soon={soon} built={builtSoon} same={same} changed={changed} clockBack={clockBack} tenMinutesQuiet={quiet} gated={viaGate}");
+            });
+
+            Check("player stats: requests within ten seconds share one build; a new player, the window passing, the clock going back or a broadcast build again", () =>
+            {
+                const string kind = "kmh.selftest.shared";
+                string user = "shared-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                int builds = 0;
+                Func<object> Build = () => new { n = ++builds };
+                long t0 = DateTime.UtcNow.Ticks;
+                long At(int s) => t0 + TimeSpan.FromSeconds(s).Ticks;
+                PlayerStatsHandler.ForgetSharedForTest(kind);
+                try
+                {
+                    var a = PlayerStatsHandler.SharedBuild(kind, Build, At(0));
+                    bool shared = ReferenceEquals(a, PlayerStatsHandler.SharedBuild(kind, Build, At(9))) && builds == 1;
+                    PlayerStatsStore.EnsurePlayer(user);
+                    PlayerStatsHandler.SharedBuild(kind, Build, At(9));
+                    bool newPlayer = builds == 2;
+                    PlayerStatsHandler.SharedBuild(kind, Build, At(20));
+                    bool aged = builds == 3;
+                    PlayerStatsHandler.SharedBuild(kind, Build, At(5));
+                    bool clockBack = builds == 4;
+                    var fresh = PlayerStatsHandler.SharedBuild(kind, Build, At(6), fresh: true);
+                    bool keptFresh = builds == 5 && ReferenceEquals(fresh, PlayerStatsHandler.SharedBuild(kind, Build, At(7)));
+                    // A request build still running when a broadcast builds must not replace the broadcast's.
+                    PlayerStatsHandler.Built during = null;
+                    PlayerStatsHandler.SharedBuild(kind, () => { during = PlayerStatsHandler.SharedBuild(kind, Build, At(31), fresh: true); return Build(); }, At(30));
+                    bool laterWins = ReferenceEquals(during, PlayerStatsHandler.SharedBuild(kind, Build, At(32)));
+                    // The real broadcast builds anew instead of re-sending a kept list.
+                    string real = SubProtocol.KmhProtocol.Kind.PlayerStatsSnapshot;
+                    object planted = new object();
+                    PlayerStatsHandler.ForgetSharedForTest(real);
+                    PlayerStatsHandler.SharedBuild(real, () => planted, DateTime.UtcNow.Ticks);
+                    PlayerStatsHandler.BroadcastSnapshot();
+                    bool broadcastFresh = !ReferenceEquals(planted, PlayerStatsHandler.SharedBuild(real, () => planted, DateTime.UtcNow.Ticks).Reply.Data);
+                    // Two connections asking within the window get one build, sent to both as the same object.
+                    var sent = new List<object>();
+                    int asked = 0;
+                    SubProtocol.KmhRouter.OutboundForTest = (c, k, d) => { if (k == kind + ".ask") sent.Add(d); };
+                    try
+                    {
+                        foreach (string who in new[] { "ask1-", "ask2-" })
+                        {
+                            var c = new ServerClient(null, null, createListener: false);
+                            c.GetData<UserFile>(new UserFile { Username = who + user });
+                            PlayerStatsHandler.ReplyForTest(c, kind + ".ask", () => new { n = ++asked });
+                        }
+                    }
+                    finally { SubProtocol.KmhRouter.OutboundForTest = null; }
+                    bool oneForTwo = asked == 1 && sent.Count == 2 && ReferenceEquals(sent[0], sent[1]);
+                    bool ok = shared && newPlayer && aged && clockBack && keptFresh && laterWins && broadcastFresh && oneForTwo;
+                    return (ok, $"shared={shared} newPlayer={newPlayer} aged={aged} clockBack={clockBack} freshKept={keptFresh} laterStartedWins={laterWins} "
+                              + $"broadcastBuildsAnew={broadcastFresh} twoAsksOneBuild={oneForTwo} ({asked} build(s), {sent.Count} sent) builds={builds}");
+                }
+                finally
+                {
+                    PlayerStatsHandler.ForgetSharedForTest(kind);
+                    PlayerStatsHandler.ForgetSharedForTest(kind + ".ask");
+                    PlayerStatsHandler.ForgetSharedForTest(SubProtocol.KmhProtocol.Kind.PlayerStatsSnapshot);
+                    PlayerStatsStore.RemoveUser(user);
+                }
+            });
+
+            Check("colonist records: the reply copies only what is sent and equals the full roster filtered and cut to 100", () =>
+            {
+                string tag = Guid.NewGuid().ToString("N").Substring(0, 6);
+                var users = Enumerable.Range(0, 6).Select(i => $"rec{i}-{tag}").ToList();
+                string hidden = users[0];
+                try
+                {
+                    ColonyReport Report(int lost) => new ColonyReport
+                    { SaveId = "save-r", ColonyName = "Ridge", ColonyAgeDays = 9, PawnsLost = lost, Roster = new List<ColonistEntry> { C("Gen" + lost, lost, 3) } };
+                    for (int k = 0; k <= 25; k++) foreach (string u in users) PlayerStatsStore.ApplyColonyReport(u, Report(k));
+                    var file = new Simulation.SimulatedAccountsFile { ExcludeFromRankings = true, Accounts = new List<string> { hidden } };
+                    using (Simulation.SimulatedAccounts.UseForTest(file))
+                    {
+                        List<FallenColonistEntry> all = PlayerStatsStore.BuildColonistRoster().Fallen;
+                        bool hiddenAmongNewest = all.Take(PlayerStatsHandler.MaxFallenSent).Any(f => f.Colonist.Owner == hidden);
+                        string full = Persistence.JsonFileStore.ToJson(PlayerStatsHandler.ColonistRosterForClients(PlayerStatsStore.BuildColonistRoster()));
+                        ColonistRosterSnapshot reply = PlayerStatsHandler.ColonistRosterReply();
+                        string sent = Persistence.JsonFileStore.ToJson(reply);
+                        bool same = full == sent;
+                        bool cut = reply.Fallen.Count == PlayerStatsHandler.MaxFallenSent && reply.Fallen.All(f => f.Colonist.Owner != hidden)
+                                && reply.Colonists.All(c => c.Owner != hidden);
+                        bool viaReply = HandlerCalls("OnColonistRosterRequest").Contains("ColonistRosterReply");
+                        bool ok = hiddenAmongNewest && same && cut && viaReply;
+                        return (ok, $"hiddenAmongNewest={hiddenAmongNewest} same={same} cut={cut} wired={viaReply} fallen={all.Count}/{reply.Fallen.Count} ({sent.Length} vs {full.Length} chars)");
+                    }
+                }
+                finally { foreach (string u in users) PlayerStatsStore.RemoveUser(u); }
             });
 
             Check("leaderboards: the kills board says hunted animals count, as the game's kill record does", () =>

@@ -3,7 +3,7 @@ using KMHServerAddon.Features.Transport;
 
 namespace KMHServerAddon.Maintenance
 {
-    // Non-mutating: the guards run on throwaway instances, so an owner can check a live server safely.
+    // Non-mutating: the guards run on throwaway instances (relay limiters included), so an owner can check a live server.
     internal static class KmhTransportSecurityTest
     {
         public static void Run(Action<string> reply)

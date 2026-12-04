@@ -13,6 +13,10 @@ namespace KMHServerAddon.SubProtocol
         internal static bool IsCompatible(ServerClient client) => client != null && _compatible.TryGetValue(client, out _);
 
         internal static void HelloAckForTest(ServerClient client, KmhEnvelope env) => OnHelloAck(client, env);
+
+        // Self-test hook, cleared in a finally: the shipped release equals the last unreported one until the next release.
+        internal static string ReleaseForTest;
+        internal static string ClientRelease => ReleaseForTest ?? KmhVersion.Client;
         internal static void MarkCompatible(ServerClient client) { if (client != null) _compatible.AddOrUpdate(client, CompatMarker); }
 
         // What the CLIENT says it can do; weak-keyed like the table above so it dies with the session.
@@ -28,6 +32,20 @@ namespace KMHServerAddon.SubProtocol
             if (client == null) return;
             // An older client sends no list at all, which reads as declaring nothing.
             StoreClientCaps(client, env?.GetStringList("client_capabilities") ?? new List<string>());
+        }
+
+        // A login acks two or three times (the full hello, the API link) and a Comms reload acks again; the snapshots go once.
+        private static readonly ConditionalWeakTable<ServerClient, object> _joinPushed = new ConditionalWeakTable<ServerClient, object>();
+
+        internal static bool TakeJoinPush(ServerClient client)
+        {
+            if (client == null || ClientDeclares(client, KmhClientCapabilities.SelfHydrates)) return false;
+            lock (_joinPushed)
+            {
+                if (_joinPushed.TryGetValue(client, out _)) return false;
+                _joinPushed.Add(client, CompatMarker);
+                return true;
+            }
         }
 
         internal static void StoreClientCaps(ServerClient client, IEnumerable<string> declared)
@@ -59,7 +77,8 @@ namespace KMHServerAddon.SubProtocol
                     v = KmhProtocol.CurrentVersion, build = KmhProtocol.BuildVersion,
                     server_id = KmhServerIdentity.Id, server_name = KmhServerIdentity.Name,
                     capabilities = KmhCapabilities.Manifest, admission_required = true, api_enabled = false,
-                    enforcement_enabled = Features.Enforcement.EnforcementConfig.Current.Enabled
+                    enforcement_enabled = Features.Enforcement.EnforcementConfig.Current.Enabled,
+                    client_release = ClientRelease
                 }));
                 return;
             }
@@ -95,6 +114,8 @@ namespace KMHServerAddon.SubProtocol
 
                 disabled    = string.Join(",", Features.FeaturesConfig.Current.DisabledList()),
                 capabilities = KmhCapabilities.Manifest,   // additive; older clients ignore it
+                // Asked for in this session's v2 join ticket; a ticket carrying any other is refused.
+                session_nonce = Features.Global.KmhVerifiedPlayers.SessionNonceFor(client),
                 debug_uplink = tcfg.Advanced.DebugLogging,   // a request only: each player's own sharing setting decides
 
                 // Additive: an older client ignores anything it does not know, so fields are only ever appended.
@@ -120,7 +141,8 @@ namespace KMHServerAddon.SubProtocol
                 // The plain url still rides alongside the media id, so an older client that ignores these still works.
                 media_resolver     = Features.Media.MediaConfig.Current.Images.ResolverEnabled,
                 max_video_seconds  = Features.Media.MediaConfig.Current.Video.MaxSeconds,
-                yt_playback        = Features.Media.MediaConfig.Current.Watch.PagePlayback,
+                // Not the setting alone: without the relay every Play here click fails, and older clients read only this.
+                yt_playback        = Features.Media.MediaConfig.Current.Watch.PagePlayback && Features.Media.KmhVideoRelay.Running,
                 yt_max_height      = Features.Media.MediaConfig.Current.Watch.MaxHeight,
                 yt_max_seconds     = Features.Media.MediaConfig.Current.Watch.MaxSeconds,
                 yt_server          = Features.Media.KmhVideoRelay.Running,
@@ -130,6 +152,12 @@ namespace KMHServerAddon.SubProtocol
                 reports_v          = Features.Reports.ReportHandler.WireVersion,
                 // The owner-stated game version, so a client on another one stays off before anything is applied.
                 rimworld           = Features.Global.GlobalStatusProbe.RimWorldVersion(),
+                // A client older than this tells its own player; one too old to read it is told after admission.
+                client_release     = ClientRelease,
+                // The first catalog stays until an admin resets it, so a client pushes its own only when this is empty.
+                site_catalog       = Features.Sites.SiteCatalogStore.Fingerprint ?? "",
+                // Item catalogs already taken whole and verified; a client whose own fingerprint is listed skips that push.
+                catalog_have       = Features.ItemLabels.ItemLabelCache.Absorbed(),
             });
 
             if (sent)
@@ -158,15 +186,23 @@ namespace KMHServerAddon.SubProtocol
                 == HandshakeVerdict.Compatible)
             {
                 RecordClientCaps(client, env);
+                string build = ReportedBuild(env);
                 // Several acks per connection are normal (admission, full hello, API link); only the first logs at Info.
                 bool firstAck = !IsCompatible(client);
                 _compatible.AddOrUpdate(client, CompatMarker);   // unlocks feature traffic in the router gate
                 // Logged before the admission hand-off, or a held client's handshake is never reported at all.
                 if (firstAck)
-                    ServerLog.Info($"Colony Nexus compatibility handshake complete with {username} (client v{clientVersion})");
+                {
+                    ServerLog.Info($"Colony Nexus compatibility handshake complete with {username} (client v{clientVersion}, "
+                                 + (build.Length > 0 ? $"build {build})" : "build not reported)"));
+                    if (ClientIsOutdated(build, ClientRelease))
+                        ServerLog.Warn($"{username} runs a Colony Nexus older than this server's client release v{ClientRelease} ("
+                                     + BuildForLog(build) + ") - asked to update.");
+                }
                 else
                     ServerLog.Verbose($"Colony Nexus transport ready for {username} - a further link acked on a connection already handshaken");
                 if (Features.Enforcement.EnforcementAdmission.HandleHello(client)) return;
+                if (build.Length == 0) TellToUpdate(client, Features.Enforcement.EnforcementAdmission.IsHeld(client), ClientRelease);
 
                 // The first hello goes out before any ack exists, so a slow client can miss it entirely.
                 if (firstAck) SendHelloTo(client);
@@ -179,12 +215,15 @@ namespace KMHServerAddon.SubProtocol
                     // them after the reset decision. A replay arriving twice costs a message, never goods.
                     if (!Features.Economy.EconomyConfig.Current.ResetEconomyOnNewSave || Features.Delivery.DeliveryHandler.SaveKnownOn(client))
                         Features.Delivery.DeliveryHandler.ReplayOwed(client);
-                    Features.LinkedAccounts.LinkedAccountsHandler.SendSnapshotTo(client);
-                    Features.Reputation.ReputationHandler.SendSnapshotTo(client);
-                    Features.Enforcement.EnforcementHandler.SendSnapshotTo(client);
-                    if (f.LivingWorld) Features.World.WorldHandler.SendSnapshotTo(client);
-                    if (f.Auctions)    Features.Auctions.AuctionHandler.SendSnapshotTo(client);
-                    if (f.WantBoard)   Features.WantBoard.WantHandler.SendSnapshotTo(client);
+                    if (TakeJoinPush(client))
+                    {
+                        Features.LinkedAccounts.LinkedAccountsHandler.SendSnapshotTo(client);
+                        Features.Reputation.ReputationHandler.SendSnapshotTo(client);
+                        Features.Enforcement.EnforcementHandler.SendSnapshotTo(client);
+                        if (f.LivingWorld) Features.World.WorldHandler.SendSnapshotTo(client);
+                        if (f.Auctions)    Features.Auctions.AuctionHandler.SendSnapshotTo(client);
+                        if (f.WantBoard)   Features.WantBoard.WantHandler.SendSnapshotTo(client);
+                    }
                     Features.Notifications.NotificationHandler.DeliverQueuedTo(client);
                 }
                 catch (System.Exception ex)
@@ -220,6 +259,64 @@ namespace KMHServerAddon.SubProtocol
         }
 
         internal const string GameVersionReason = "game_version";
+
+        // v1.4.0 clients report their build; v1.3.1.2 acks exactly as v1.3.1.1 does, so one that reports none is this or older.
+        internal const string LastUnreportedClient = "1.3.1.2";
+
+        // The log names a client by what it reported, or by the newest release that reports nothing.
+        internal static string BuildForLog(string build)
+            => string.IsNullOrEmpty(build) ? $"no build reported, so v{LastUnreportedClient} or older" : build;
+
+        // Client-supplied and logged: only version characters survive, and only as many as a build needs.
+        internal static string ReportedBuild(KmhEnvelope env)
+        {
+            var sb = new System.Text.StringBuilder();
+            foreach (char ch in env?.GetString("client_build") ?? "")
+                if (sb.Length < 40 && ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+                                       || ch == '.' || ch == '+' || ch == '-'))
+                    sb.Append(ch);
+            return sb.ToString();
+        }
+
+        // 1.3.1 and 1.3.1.0 are one release; anything unreadable is null, and null is never judged older.
+        internal static System.Version ReleaseOf(string build)
+        {
+            System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(build ?? "",
+                @"^(\d{1,5})\.(\d{1,5})(?:\.(\d{1,5}))?(?:\.(\d{1,5}))?(?:\+|$)");
+            if (!m.Success) return null;
+            int Part(int g) => m.Groups[g].Success ? int.Parse(m.Groups[g].Value) : 0;
+            return new System.Version(Part(1), Part(2), Part(3), Part(4));
+        }
+
+        internal static bool ClientIsOutdated(string reported, string release)
+        {
+            System.Version have = ReleaseOf(string.IsNullOrEmpty(reported) ? LastUnreportedClient : reported);
+            System.Version want = ReleaseOf(release);
+            return have != null && want != null && have < want;
+        }
+
+        private static readonly ConditionalWeakTable<ServerClient, object> _toldToUpdate = new ConditionalWeakTable<ServerClient, object>();
+
+        internal static bool TellToUpdateForTest(ServerClient client, bool held, string release) => TellToUpdate(client, held, release);
+
+        // For a client too old to read client_release; a held session drops notices, so it waits for the post-admission ack.
+        private static bool TellToUpdate(ServerClient client, bool held, string release)
+        {
+            if (client == null || held || !ClientIsOutdated("", release)) return false;
+            if (!_toldToUpdate.TryAdd(client, CompatMarker)) return false;
+            var notice = new Features.Notifications.Dto.NotificationDto
+            {
+                Tone = "negative", Title = "Update Colony Nexus", UtcTicks = System.DateTime.UtcNow.Ticks,
+                Body = $"This server expects Colony Nexus v{release} or newer, and yours is older. Steam updates "
+                     + "Workshop mods when RimWorld restarts. If you installed Colony Nexus from a zip, delete that folder in "
+                     + "RimWorld\\Mods and subscribe on the Workshop, or the old copy keeps loading.",
+            };
+            var batch = new Features.Notifications.Dto.NotificationBatch();
+            batch.Notifications.Add(notice);
+            if (KmhRouter.SendTo(client, KmhProtocol.Kind.NotifyQueued, batch)) return true;
+            _toldToUpdate.Remove(client);
+            return false;
+        }
 
         // Both sides must name a version for it to count: an unreadable or missing one is never a refusal.
         internal static bool GameVersionDiffers(string clientGame, string serverGame)

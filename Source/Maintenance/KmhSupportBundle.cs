@@ -198,8 +198,9 @@ namespace KMHServerAddon.Maintenance
             var files = new List<FileInfo>(new DirectoryInfo(dir).GetFiles(pattern));
             files.Sort((a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc));
 
+            // Addresses too: RWT's handshake lines and KMH's refusals quote player IPs, and this bundle goes to a stranger.
             for (int i = 0; i < files.Count && i < MaxLogFiles; i++)
-                Write(zip, folder + files[i].Name, KmhRedact.Text(Tail(files[i].FullName, MaxLogBytes)));
+                Write(zip, folder + files[i].Name, KmhRedact.Outward(KmhRedact.Text(Tail(files[i].FullName, MaxLogBytes))));
         }
 
         private static string Tail(string path, int maxBytes)
@@ -216,9 +217,23 @@ namespace KMHServerAddon.Maintenance
             {
                 if (!File.Exists(path)) return;
                 string body = File.ReadAllText(path);
-                Write(zip, entry, entry.EndsWith(".json", StringComparison.Ordinal) ? KmhRedact.Json(body) : KmhRedact.Text(body));
+                Write(zip, entry, entry.EndsWith(".json", StringComparison.Ordinal) ? KmhRedact.Json(WithoutHostPaths(body)) : KmhRedact.Text(body));
             }
             catch (Exception ex) { ServerLog.Warn($"Support bundle: skipped {entry} - {ex.Message}"); }
+        }
+
+        // status.json names the data folder by its absolute path, which carries the host's account name; the folder
+        // name is all a helper needs (the operator console strips it the same way).
+        internal static string WithoutHostPaths(string json)
+        {
+            try
+            {
+                Newtonsoft.Json.Linq.JObject o = Newtonsoft.Json.Linq.JObject.Parse(json);
+                if (o["DataFolder"] is Newtonsoft.Json.Linq.JValue { Type: Newtonsoft.Json.Linq.JTokenType.String } v)
+                    o["DataFolder"] = Path.GetFileName(((string)v).TrimEnd('/', '\\'));
+                return o.ToString();
+            }
+            catch (Newtonsoft.Json.JsonException) { return json; }
         }
 
         private static void Write(ZipArchive zip, string entry, string content)

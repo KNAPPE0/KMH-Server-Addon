@@ -41,15 +41,49 @@ namespace KMHServerAddon.Features.Discord
             return c == null ? null : LeaderboardEngine.Build(c, inputs);
         }
 
+        // A 1080px render is costly, so one board's picture is reused for a minute.
+        internal static readonly TimeSpan ImageReuse = TimeSpan.FromSeconds(60);
+        private static readonly Dictionary<string, (DateTime At, byte[] Png)> _images = new Dictionary<string, (DateTime, byte[])>(StringComparer.Ordinal);
+        internal static int RendersForTest;
+
         internal static (string Name, byte[] Bytes) Image(LeaderboardBoardDto board, DiscordConfig cfg)
         {
-            byte[] png = LeaderboardPng.Render(board, new LeaderboardSvg.Options
+            string serverName = KmhEmbedBuilder.ServerName(cfg), link = Page(board).Replace("https://", "").Replace("http://", "");
+            string key = $"{board.Key}|{board.Season}|{serverName}|{link}";
+            DateTime now = DateTime.UtcNow;
+            lock (_images)
+                if (_images.TryGetValue(key, out var kept) && now - kept.At < ImageReuse)
+                    return ("leaderboard-" + FileSafe(board.Key) + ".png", kept.Png);
+            // One render at a time, so a burst of asks for one board draws it once.
+            lock (_renderGate)
             {
-                Width = LeaderboardSvg.WideWidth,
-                ServerName = KmhEmbedBuilder.ServerName(cfg),
-                Link = Page(board).Replace("https://", "").Replace("http://", ""),
-            });
-            return ("leaderboard-" + FileSafe(board.Key) + ".png", png);
+                lock (_images)
+                    if (_images.TryGetValue(key, out var drawn) && now - drawn.At < ImageReuse)
+                        return ("leaderboard-" + FileSafe(board.Key) + ".png", drawn.Png);
+                System.Threading.Interlocked.Increment(ref RendersForTest);
+                byte[] png = LeaderboardPng.Render(board, new LeaderboardSvg.Options
+                {
+                    Width = LeaderboardSvg.WideWidth,
+                    ServerName = serverName,
+                    Link = link,
+                });
+                lock (_images)
+                {
+                    if (_images.Count > 64) _images.Clear();
+                    _images[key] = (now, png);
+                }
+                return ("leaderboard-" + FileSafe(board.Key) + ".png", png);
+            }
+        }
+
+        private static readonly object _renderGate = new object();
+
+        // Past a few pictures a minute, a Discord user gets the standings as text instead.
+        internal const int ImagesPerUserPerMinute = 3;
+        private static readonly Util.KmhRateWindow _imageAsks = new Util.KmhRateWindow();
+        internal static bool MaySendImage(ulong discordUser, long nowTicks)
+        {
+            lock (_imageAsks) return _imageAsks.Allow(discordUser.ToString(System.Globalization.CultureInfo.InvariantCulture), nowTicks, ImagesPerUserPerMinute, 60);
         }
 
         private static string Page(LeaderboardBoardDto board) => Global.KmhGlobalService.LeaderboardPageFor(board?.Key ?? "") ?? "";
@@ -68,11 +102,8 @@ namespace KMHServerAddon.Features.Discord
         internal static string FinalLine(string title, DateTime windowStart, DateTime windowEnd)
             => $"**{DiscordText.SafeName(title)}** · final for {DiscordDayWindow.Label(windowStart, windowEnd)}";
 
-        // inputsFor and imageFor let a self-test drive the real tick without the live stores or the renderer.
         internal static async Task<bool> TickAsync(DiscordConfig cfg, DiscordLeaderboardState state, DateTime now, IDiscordLiveSink sink,
-                                                   bool canEdit, bool force,
-                                                   Func<LeaderboardEngine.Inputs> inputsFor = null,
-                                                   Func<LeaderboardBoardDto, (string Name, byte[] Bytes)> imageFor = null)
+                                                   bool canEdit, bool force)
         {
             ulong ch = cfg.LeaderboardChannelId;
             string[] tokens = cfg.LiveLeaderboardBoards;
@@ -81,8 +112,8 @@ namespace KMHServerAddon.Features.Discord
 
             var window = DiscordDayWindow.For(now, cfg.LiveDayStartUtcHour, cfg.LeaderboardRolloverHours);
             LeaderboardEngine.Inputs inputs = null;
-            LeaderboardEngine.Inputs Inputs() => inputs ??= (inputsFor ?? InputsForTest ?? LeaderboardEngine.Live)();
-            Func<LeaderboardBoardDto, (string, byte[])> image = imageFor ?? ImageForTest ?? (b => Image(b, cfg));
+            LeaderboardEngine.Inputs Inputs() => inputs ??= (InputsForTest ?? LeaderboardEngine.Live)();
+            Func<LeaderboardBoardDto, (string, byte[])> image = ImageForTest ?? (b => Image(b, cfg));
 
             bool changed = false;
             foreach (string token in tokens)

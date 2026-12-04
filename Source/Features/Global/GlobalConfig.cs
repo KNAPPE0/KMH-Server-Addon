@@ -49,9 +49,10 @@ namespace KMHServerAddon.Features.Global
         // Off until the owner completes first-run setup: a server never joins a public directory by accident.
         public bool   Enabled          { get; set; } = false;
 
-        public bool   BackendIdentity  { get; set; } = true;
+        // Off until the owner opts in: a private install never contacts Colony Nexus Global on its own.
+        public bool   BackendIdentity  { get; set; } = false;
 
-        public string BaseUrl          { get; set; } = "https://global.knappe0.games";
+        public string BaseUrl          { get; set; } = GlobalConfigCheck.OfficialBaseUrl;
 
         public string Visibility       { get; set; } = "Public";
 
@@ -132,17 +133,23 @@ namespace KMHServerAddon.Features.Global
             return cfg;
         }
 
-        public static void EnsureGenerated()
-        {
-            if (!System.IO.File.Exists(KmhDataPaths.GlobalConfigFile))
-                JsonFileStore.Save(KmhDataPaths.GlobalConfigFile, new GlobalConfig());
-        }
+        public static void EnsureGenerated() => JsonFileStore.SaveIfMissing(KmhDataPaths.GlobalConfigFile, () => new GlobalConfig());
 
         public static void Reload() => _current = LoadOrDefault();
 
         // Identity first, so a failed Global.json write never loses it and a failed identity write writes nothing.
         public bool Save()
         {
+            // A copy captured before a reload carries its identity forward, never its stale settings.
+            GlobalConfig live = _current;
+            if (live != null && !ReferenceEquals(live, this))
+            {
+                live.RegisteredServerId   = RegisteredServerId ?? "";
+                live.SigningGeneration    = Math.Max(live.SigningGeneration, SigningGeneration);
+                live.LastSequence         = Math.Max(live.LastSequence, LastSequence);
+                live.LastMetadataRevision = Math.Max(live.LastMetadataRevision, LastMetadataRevision);
+                return live.Save();
+            }
             Clamp();
             bool ok = SaveState() && JsonFileStore.Save(KmhDataPaths.GlobalConfigFile, this);
             _current = this;
@@ -152,6 +159,13 @@ namespace KMHServerAddon.Features.Global
         // A heartbeat moves only the sequence, so it rewrites only the identity file.
         public bool SaveState()
         {
+            GlobalConfig live = _current;
+            if (live != null && !ReferenceEquals(live, this))
+            {
+                live.LastSequence         = Math.Max(live.LastSequence, LastSequence);
+                live.LastMetadataRevision = Math.Max(live.LastMetadataRevision, LastMetadataRevision);
+                return live.SaveState();
+            }
             bool ok = JsonFileStore.Save(KmhDataPaths.GlobalStateFile, new GlobalRuntimeState
             {
                 RegisteredServerId = RegisteredServerId ?? "", LastSequence = LastSequence,
@@ -162,16 +176,18 @@ namespace KMHServerAddon.Features.Global
             return ok;
         }
 
+        internal static readonly string[] VisibilityModes = { "Public", "Unlisted", "Private" };
+
         internal static GlobalConfig ApplyForTest(GlobalConfig cfg) { GlobalConfig prev = _current; _current = cfg; return prev; }
         internal static GlobalConfig ClampForTest(GlobalConfig cfg) { cfg.Clamp(); return cfg; }
 
         private void Clamp()
         {
-            if (Visibility != "Public" && Visibility != "Unlisted" && Visibility != "Private") Visibility = "Public";
+            // Case-blind like every other reader of it: an owner's "private" read as unknown was published as Public.
+            Visibility = Util.KmhVocabulary.Canonical(Visibility, VisibilityModes, "Public");
             // A one-second heartbeat is a denial of service against Global, and an hourly one reads as offline.
-            if (HeartbeatSeconds < 30) HeartbeatSeconds = 30;
-            if (HeartbeatSeconds > 600) HeartbeatSeconds = 600;
-            if (string.IsNullOrWhiteSpace(BaseUrl)) BaseUrl = "https://global.knappe0.games";
+            HeartbeatSeconds = KmhSafe.Clamp(HeartbeatSeconds, 30, 600);
+            if (string.IsNullOrWhiteSpace(BaseUrl)) BaseUrl = GlobalConfigCheck.OfficialBaseUrl;
             PublicHost = (PublicHost ?? "").Trim();
             // A scheme or a path here would be pasted straight into a connect box that wants host only.
             if (PublicHost.IndexOf('/') >= 0 || PublicHost.IndexOf(':') >= 0 || PublicHost.Length > 190) PublicHost = "";
@@ -185,8 +201,8 @@ namespace KMHServerAddon.Features.Global
             if (l.Languages.Length > 8) { string[] x = l.Languages; Array.Resize(ref x, 8); l.Languages = x; }
             if (l.Tags.Length > 12) { string[] t = l.Tags; Array.Resize(ref t, 12); l.Tags = t; }
             l.Region ??= "Auto";
-            l.DiscordUrl ??= "";
-            l.WebsiteUrl ??= "";
+            l.DiscordUrl = (l.DiscordUrl ?? "").Trim();
+            l.WebsiteUrl = (l.WebsiteUrl ?? "").Trim();
             l.Tagline = Cut(l.Tagline, ListingLimits.Tagline);
             l.Announcement = Cut(l.Announcement, ListingLimits.Announcement);
             l.MaintenanceMessage = Cut(l.MaintenanceMessage, ListingLimits.Maintenance);

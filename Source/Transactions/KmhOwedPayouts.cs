@@ -64,6 +64,12 @@ namespace KMHServerAddon.Transactions
 
         public void ForgetLocked(string marker) { if (marker != null) _owed.Remove(marker); }
 
+        public bool HoldsLocked(string markerPrefix)
+        {
+            foreach (string m in _owed.Keys) if (m.StartsWith(markerPrefix, StringComparison.Ordinal)) return true;
+            return false;
+        }
+
         public List<KmhOwedPayout> SnapshotLocked() => KmhDeepCopy.OfList(_owed.Values);
 
         public void LoadLocked(List<KmhOwedPayout> rows)
@@ -141,14 +147,23 @@ namespace KMHServerAddon.Transactions
                     return Features.Treasury.TreasuryStore.DepositEscrowOnce(p.Fallback, p.Marker, p.Silver, p.Items, p.Payloads,
                         p.Note + $" - returned, guild '{p.Guild}' is gone") ? KmhPayResult.Paid : KmhPayResult.Failed;
                 }
-                if (p.Silver > 0 && !Features.Treasury.TreasuryStore.DepositGuildSilverOnce(
-                        p.Guild, p.Marker, (int)Math.Min(int.MaxValue, p.Silver), p.Guild, note: p.Note, identity: id))
-                    return KmhPayResult.Failed;
+                // A guild vault takes int silver and no payloads: anything else stays owed for an admin, never cleared unpaid.
+                if (p.Silver > int.MaxValue || (p.Payloads != null && p.Payloads.Count > 0)) return KmhPayResult.Failed;
+                // A leg that landed is struck off: after a disband the fallback is paid only what the guild never took.
+                if (p.Silver > 0)
+                {
+                    if (!Features.Treasury.TreasuryStore.DepositGuildSilverOnce(p.Guild, p.Marker, (int)p.Silver, p.Guild, note: p.Note, identity: id))
+                        return KmhPayResult.Failed;
+                    p.Silver = 0;
+                }
                 if (p.Items != null)
-                    foreach (KeyValuePair<string, int> kv in p.Items)
-                        if (kv.Value > 0 && !Features.Treasury.TreasuryStore.DepositGuildItemOnce(
-                                p.Guild, kv.Key, kv.Value, p.Marker + ":" + kv.Key, p.Note, identity: id))
+                    foreach (KeyValuePair<string, int> kv in new List<KeyValuePair<string, int>>(p.Items))
+                    {
+                        if (kv.Value <= 0) continue;
+                        if (!Features.Treasury.TreasuryStore.DepositGuildItemOnce(p.Guild, kv.Key, kv.Value, p.Marker + ":" + kv.Key, p.Note, identity: id))
                             return KmhPayResult.Failed;
+                        p.Items[kv.Key] = 0;
+                    }
                 return KmhPayResult.Paid;
             }
             return Features.Treasury.TreasuryStore.DepositEscrowOnce(p.User, p.Marker, p.Silver, p.Items, p.Payloads, p.Note)
@@ -191,8 +206,9 @@ namespace KMHServerAddon.Transactions
 
         // A failed credit keeps the record: value an operator is told about beats value nobody can find.
         // onRefusedLocked runs under the store lock, so a refused payout is re-homed in the write that clears it.
+        // save false leaves the clear to the caller's own save, as Resume does: every credit is idempotent on its marker.
         public KmhPayResult Settle(string marker, Func<KmhOwedPayout, KmhPayResult> pay = null,
-                                   Func<KmhOwedPayout, bool> onRefusedLocked = null)
+                                   Func<KmhOwedPayout, bool> onRefusedLocked = null, bool save = true)
         {
             if (marker == null) return KmhPayResult.Paid;
             KmhOwedPayout p;
@@ -212,7 +228,7 @@ namespace KMHServerAddon.Transactions
                 return KmhPayResult.Failed;
             }
             if (res == null || res == KmhPayResult.Refused && Contains(marker)) return res ?? KmhPayResult.Paid;
-            if (!_save()) Diagnostics.ServerLog.Warn($"{_store}: settled {marker} but could not save that yet - a resumed copy pays nothing twice.");
+            if (save && !_save()) Diagnostics.ServerLog.Warn($"{_store}: settled {marker} but could not save that yet - a resumed copy pays nothing twice.");
             AtPhaseForTest?.Invoke("cleared");
             return res.Value;
         }

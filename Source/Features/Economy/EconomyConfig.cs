@@ -1,5 +1,6 @@
 ﻿using System;
 using KMHServerAddon.Persistence;
+using KMHServerAddon.Util;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -35,7 +36,6 @@ namespace KMHServerAddon.Features.Economy
 
         // Holds a deposit pending until the client's save is durable, or the same silver exists in colony and treasury.
         public bool RequireDurableLocalSave   { get; set; } = true;
-        public int  PendingTimeoutMinutes     { get; set; } = 120;
         // Only the player's own durable save resolves a pending deposit, so one who never saves is otherwise unbounded.
         public int  MaxUnconfirmedPerPlayer   { get; set; } = 32;
 
@@ -43,10 +43,9 @@ namespace KMHServerAddon.Features.Economy
         {
             if (MaxSilverDepositPerTx  < 0) MaxSilverDepositPerTx  = 0;   // 0 = no cap
             if (MaxItemDepositQtyPerTx < 0) MaxItemDepositQtyPerTx = 0;
-            PendingTimeoutMinutes   = EconomyConfig.Bound(PendingTimeoutMinutes, 1, 24 * 60);
-            MaxUnconfirmedPerPlayer = EconomyConfig.Bound(MaxUnconfirmedPerPlayer, 1, 1000);
+            MaxUnconfirmedPerPlayer = KmhSafe.Clamp(MaxUnconfirmedPerPlayer, 1, 1000);
             // Negative would pay players to open the vault; the ceiling keeps a typo from locking everyone out.
-            AccessFeeSilver = EconomyConfig.Bound(AccessFeeSilver, 0, 1_000_000);
+            AccessFeeSilver = KmhSafe.Clamp(AccessFeeSilver, 0, 1_000_000);
         }
     }
 
@@ -64,7 +63,7 @@ namespace KMHServerAddon.Features.Economy
         {
             if (DailyDepositLimit          < 0) DailyDepositLimit          = 0;
             if (NewPlayerDailyDepositLimit < 0) NewPlayerDailyDepositLimit = 0;
-            NewPlayerHours = EconomyConfig.Bound(NewPlayerHours, 0, 10_000);
+            NewPlayerHours = KmhSafe.Clamp(NewPlayerHours, 0, 10_000);
         }
     }
 
@@ -79,7 +78,7 @@ namespace KMHServerAddon.Features.Economy
         public bool RequireMemberNearHallToJoin   { get; set; } = false;
         public bool AllowRemoteInvites            { get; set; } = true;   // false = inviter must be near the hall
 
-        internal void Clamp() => AccessRadiusTiles = EconomyConfig.Bound(AccessRadiusTiles, 0, 1000);
+        internal void Clamp() => AccessRadiusTiles = KmhSafe.Clamp(AccessRadiusTiles, 0, 1000);
 
         // Excludes the Custom access modes, which EconomyConfig folds in - this block cannot see them.
         internal bool AnyRuleHere => RequireToCreateGuild || RequireForTreasury || RequireForContributions
@@ -121,15 +120,15 @@ namespace KMHServerAddon.Features.Economy
 
         internal void Clamp()
         {
-            TaxPercent            = EconomyConfig.Bound(TaxPercent, 0, 50);
-            BoomBoostMaxPerSellerPerDay = EconomyConfig.Bound(BoomBoostMaxPerSellerPerDay, 0, 10_000_000);
-            DemandTaxSwingPercent = EconomyConfig.Bound(DemandTaxSwingPercent, 0, 90);
-            ListingLifetimeHours   = EconomyConfig.Bound(ListingLifetimeHours, 1, 24 * 365);
-            MaxOpenListingsPerUser = EconomyConfig.Bound(MaxOpenListingsPerUser, 1, 10_000);
-            MinUnitPrice = EconomyConfig.BoundD(MinUnitPrice, 0.001, 1_000_000);
-            MaxUnitPrice = EconomyConfig.BoundD(MaxUnitPrice, MinUnitPrice, 2_000_000);
-            MinPercentOfTrustedValue     = EconomyConfig.BoundD(MinPercentOfTrustedValue, 0.0, 100.0);
-            WarnBelowTrustedValuePercent = EconomyConfig.BoundD(WarnBelowTrustedValuePercent, 0.0, 100.0);
+            TaxPercent            = KmhSafe.Clamp(TaxPercent, 0, 50);
+            BoomBoostMaxPerSellerPerDay = KmhSafe.Clamp(BoomBoostMaxPerSellerPerDay, 0, 10_000_000);
+            DemandTaxSwingPercent = KmhSafe.Clamp(DemandTaxSwingPercent, 0, 90);
+            ListingLifetimeHours   = KmhSafe.Clamp(ListingLifetimeHours, 1, 24 * 365);
+            MaxOpenListingsPerUser = KmhSafe.Clamp(MaxOpenListingsPerUser, 1, 10_000);
+            MinUnitPrice = KmhSafe.Clamp(MinUnitPrice, 0.001, 1_000_000);
+            MaxUnitPrice = KmhSafe.Clamp(MaxUnitPrice, MinUnitPrice, 2_000_000);
+            MinPercentOfTrustedValue     = KmhSafe.Clamp(MinPercentOfTrustedValue, 0.0, 100.0);
+            WarnBelowTrustedValuePercent = KmhSafe.Clamp(WarnBelowTrustedValuePercent, 0.0, 100.0);
         }
     }
 
@@ -142,10 +141,10 @@ namespace KMHServerAddon.Features.Economy
 
         internal void Clamp()
         {
-            MaxOpenPerUser       = EconomyConfig.Bound(MaxOpenPerUser, 1, 1_000);
-            DefaultDurationHours = EconomyConfig.Bound(DefaultDurationHours, 1, 24 * 30);
-            MaxDurationHours     = EconomyConfig.Bound(MaxDurationHours, DefaultDurationHours, 24 * 30);
-            AntiSnipeMinutes     = EconomyConfig.Bound(AntiSnipeMinutes, 0, 60);
+            MaxOpenPerUser       = KmhSafe.Clamp(MaxOpenPerUser, 1, 1_000);
+            DefaultDurationHours = KmhSafe.Clamp(DefaultDurationHours, 1, 24 * 30);
+            MaxDurationHours     = KmhSafe.Clamp(MaxDurationHours, DefaultDurationHours, 24 * 30);
+            AntiSnipeMinutes     = KmhSafe.Clamp(AntiSnipeMinutes, 0, 60);
         }
     }
 
@@ -157,9 +156,9 @@ namespace KMHServerAddon.Features.Economy
 
         internal void Clamp()
         {
-            MaxOpenPerUser       = EconomyConfig.Bound(MaxOpenPerUser, 1, 1_000);
-            DefaultDurationHours = EconomyConfig.Bound(DefaultDurationHours, 1, 24 * 30);
-            MaxDurationHours     = EconomyConfig.Bound(MaxDurationHours, DefaultDurationHours, 24 * 30);
+            MaxOpenPerUser       = KmhSafe.Clamp(MaxOpenPerUser, 1, 1_000);
+            DefaultDurationHours = KmhSafe.Clamp(DefaultDurationHours, 1, 24 * 30);
+            MaxDurationHours     = KmhSafe.Clamp(MaxDurationHours, DefaultDurationHours, 24 * 30);
         }
     }
 
@@ -173,10 +172,10 @@ namespace KMHServerAddon.Features.Economy
 
         internal void Clamp()
         {
-            SilverPerSegmentTrail   = EconomyConfig.Bound(SilverPerSegmentTrail,   0, 1_000_000);
-            SilverPerSegmentRoad    = EconomyConfig.Bound(SilverPerSegmentRoad,    0, 1_000_000);
-            SilverPerSegmentHighway = EconomyConfig.Bound(SilverPerSegmentHighway, 0, 1_000_000);
-            MaxSegmentsPerProject   = EconomyConfig.Bound(MaxSegmentsPerProject, 1, 512);
+            SilverPerSegmentTrail   = KmhSafe.Clamp(SilverPerSegmentTrail,   0, 1_000_000);
+            SilverPerSegmentRoad    = KmhSafe.Clamp(SilverPerSegmentRoad,    0, 1_000_000);
+            SilverPerSegmentHighway = KmhSafe.Clamp(SilverPerSegmentHighway, 0, 1_000_000);
+            MaxSegmentsPerProject   = KmhSafe.Clamp(MaxSegmentsPerProject, 1, 512);
         }
     }
 
@@ -225,11 +224,7 @@ namespace KMHServerAddon.Features.Economy
         }
 
         // A brand-new server starts on Balanced rather than the permissive Standard default.
-        public static void EnsureGenerated()
-        {
-            if (!System.IO.File.Exists(KmhDataPaths.EconomyConfigFile))
-                JsonFileStore.Save(KmhDataPaths.EconomyConfigFile, new EconomyConfig { EconomyMode = "Balanced" });
-        }
+        public static void EnsureGenerated() => JsonFileStore.SaveIfMissing(KmhDataPaths.EconomyConfigFile, () => new EconomyConfig { EconomyMode = "Balanced" });
 
         // Must run before backfill, which would otherwise lock a legacy file into the permissive Standard mode.
         public static bool MigrateLegacyModeToBalanced()
@@ -243,7 +238,7 @@ namespace KMHServerAddon.Features.Economy
                 JsonFileStore.Save(path, o);
                 return true;
             }
-            catch (Exception ex) { Diagnostics.ServerLog.Warn($"EconomyMode migration skipped: {ex.Message}"); return false; }
+            catch (Exception ex) { Diagnostics.ServerLog.Warn($"EconomyMode migration skipped: {Util.KmhJsonText.SafeError(ex)}"); return false; }
         }
 
         public static void Reload()
@@ -271,16 +266,16 @@ namespace KMHServerAddon.Features.Economy
             Roadworks   ??= new RoadworksCosts();
             AntiCheat   ??= new AntiCheatRules();
 
-            Custom.DepositCooldownSeconds  = Bound(Custom.DepositCooldownSeconds, 0, 3600);
-            Custom.WithdrawCooldownSeconds = Bound(Custom.WithdrawCooldownSeconds, 0, 3600);
-            Custom.DepositFeePercent       = BoundD(Custom.DepositFeePercent, 0.0, 50.0);
-            Custom.WithdrawFeePercent      = BoundD(Custom.WithdrawFeePercent, 0.0, 50.0);
+            Custom.DepositCooldownSeconds  = KmhSafe.Clamp(Custom.DepositCooldownSeconds, 0, 3600);
+            Custom.WithdrawCooldownSeconds = KmhSafe.Clamp(Custom.WithdrawCooldownSeconds, 0, 3600);
+            Custom.DepositFeePercent       = KmhSafe.Clamp(Custom.DepositFeePercent, 0.0, 50.0);
+            Custom.WithdrawFeePercent      = KmhSafe.Clamp(Custom.WithdrawFeePercent, 0.0, 50.0);
             if (Custom.MaxPersonalSilver < 0) Custom.MaxPersonalSilver = 0;
             if (Custom.MaxGuildSilver    < 0) Custom.MaxGuildSilver    = 0;
             // A typo lands on the shipped default, never on Standard, the most permissive preset.
-            EconomyMode           = NormalizeMode(EconomyMode, "Balanced", ValidEconomyModes);
-            Custom.PersonalAccess = NormalizeMode(Custom.PersonalAccess, "Remote", ValidPersonalModes);
-            Custom.GuildAccess    = NormalizeMode(Custom.GuildAccess, "Remote", ValidGuildModes);
+            EconomyMode           = KmhVocabulary.Canonical(EconomyMode, ValidEconomyModes, "Balanced");
+            Custom.PersonalAccess = KmhVocabulary.Canonical(Custom.PersonalAccess, ValidPersonalModes, "Remote");
+            Custom.GuildAccess    = KmhVocabulary.Canonical(Custom.GuildAccess, ValidGuildModes, "Remote");
 
             Treasury.Clamp();
             GuildHall.Clamp();
@@ -295,20 +290,9 @@ namespace KMHServerAddon.Features.Economy
                 || string.Equals(Custom.GuildAccess, "CaravanNearGuildHall", StringComparison.OrdinalIgnoreCase);
         }
 
-        internal static int    Bound(int v, int lo, int hi) => v < lo ? lo : (v > hi ? hi : v);
-        internal static double BoundD(double v, double lo, double hi) => v < lo ? lo : (v > hi ? hi : v);
-
         internal static readonly string[] ValidEconomyModes  = { "Standard", "Balanced", "Localized", "Hardcore", "Custom" };
         private static readonly string[] ValidPersonalModes = { "Remote", "ColonyOnly", "CaravanOnly", "TreasurySiteRequired", "Disabled" };
         private static readonly string[] ValidGuildModes    = { "Remote", "GuildHallRequired", "CaravanNearGuildHall", "Disabled" };
-
-        private static string NormalizeMode(string v, string fallback, string[] valid)
-        {
-            if (string.IsNullOrWhiteSpace(v)) return fallback;
-            foreach (string k in valid)
-                if (string.Equals(k, v.Trim(), StringComparison.OrdinalIgnoreCase)) return k;
-            return fallback;
-        }
 
         // Disabled is a kill switch, not a tuning knob, so no preset may re-enable a treasury turned off.
         public EconomyPolicy ResolvePolicy()
@@ -326,7 +310,7 @@ namespace KMHServerAddon.Features.Economy
         // Custom returns the granular fields verbatim; every other mode ignores them entirely.
         private EconomyPolicy ResolveModePolicy()
         {
-            string m = NormalizeMode(EconomyMode, "Balanced", ValidEconomyModes).ToLowerInvariant();
+            string m = KmhVocabulary.Canonical(EconomyMode, ValidEconomyModes, "Balanced").ToLowerInvariant();
             switch (m)
             {
                 case "balanced":

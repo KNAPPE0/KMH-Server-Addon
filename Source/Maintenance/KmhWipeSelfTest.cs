@@ -15,11 +15,12 @@ namespace KMHServerAddon.Maintenance
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
+            // A throw mid-wipe must not leave a reset open, which would pause the economy for every suite after this one.
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, () =>
             {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+                try { return probe(); }
+                finally { KmhEconomyReset.ResetForTest(); }
+            });
 
             Check("Wipe: a pending transaction cannot refund value the wipe destroyed", () =>
             {
@@ -34,7 +35,7 @@ namespace KMHServerAddon.Maintenance
                 if (!TreasuryStore.WithdrawItemForTxn(who, "Steel", 12, open.TakeMarker, "selftest take")) return (false, "take");
 
                 if (!KmhEconomyReset.Begin(who, "", KmhResetScope.Player, out string why)) return (false, "begin: " + why);
-                KmhEconomyReset.Run(who, "");
+                KmhEconomyReset.Run(who);
 
                 // Boot recovery after a wipe must not treat the old row as owed - the goods were destroyed on purpose.
                 KmhTransactionRepository.Compensate(open);
@@ -57,7 +58,7 @@ namespace KMHServerAddon.Maintenance
                 {
                     PlantPending(who, quest);
                     if (!KmhEconomyReset.Begin(who, "", KmhResetScope.Player, out string why)) return (false, "begin: " + why);
-                    KmhEconomyReset.Run(who, "");
+                    KmhEconomyReset.Run(who);
                     RecoverPending();
                     long silver = TreasuryStore.GetPersonalSilver(who);
                     int steel = ItemCount(who, "Steel");
@@ -113,10 +114,12 @@ namespace KMHServerAddon.Maintenance
                         var (id, why) = Features.Auctions.AuctionStore.Post(seller, "Steel", "", 0, 4, 10, 1, 0, 2, "public");
                         if (id == 0) return (false, "post: " + why);
                         if (!Features.Auctions.AuctionStore.Bid(bidder, id, 40).Ok) return (false, "bid");
-                        Features.Auctions.AuctionStore.AtPurgePhaseForTest = p => { if (p == phase) throw new OperationCanceledException("selftest: process died at " + p); };
+                        var cut = new Diagnostics.KmhSelfTestResult.CrashPoint(phase);
+                        Features.Auctions.AuctionStore.AtPurgePhaseForTest = cut.At;
                         try { Features.Auctions.AuctionStore.PurgeUser(seller); }
                         catch (OperationCanceledException) { }
                         finally { Features.Auctions.AuctionStore.AtPurgePhaseForTest = null; }
+                        if (!cut.Fired) return (false, $"the purge never reached '{phase}' - this crash test crashed nothing");
                         // The restart: the auctions come back as last written, the purge resumes, then boot settles refunds.
                         Features.Auctions.AuctionStore.LoadFromDisk();
                         Features.Auctions.AuctionStore.PurgeUser(seller);
@@ -154,7 +157,7 @@ namespace KMHServerAddon.Maintenance
                     bool owedBefore = Features.Delivery.DeliveryStore.OwedFor(who).Count == 1;
 
                     if (!KmhEconomyReset.Begin(who, "", KmhResetScope.Player, out string why)) return (false, "begin: " + why);
-                    KmhEconomyReset.Run(who, "");
+                    KmhEconomyReset.Run(who);
 
                     bool owedAfter = Features.Delivery.DeliveryStore.OwedFor(who).Count == 0;
                     TreasuryStore.PurgeOwnerForTest(who);
@@ -185,7 +188,7 @@ namespace KMHServerAddon.Maintenance
                     SubProtocol.KmhRouter.OutboundForTest = (cl, kind, data) => { if (cl == c) sent++; };
                     Features.Delivery.DeliveryHandler.ReplayOwed(c);
                     int sentMidReset = sent;
-                    KmhEconomyReset.Run(who, "");
+                    KmhEconomyReset.Run(who);
                     bool purged = Features.Delivery.DeliveryStore.OwedFor(who).Count == 0;
                     bool ok = sentMidReset == 0 && purged;
                     return (ok, $"sentWhileResetting={sentMidReset} (want 0) purgedByTheReset={purged}");
@@ -215,7 +218,7 @@ namespace KMHServerAddon.Maintenance
                 bool inboxSeeded = Features.Mail.MailStore.CountFor(who) == 1;
 
                 if (!KmhEconomyReset.Begin(who, "", KmhResetScope.Player, out string why)) return (false, "begin: " + why);
-                KmhEconomyReset.Run(who, "");
+                KmhEconomyReset.Run(who);
 
                 bool inboxGone = Features.Mail.MailStore.CountFor(who) == 0;
                 // The silver was never the wiped player's, so destroying it would take a third party's value.
@@ -238,7 +241,7 @@ namespace KMHServerAddon.Maintenance
                 if (!KmhEconomyReset.Begin(who, "", KmhResetScope.Player, out string why)) return (false, "begin: " + why);
 
                 using (JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.EconomyResetFile ? "injected: disk full" : null))
-                    KmhEconomyReset.Run(who, "");
+                    KmhEconomyReset.Run(who);
                 bool stillOpen = KmhEconomyReset.InProgress;
                 bool barred = !KmhAdmission.AllowsValueMutation(KmhIngress.ClientApi, out _);
 
@@ -271,11 +274,11 @@ namespace KMHServerAddon.Maintenance
                 Features.PlayerStats.PlayerStatsStore.EnsurePlayer(full);
 
                 if (!KmhEconomyReset.Begin(eco, "", KmhResetScope.Economy, out string w1)) return (false, "begin eco: " + w1);
-                KmhEconomyReset.Run(eco, "");
+                KmhEconomyReset.Run(eco);
                 bool ecoKeptStats = Features.PlayerStats.PlayerStatsStore.HasPlayer(eco);
 
                 if (!KmhEconomyReset.Begin(full, "", KmhResetScope.Player, out string w2)) return (false, "begin full: " + w2);
-                KmhEconomyReset.Run(full, "");
+                KmhEconomyReset.Run(full);
                 bool fullLostStats = !Features.PlayerStats.PlayerStatsStore.HasPlayer(full);
 
                 Features.PlayerStats.PlayerStatsStore.RemoveUser(eco);
@@ -320,7 +323,7 @@ namespace KMHServerAddon.Maintenance
                         || !Features.Guilds.GuildStore.AddMember(officer, guild, Features.Guilds.Dto.GuildMemberDto.RankOfficer))
                         return (false, "members");
                     if (!KmhEconomyReset.Begin(owner, "", KmhResetScope.Player, out why)) return (false, "begin: " + why);
-                    KmhEconomyReset.Run(owner, "");
+                    KmhEconomyReset.Run(owner);
                     bool finished = !KmhEconomyReset.InProgress;
                     bool gone = string.IsNullOrEmpty(Features.Guilds.GuildStore.CurrentGuildOf(owner));
                     string heir = Features.Guilds.GuildStore.RankOf(officer);
@@ -364,14 +367,6 @@ namespace KMHServerAddon.Maintenance
             Features.Marketplace.MarketplaceStore.DropPendingReservesFor(who);
         }
 
-        private static int ItemCount(string who, string def)
-        {
-            var s = TreasuryStore.GetSnapshotFor(who);
-            if (s?.Items == null) return 0;
-            int n = 0;
-            foreach (KeyValuePair<string, int> kv in s.Items)
-                if (Util.ItemKey.Matches(kv.Key, def, "", 0)) n += kv.Value;
-            return n;
-        }
+        private static int ItemCount(string who, string def) => TreasuryStore.UnitsOfForTest(who, def);
     }
 }

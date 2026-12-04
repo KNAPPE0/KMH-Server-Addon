@@ -18,22 +18,10 @@ namespace KMHServerAddon.Maintenance
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             long Silver(string u) => TreasuryStore.GetPersonalSilver(u);
-            int Items(string u)
-            {
-                int n = 0;
-                var snap = TreasuryStore.GetSnapshotFor(u);
-                if (snap?.Items != null)
-                    foreach (KeyValuePair<string, int> kv in snap.Items)
-                        if (Util.ItemKey.Matches(kv.Key, Steel, "", 0)) n += kv.Value;
-                return n;
-            }
+            int Items(string u) => TreasuryStore.UnitsOfForTest(u, Steel);
             void Cleanup(params string[] users) { foreach (string u in users) TreasuryStore.PurgeOwnerForTest(u); }
 
             // Far enough ahead that everything seeded below has ended.
@@ -131,19 +119,24 @@ namespace KMHServerAddon.Maintenance
             {
                 string who = User("d");
                 if (!TreasuryStore.DepositSilver(who, 1000, "seed")) return (false, "seed");
+                // A deposit opened 40 days ago and never confirmed: the one shape the sweep reverts.
+                var stale = new Features.Treasury.Dto.PendingDeposit { TxnId = "selftest-stale-" + who, Kind = Features.Treasury.Dto.PendingDeposit.KindSilver, Silver = 50 };
+                if (!TreasuryStore.BeginPendingDeposit(who, stale)) return (false, "begin");
+                stale.CreatedUtcTicks = DateTime.UtcNow.AddDays(-40).Ticks;
                 long before = Silver(who);
 
-                // Three passes over the same state: the first may revert, the rest must find nothing.
-                ExpirySweeper.TickForTest(Later());
-                long afterOne = Silver(who);
-                ExpirySweeper.TickForTest(Later());
-                ExpirySweeper.TickForTest(Later());
-                long afterThree = Silver(who);
+                // Three passes over this player only (everyone else counts as online, so nothing of theirs is touched).
+                int minutes = TreasuryStore.StalePendingMinutes();
+                Func<string, bool> othersOnline = u => !string.Equals(u, who, StringComparison.OrdinalIgnoreCase);
+                int first = TreasuryStore.SweepStalePendingDeposits(minutes, othersOnline);
+                int again = TreasuryStore.SweepStalePendingDeposits(minutes, othersOnline) + TreasuryStore.SweepStalePendingDeposits(minutes, othersOnline);
+                bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.Maintenance.ExpirySweeper", "RevertStalePendingDeposits").Contains("SweepStalePendingDeposits");
+                long after = Silver(who);
+                int left = TreasuryStore.UnconfirmedDepositCount(who);
 
                 Cleanup(who);
-                bool ok = afterThree == afterOne && afterOne == before;
-                return (ok, ok ? "three passes, no movement on a vault with nothing pending"
-                              : $"before={before}, afterOne={afterOne}, afterThree={afterThree}");
+                bool ok = first == 1 && again == 0 && left == 0 && after == before && wired;
+                return (ok, $"reverted first={first} later={again}, still pending={left}, silver {before}->{after}, sweep wired={wired}");
             });
 
             Check("Jobs: the whole sweep is idempotent over a fleet with nothing due", () =>
@@ -187,6 +180,27 @@ namespace KMHServerAddon.Maintenance
                 finally { TreasuryStore.ForgetOwedFeesForTest(marker); Cleanup(who); }
             });
 
+            Check("Jobs: an owed house fee whose save fails stays owed and is credited once writes recover", () =>
+            {
+                string who = User("hg");
+                string marker = TreasuryStore.FeeMarkerFor(TreasuryStore.PersonalKeyFor(who), "owe-fail");
+                try
+                {
+                    ExpirySweeper.TickForTest(Later());
+                    long pool0 = MarketplaceStore.HousePoolBalance();
+                    bool owed;
+                    using (Persistence.JsonFileStore.FailWritesForTest(p => Persistence.KmhDataPaths.IsTreasuryStorePath(p) ? "selftest" : null))
+                        owed = TreasuryStore.OweHouseFee(marker, 7, who, "selftest owed fee");
+                    int held = TreasuryStore.OwedFeeCountForTest(marker);
+                    ExpirySweeper.TickForTest(Later());
+                    ExpirySweeper.TickForTest(Later());
+                    long credited = MarketplaceStore.HousePoolBalance() - pool0;
+                    bool ok = !owed && held == 1 && credited == 7 && TreasuryStore.OwedFeeCountForTest(marker) == 0;
+                    return (ok, $"reported={owed} held={held} credited=+{credited} left={TreasuryStore.OwedFeeCountForTest(marker)}");
+                }
+                finally { TreasuryStore.ForgetOwedFeesForTest(marker); Cleanup(who); }
+            });
+
             Check("Jobs: mail expiry run twice returns the attachment once", () =>
             {
                 string from = User("ma"), to = User("mb");
@@ -212,32 +226,57 @@ namespace KMHServerAddon.Maintenance
 
             Check("Jobs: the site reward cycle run twice pays one cycle", () =>
             {
-                // Two passes in one instant are what a crash-and-retry produces; the second must find no cycle due.
-                var first = Features.Sites.SiteStore.RunRewardCycle();
-                var second = Features.Sites.SiteStore.RunRewardCycle();
-                bool ok = second.Count == 0;
-                return (ok, ok ? $"first pass paid {first.Count} owner(s), the immediate second paid none"
-                              : $"the second pass paid {second.Count} owner(s) with no cycle elapsed");
+                // A site that is due, so the first pass has something to pay; the second, in the same instant, must not.
+                string owner = User("s"), worker = User("w");
+                int tile = 880_000 + new Random().Next(10_000);
+                Features.Sites.SiteStore.InsertSiteForTest(tile, owner, 4);
+                try
+                {
+                    Features.Sites.Dto.SiteEntry s = Features.Sites.SiteStore.SiteForTest(tile);
+                    s.ItemDefName = "Silver";
+                    s.BaseAmountPerCycle = 100;
+                    s.LastRewardUtcTicks = DateTime.UtcNow.Ticks - TimeSpan.FromHours(3).Ticks;
+                    s.OwnerRewardDestination = Features.Sites.Dto.SiteEntry.DestTreasury;
+                    string key = Features.Sites.SiteWorkerKey.For(worker, 4242);
+                    s.Workers.Add(key);
+                    s.WorkerProgress[key] = new Features.Sites.Dto.WorkerProgressDto { PawnLoadId = 4242, Username = worker, Destination = Features.Sites.Dto.SiteEntry.DestTreasury };
+                    var first = Features.Sites.SiteStore.RunRewardCycle();
+                    long paid = Silver(owner);
+                    var second = Features.Sites.SiteStore.RunRewardCycle();
+                    bool ok = first.Count >= 1 && paid > 0 && second.Count == 0 && Silver(owner) == paid;
+                    return (ok, $"first pass paid {first.Count} owner(s) ({paid} to the seeded one), the immediate second paid {second.Count}");
+                }
+                finally { Features.Sites.SiteStore.RemoveSiteForTest(tile); Features.Sites.SiteStore.SaveToDisk(); Cleanup(owner, worker); }
             });
 
             Check("Jobs: the world engine run twice returns an expired quest's reserve once", () =>
             {
+                // A real reserve: with none, "returned once" holds for nothing returned at all.
+                const long Reserve = 100;
+                long pool0 = MarketplaceStore.HousePoolBalance();
                 Features.World.Dto.ServerQuestDto q = Features.World.WorldStore.CreateQuest(
                     Features.World.Dto.ServerQuestDto.KindCooperative,
                     Features.World.Dto.ServerQuestDto.ObjDeliver,
-                    Steel, "selftest expiring", "probe", 100, 0, 60, reservedFromPool: 0);
+                    Steel, "selftest expiring", "probe", 100, Reserve, 60, reservedFromPool: Reserve);
                 if (q == null) return (false, "could not seed a world quest");
-                q.EndsUtcTicks = DateTime.UtcNow.Ticks - TimeSpan.FromMinutes(1).Ticks;
+                try
+                {
+                    q.EndsUtcTicks = DateTime.UtcNow.Ticks - TimeSpan.FromMinutes(1).Ticks;
+                    Features.World.WorldEngine.TickForTest();
+                    long pool1 = MarketplaceStore.HousePoolBalance();
+                    Features.World.WorldEngine.TickForTest();
+                    long pool2 = MarketplaceStore.HousePoolBalance();
 
-                long pool0 = MarketplaceStore.HousePoolBalance();
-                Features.World.WorldEngine.TickForTest();
-                long pool1 = MarketplaceStore.HousePoolBalance();
-                Features.World.WorldEngine.TickForTest();
-                long pool2 = MarketplaceStore.HousePoolBalance();
-
-                bool ok = pool2 == pool1 && q.State == Features.World.Dto.ServerQuestDto.StateExpired;
-                return (ok, ok ? $"expired once, house pool {pool0} -> {pool1} and held"
-                              : $"house pool {pool0} -> {pool1} -> {pool2}, state '{q.State}'");
+                    bool ok = pool1 == pool0 + Reserve && pool2 == pool1 && q.State == Features.World.Dto.ServerQuestDto.StateExpired;
+                    return (ok, ok ? $"expired once, house pool {pool0} -> {pool1} and held"
+                                  : $"house pool {pool0} -> {pool1} -> {pool2}, state '{q.State}'");
+                }
+                finally
+                {
+                    Features.World.WorldStore.CancelQuest(q.Id, out _);
+                    long minted = MarketplaceStore.HousePoolBalance() - pool0;
+                    if (minted > 0) MarketplaceStore.TryDebitHousePool(minted, "selftest reserve back");
+                }
             });
 
             Check("Jobs: the frontier director run twice opens one operation", () =>
@@ -261,8 +300,8 @@ namespace KMHServerAddon.Maintenance
                 {
                     if (!TreasuryStore.DepositSilver(u, 500, "selftest seed")) return (false, "seed");
                     if (!Features.Economy.KmhEconomyReset.Begin(u, "selftest-save", out string why)) return (false, "begin: " + why);
-                    using (Persistence.JsonFileStore.FailWritesForTest(p => p == Persistence.KmhDataPaths.TreasuryFile ? "selftest" : null))
-                        Features.Economy.KmhEconomyReset.Run(u, "selftest-save");
+                    using (Persistence.JsonFileStore.FailWritesForTest(p => Persistence.KmhDataPaths.IsTreasuryStorePath(p) ? "selftest" : null))
+                        Features.Economy.KmhEconomyReset.Run(u);
                     long genBefore = Features.Economy.KmhEconomyReset.GenerationOf(u);
                     bool first = Features.Economy.KmhEconomyReset.ResumeStalled();
                     long genAfterFirst = Features.Economy.KmhEconomyReset.GenerationOf(u);
@@ -273,6 +312,34 @@ namespace KMHServerAddon.Maintenance
                     return (ok, $"first={first} second={second} gen {genBefore}->{genAfterFirst}->{genAfterSecond} silver={Silver(u)}");
                 }
                 finally { Cleanup(u); }
+            });
+
+            Check("Seasons: a roll whose archive could not be written is written on the retry, never rolled twice", () =>
+            {
+                string file = Persistence.KmhDataPaths.SeasonsFile;
+                Features.Seasons.SeasonStore.SaveToDisk();
+                byte[] keep = System.IO.File.Exists(file) ? System.IO.File.ReadAllBytes(file) : null;
+                try
+                {
+                    int s0 = Features.Seasons.SeasonStore.CurrentSeason, p0 = Features.Seasons.SeasonStore.PastCountForTest;
+                    bool firstSaved;
+                    using (Persistence.JsonFileStore.FailWritesForTest(p => p == file ? "selftest: disk full" : null))
+                        Features.Seasons.SeasonStore.RollSeasonOnce(s0, out firstSaved);
+                    Features.Seasons.SeasonStore.RollSeasonOnce(s0, out bool retrySaved);
+                    int seasons = Features.Seasons.SeasonStore.CurrentSeason - s0;
+                    int archived = Features.Seasons.SeasonStore.PastCountForTest - p0;
+                    Features.Seasons.SeasonStore.LoadFromDisk();
+                    bool onDisk = Features.Seasons.SeasonStore.CurrentSeason == s0 + 1;
+                    bool gated = KmhIlReader.CallsMadeBy("KMHServerAddon.Maintenance.KmhSeasonReset", "Wipe").Contains("RollSeasonOnce");
+                    bool ok = !firstSaved && retrySaved && seasons == 1 && (archived == 1 || p0 >= 50) && onDisk && gated;
+                    return (ok, $"firstSaved={firstSaved} retrySaved={retrySaved} seasonsAdvanced={seasons} archived={archived} onDisk={onDisk} gated={gated}");
+                }
+                finally
+                {
+                    Persistence.JsonFileStore.ClearFailureStateForTest();
+                    if (keep != null) System.IO.File.WriteAllBytes(file, keep);
+                    Features.Seasons.SeasonStore.LoadFromDisk();
+                }
             });
 
             Check("Jobs: the season reset retry run twice finishes a stalled wipe once", () =>

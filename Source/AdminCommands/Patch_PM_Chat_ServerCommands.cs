@@ -10,8 +10,11 @@ namespace KMHServerAddon.AdminCommands
         private const string CommandPrefix = "/kmh server";
 
         [HarmonyPrefix]
-        private static bool Prefix(ServerClient client, byte[] bytes)
+        internal static bool Prefix(ServerClient client, byte[] bytes)
         {
+            // RWT attaches the account before it refuses a login, so a refused session still reads as admin.
+            if (Features.Enforcement.EnforcementAdmission.WasRefused(client)) return false;
+
             PKT_Chat pkt;
             try { pkt = Serializer.ConvertBytesToObject<PKT_Chat>(bytes); }
             catch { return true; }

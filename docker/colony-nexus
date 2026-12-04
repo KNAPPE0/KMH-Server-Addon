@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# Container entrypoint: install or update the server in the data volume with the setup wizard, then run it with a
+# console FIFO, the layout the Linux systemd unit from setup uses.
+set -euo pipefail
+# Without it a fail() inside $(...) only ends the subshell and setup would run on a half-written answers file.
+shopt -s inherit_errexit
+
+DATA="${KMH_DATA_DIR:-/data}"
+APP=/opt/colony-nexus
+RUN_DIR="${KMH_RUN_DIR:-/tmp/colony-nexus}"
+CONSOLE="$RUN_DIR/console"
+MARK="$DATA/.colony-nexus-image"
+
+say()  { printf '[colony-nexus] %s\n' "$*"; }
+fail() { printf '[colony-nexus] %s\n' "$*" >&2; exit 1; }
+flag() { case "${1,,}" in 1|true|yes|on) echo true ;; 0|false|no|off|"") echo false ;; *) fail "$2 must be true or false (it is '$1')." ;; esac; }
+number() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge "$3" ] && [ "$1" -le "$4" ] || fail "$2 must be a whole number from $3 to $4 (it is '$1')."; echo "$1"; }
+image_version() { cat "$APP/VERSION"; }
+package() { ls "$APP"/KMH-ColonyNexus-ServerAddon-v*-linux-x64-selfcontained.zip 2>/dev/null | head -n1; }
+# The setup wizard's own test for an existing server, plus a copied-in addon.
+has_server() {
+    local n
+    for n in KMHServerAddon KMHServerAddon.exe RTServer KMH-Data/Config Configs/ServerConfig.json; do
+        [ -e "$DATA/$n" ] && return 0
+    done
+    return 1
+}
+
+new_setup_unfinished() {
+    jq -e '(.mode == "install" or .mode == "new") and ((.state // "") | startswith("done") | not)' \
+        "$DATA/.colony-nexus-setup.json" >/dev/null 2>&1
+}
+
+# Docker secrets: KMH_SERVER_PASSWORD_FILE and KMH_DISCORD_BOT_TOKEN_FILE name a file holding the value.
+read_secret() {
+    local var="$1" file_var="${1}_FILE"
+    if [ -n "${!file_var:-}" ]; then
+        [ -r "${!file_var}" ] || fail "$file_var names ${!file_var}, which cannot be read."
+        export "$var=$(cat "${!file_var}")"
+    fi
+}
+
+check_environment() {
+    [ "$(uname -m)" = x86_64 ] || fail "This image runs on 64-bit Intel/AMD (x86-64) only."
+    [ -n "$(package)" ] || fail "The Colony Nexus package is missing from this image."
+    mkdir -p "$RUN_DIR" && chmod 700 "$RUN_DIR"
+    # Harmony writes a native helper into the temp folder and loads it; on a noexec mount it cannot patch the server.
+    if [[ ",$(findmnt -no OPTIONS --target "${TMPDIR:-/tmp}" 2>/dev/null || true)," == *,noexec,* ]]; then
+        fail "${TMPDIR:-/tmp} is mounted noexec, but the server loads a helper it writes there. Mount it with exec (compose.yaml uses /tmp:exec,mode=1777,size=256m) or set TMPDIR to a folder that allows it."
+    fi
+    if ! ( : > "$DATA/.write-test" ) 2>/dev/null; then
+        fail "$DATA is not writable by user $(id -u):$(id -g). Give the folder to that user (for a bind mount: sudo chown -R $(id -u):$(id -g) <host folder>) or start the container with --user set to the folder's owner."
+    fi
+    rm -f "$DATA/.write-test"
+}
+
+# The wizard's answers, written to a private file and removed after the run. Secrets come from the environment.
+new_answers() {
+    local f; f="$(mktemp "$RUN_DIR/answers.XXXXXX")"
+    chmod 600 "$f"
+    local players game api public telemetry allmods identity discord
+    players="$(number "${KMH_MAX_PLAYERS:-20}" KMH_MAX_PLAYERS 1 500)"
+    game="$(number "${KMH_GAME_PORT:-25555}" KMH_GAME_PORT 1024 65535)"
+    api="$(number "${KMH_API_PORT:-5099}" KMH_API_PORT 1024 65535)"
+    [ "$game" != "$api" ] || fail "KMH_GAME_PORT and KMH_API_PORT must differ."
+    public="$(flag "${KMH_PUBLIC_LISTING:-false}" KMH_PUBLIC_LISTING)"
+    telemetry="$(flag "${KMH_RWT_TELEMETRY:-false}" KMH_RWT_TELEMETRY)"
+    allmods="$(flag "${KMH_ALLOW_ALL_MODS:-true}" KMH_ALLOW_ALL_MODS)"
+    identity="$(flag "${KMH_GLOBAL_IDENTITY:-false}" KMH_GLOBAL_IDENTITY)"
+    discord="$(flag "${KMH_DISCORD:-false}" KMH_DISCORD)"
+    case "${KMH_RIMWORLD:-1.7}" in 1.6|1.7) ;; *) fail "KMH_RIMWORLD must be 1.6 or 1.7." ;; esac
+    jq -n \
+        --arg rimworld "${KMH_RIMWORLD:-1.7}" --arg rwt "${KMH_RWT_VERSION:-}" \
+        --arg name "${KMH_SERVER_NAME:-Colony Nexus Server}" --arg desc "${KMH_SERVER_DESCRIPTION:-}" \
+        --arg owner "${KMH_OWNER:-}" --arg economy "${KMH_ECONOMY:-Balanced}" \
+        --arg guild "${KMH_DISCORD_GUILD:-}" --arg chat "${KMH_DISCORD_CHAT_CHANNEL:-}" \
+        --arg news "${KMH_DISCORD_ANNOUNCEMENTS_CHANNEL:-}" --arg staff "${KMH_DISCORD_ADMIN_CHANNEL:-}" \
+        --argjson players "$players" --argjson game "$game" --argjson api "$api" \
+        --argjson public "$public" --argjson telemetry "$telemetry" --argjson allmods "$allmods" \
+        --argjson identity "$identity" --argjson discord "$discord" \
+        '{resume: true, rimworld: $rimworld, rwt_version: (if $rwt == "" then null else $rwt end),
+          server: {name: $name, description: $desc, public: $public, telemetry: $telemetry, max_players: $players,
+                   password: ($ENV.KMH_SERVER_PASSWORD // "" | if . == "" then null else . end),
+                   owner: $owner, allow_all_mods: $allmods, game_port: $game, api_port: $api, local_only: false},
+          features: {economy: $economy, global_identity: $identity, discord: $discord, discord_token: null,
+                     discord_guild: $guild, discord_chat_channel: $chat, discord_announcements_channel: $news,
+                     discord_admin_channel: $staff},
+          media: {install: false}, update: {confirm: true, downgrade: false}}' > "$f"
+    echo "$f"
+}
+
+update_answers() {
+    local f; f="$(mktemp "$RUN_DIR/answers.XXXXXX")"
+    chmod 600 "$f"
+    printf '%s\n' '{"resume": true, "update": {"confirm": true, "downgrade": false}}' > "$f"
+    echo "$f"
+}
+
+install_or_update() {
+    local pkg want have="" mode answers code auto
+    pkg="$(package)"
+    want="$(sha256sum "$pkg" | cut -d' ' -f1)"
+    [ -f "$MARK" ] && have="$(cat "$MARK")"
+    if [ -x "$DATA/KMHServerAddon" ] && [ "$have" = "$want" ]; then return 0; fi
+
+    if has_server && new_setup_unfinished; then
+        # Setup carries on with a new server when its journal says so; it needs this run's answers, not an update's.
+        mode=new; answers="$(new_answers)"
+        say "Finishing the setup of the new server in $DATA, which stopped before it was done."
+    elif has_server; then
+        auto="$(flag "${KMH_AUTO_UPDATE:-true}" KMH_AUTO_UPDATE)"
+        [ "$auto" = true ] \
+            || fail "This image is Colony Nexus $(image_version) but the server in $DATA was set up by another image or copied in. Set KMH_AUTO_UPDATE=true to update it (setup backs it up first), or run the image it was set up with."
+        mode=update; answers="$(update_answers)"
+        say "Updating the server in $DATA to Colony Nexus $(image_version). Setup backs it up first."
+    else
+        mode=new; answers="$(new_answers)"
+        say "Setting up a new Colony Nexus $(image_version) server in $DATA."
+        say "Public listing, telemetry and Colony Nexus Global stay off unless set in the environment."
+    fi
+    local rwt=()
+    if [ -n "${KMH_RWT_ZIP:-}" ]; then
+        [ -r "$KMH_RWT_ZIP" ] || fail "KMH_RWT_ZIP names $KMH_RWT_ZIP, which cannot be read."
+        rwt=(--rwt-zip "$KMH_RWT_ZIP")
+    fi
+    set +e
+    bash "$APP/colony-nexus-setup.sh" --dir "$DATA" --package "$pkg" --answers "$answers" ${rwt[@]+"${rwt[@]}"} --yes
+    code=$?
+    set -e
+    rm -f "$answers"
+    case "$code" in
+        0|3) printf '%s\n' "$want" > "$MARK" ;;
+        *) fail "Setup stopped ($mode, exit $code). Nothing in $DATA was deleted; $DATA/Logs has its log. Fix what it names and start the container again." ;;
+    esac
+}
+
+serve() {
+    # The console FIFO marks this run's server for console and health; one left by an earlier run would vouch for setup.
+    rm -f "$CONSOLE"
+    read_secret KMH_SERVER_PASSWORD
+    read_secret KMH_DISCORD_BOT_TOKEN
+    check_environment
+    install_or_update
+    unset KMH_SERVER_PASSWORD
+    mkfifo -m 600 "$CONSOLE"
+    cd "$DATA"
+    say "Starting Colony Nexus $(image_version). Console: docker exec <container> colony-nexus console kmh status"
+    exec 3<>"$CONSOLE"
+    exec "$DATA/KMHServerAddon" <&3
+}
+
+console() {
+    [ -p "$CONSOLE" ] || fail "No server is running in this container (no console at $CONSOLE)."
+    [ $# -gt 0 ] || fail "Usage: colony-nexus console <command>, for example: colony-nexus console kmh status"
+    local log start=0
+    # Command replies go through RimWorld Together's printer, which logs to Logs/System/<date>.txt.
+    log="$(ls -t "$DATA"/Logs/System/*.txt "$DATA"/Logs/*.txt 2>/dev/null | head -n1 || true)"
+    [ -n "$log" ] || log="$(ls -t "$DATA"/KMH-Data/Debug/KMH-*.log 2>/dev/null | head -n1 || true)"
+    [ -n "$log" ] && start="$(stat -c %s "$log")"
+    printf '%s\n' "$*" > "$CONSOLE"
+    sleep "${KMH_CONSOLE_WAIT:-2}"
+    if [ -n "$log" ]; then tail -c +"$((start + 1))" "$log"; fi
+    say "Sent. The full reply is also in: docker logs --since 1m <container>"
+}
+
+# Healthy once this run's server has written its status file (at boot, then every minute) within the last three
+# minutes. One older than the console FIFO came from setup's own first start or an earlier run.
+health() {
+    local status="$DATA/KMH-Data/status.json"
+    [ -p "$CONSOLE" ] && [ "$status" -nt "$CONSOLE" ] || exit 1
+    [ $(( $(date +%s) - $(stat -c %Y "$status") )) -lt 180 ]
+}
+
+wizard() {
+    [ -x "$DATA/KMHServerAddon" ] || fail "No server is set up in $DATA yet; start the container once first."
+    cd "$DATA"
+    exec "$DATA/KMHServerAddon" setup "$@"
+}
+
+rollback() {
+    [ -x "$DATA/KMHServerAddon" ] || fail "No server is set up in $DATA."
+    mkdir -p "$RUN_DIR" && chmod 700 "$RUN_DIR"
+    local data a code
+    data="$(flag "${KMH_ROLLBACK_DATA:-false}" KMH_ROLLBACK_DATA)"
+    a="$(mktemp "$RUN_DIR/answers.XXXXXX")"; chmod 600 "$a"
+    printf '{"rollback": {"confirm": true, "data": %s}}\n' "$data" > "$a"
+    cd "$DATA"
+    set +e; "$DATA/KMHServerAddon" setup rollback --answers "$a" --yes; code=$?; set -e
+    rm -f "$a"
+    [ "$code" -eq 0 ] || fail "Rollback stopped (exit $code); $DATA/Logs has its log."
+    rm -f "$MARK"
+    say "Rolled back. Now start the image tag the server ran before this update."
+}
+
+case "${1:-serve}" in
+    serve)    serve ;;
+    console)  shift; console "$@" ;;
+    health)   health ;;
+    setup)    shift; wizard "$@" ;;
+    rollback) rollback ;;
+    version)  image_version ;;
+    help|-h|--help)
+        echo "colony-nexus serve | console <command> | setup <check|backup|restore|configure|repair> [options] | rollback | health | version" ;;
+    *) exec "$@" ;;
+esac

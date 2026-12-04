@@ -34,8 +34,5 @@
     {
         public const string Open       = "open";
         public const string GuildOnly  = "guild_only";
-        public const string OwnerOnly  = "owner_only";
-        public const string Restricted = "restricted";
-        public const string Disabled   = "disabled";
     }
 }

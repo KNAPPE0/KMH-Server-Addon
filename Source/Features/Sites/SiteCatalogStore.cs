@@ -19,7 +19,6 @@ namespace KMHServerAddon.Features.Sites
         private static string _establishedBy = "";
         private static DateTime _establishedUtc;
         private static int _rejectedPushes;
-        private static bool _dirty;
 
         public static bool HasCatalog { get { lock (_lock) return _byDef.Count > 0; } }
         public static int  Count      { get { lock (_lock) return _byDef.Count; } }
@@ -34,6 +33,7 @@ namespace KMHServerAddon.Features.Sites
             public int    Total;
             public readonly HashSet<int> SeenChunks = new HashSet<int>();
             public readonly List<SiteOutputMetadata> Meta = new List<SiteOutputMetadata>();
+            public long   Chars;
             public DateTime StartedUtc = DateTime.UtcNow;
         }
 
@@ -43,7 +43,7 @@ namespace KMHServerAddon.Features.Sites
         // A client that disconnects mid-stream must not hold a slot forever, and its next connect re-pushes anyway.
         private static readonly TimeSpan PendingTtl = TimeSpan.FromMinutes(5);
 
-        public enum PushResult { Accumulating, Accepted, Refreshed, Rejected, Ignored }
+        public enum PushResult { Accumulating, Accepted, Rejected, Ignored }
 
         public static PushResult Accept(string username, string fingerprint, int chunkIndex, int chunkTotal,
                                         List<SiteOutputMetadata> meta, out string detail)
@@ -71,6 +71,11 @@ namespace KMHServerAddon.Features.Sites
                 if (!p.SeenChunks.Add(chunkIndex)) { detail = $"duplicate chunk {chunkIndex}"; return PushResult.Ignored; }
                 if (p.Meta.Count + meta.Count > MaxEntries)
                 { _pending.Remove(username); detail = $"over {MaxEntries} entries"; return PushResult.Ignored; }
+                p.Chars += CharsOf(meta);
+                if (p.Chars > MaxPendingChars)
+                { _pending.Remove(username); detail = $"over {MaxPendingChars} characters"; return PushResult.Ignored; }
+                if (PendingCharsLocked() > MaxPendingCharsTotal)
+                { _pending.Remove(username); detail = "too many catalogs arriving at once - it is sent again on the next join"; return PushResult.Ignored; }
                 p.Total = Math.Max(p.Total, chunkTotal);
                 p.Meta.AddRange(meta);
 
@@ -119,10 +124,10 @@ namespace KMHServerAddon.Features.Sites
             _contentHash   = hash;
             _establishedBy = username;
             _establishedUtc = DateTime.UtcNow;
-            _dirty = true;
 
+            // Every later catalog was refused or ignored above, so only the first one is ever adopted.
             detail = $"{_byDef.Count} def(s), fingerprint {_fingerprint}";
-            return first ? PushResult.Accepted : PushResult.Refreshed;
+            return PushResult.Accepted;
         }
 
         private static void ReplaceDefsLocked(List<SiteOutputMetadata> meta)
@@ -137,6 +142,36 @@ namespace KMHServerAddon.Features.Sites
 
         internal const int MaxChunks = 64;
         internal const int MaxEntries = 60_000;
+        // The entry cap bounds rows, not their strings; 60,000 real defs run to about 20M characters.
+        internal const long MaxPendingChars = 32L * 1024 * 1024;
+        // All pending pushes together, or a crowd joining at once holds gigabytes.
+        internal const long MaxPendingCharsTotal = 128L * 1024 * 1024;
+
+        private static long PendingCharsLocked()
+        {
+            long n = 0;
+            foreach (Pending p in _pending.Values) n += p.Chars;
+            return n;
+        }
+
+        internal static long PendingCharsForTest() { lock (_lock) return PendingCharsLocked(); }
+
+        private static long CharsOf(List<SiteOutputMetadata> meta)
+        {
+            long n = 0;
+            foreach (SiteOutputMetadata m in meta)
+                if (m != null)
+                    n += (m.DefName?.Length ?? 0) + (m.Label?.Length ?? 0) + (m.FoodType?.Length ?? 0)
+                       + CharsOf(m.Categories) + CharsOf(m.StuffCategories) + CharsOf(m.Tags);
+            return n;
+        }
+
+        private static long CharsOf(List<string> xs)
+        {
+            long n = 0;
+            if (xs != null) foreach (string x in xs) n += x?.Length ?? 0;
+            return n;
+        }
 
         // Only what a client pushes and the classifier reads; the label is display text and varies by language.
         internal static string ContentHash(IEnumerable<SiteOutputMetadata> meta)
@@ -149,8 +184,7 @@ namespace KMHServerAddon.Features.Sites
                                       Sorted(m.Tags), m.IsIngestible ? "1" : "0"));
             }
             lines.Sort(StringComparer.Ordinal);
-            using (var sha = System.Security.Cryptography.SHA256.Create())
-                return BitConverter.ToString(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(string.Join("\n", lines)))).Replace("-", "");
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(string.Join("\n", lines))));
         }
 
         private static string Sorted(List<string> xs)
@@ -241,12 +275,11 @@ namespace KMHServerAddon.Features.Sites
                 _contentHash    = _byDef.Count > 0 ? ContentHash(_byDef.Values) : "";
                 _establishedBy  = state.EstablishedBy ?? "";
                 _establishedUtc = state.EstablishedUtcTicks > 0 ? new DateTime(state.EstablishedUtcTicks, DateTimeKind.Utc) : DateTime.MinValue;
-                _dirty = false;
             }
             ServerLog.Diag($"Site catalog: loaded {Count} classified def(s) (fingerprint {Fingerprint}).");
         }
 
-        public static void SaveToDisk()
+        public static bool SaveToDisk()
         {
             PersistedState state;
             long seq;
@@ -259,15 +292,11 @@ namespace KMHServerAddon.Features.Sites
                     EstablishedUtcTicks = _establishedUtc == DateTime.MinValue ? 0 : _establishedUtc.Ticks,
                     Meta = KmhDeepCopy.OfList(_byDef.Values),
                 };
-                _dirty = false;
                 seq = JsonFileStore.NextSequence();
             }
-            // Still dirty after a failed write, so SaveIfDirty tries again instead of losing the adopted catalog.
-            if (!JsonFileStore.Save(KmhDataPaths.SiteCatalogFile, state, seq)) lock (_lock) _dirty = true;
+            // A refused write stays on JsonFileStore's unsaved list, and the sweeper's flush writes it again.
+            return JsonFileStore.Save(KmhDataPaths.SiteCatalogFile, state, seq);
         }
-
-        public static bool Dirty { get { lock (_lock) return _dirty; } }
-        public static void SaveIfDirty() { if (Dirty) SaveToDisk(); }
 
         // Admin-only and explicit: an automatic reset would hand the whole guard to whoever reconnects last.
         public static void Reset()
@@ -276,7 +305,7 @@ namespace KMHServerAddon.Features.Sites
             {
                 _byDef.Clear(); _pending.Clear();
                 _fingerprint = ""; _contentHash = ""; _establishedBy = ""; _establishedUtc = DateTime.MinValue;
-                _rejectedPushes = 0; _dirty = true;
+                _rejectedPushes = 0;
             }
             ServerLog.Warn("Site catalog: reset - the next client push will establish a new catalog.");
         }

@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>9</LangVersion>
+    <AssemblyName>Colony-Nexus-Server-Setup</AssemblyName>
+    <RootNamespace>ColonyNexusSetup</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>setup.ico</ApplicationIcon>
+    <Nullable>disable</Nullable>
+    <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <Version>1.4.0</Version>
+    <Product>Colony Nexus Server Setup</Product>
+    <Company>World Splice Studios</Company>
+    <Copyright>Developed by KNAPPE0 &amp; Esa — World Splice Studios</Copyright>
+    <!-- Pinned at release time by New-SetupInstaller.ps1; a build without them asks for a package and its checksum. -->
+    <CnVersion Condition="'$(CnVersion)' == ''">1.4.0</CnVersion>
+    <CnPackageUrl Condition="'$(CnPackageUrl)' == ''"></CnPackageUrl>
+    <CnPackageSha256 Condition="'$(CnPackageSha256)' == ''"></CnPackageSha256>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="CnVersion" Value="$(CnVersion)" />
+    <AssemblyMetadata Include="CnPackageUrl" Value="$(CnPackageUrl)" />
+    <AssemblyMetadata Include="CnPackageSha256" Value="$(CnPackageSha256)" />
+    <!-- The RimWorld Together releases the wizard accepts, read from the wizard's own source. -->
+    <EmbeddedResource Include="..\Source\Setup\SetupRwt.cs" LogicalName="SetupRwt.cs" Visible="false" />
+    <!-- The documents the window opens, from the same files the release publishes. -->
+    <EmbeddedResource Include="..\PRIVACY.md" LogicalName="PRIVACY.md" Visible="false" />
+    <EmbeddedResource Include="..\SECURITY.md" LogicalName="SECURITY.md" Visible="false" />
+    <EmbeddedResource Include="..\LICENSE" LogicalName="LICENSE.txt" Visible="false" />
+    <EmbeddedResource Include="..\THIRD-PARTY-NOTICES.txt" LogicalName="THIRD-PARTY-NOTICES.txt" Visible="false" />
+    <EmbeddedResource Include="HELP.md" LogicalName="HELP.md" Visible="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+    <Reference Include="System.ServiceProcess" />
+  </ItemGroup>
+
+</Project>

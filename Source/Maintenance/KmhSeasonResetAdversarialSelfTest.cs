@@ -14,11 +14,7 @@ namespace KMHServerAddon.Maintenance
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             Check("Season reset: a row opened before a server-wide wipe is stale afterwards", () =>
             {
@@ -96,7 +92,7 @@ namespace KMHServerAddon.Maintenance
                 if (!KmhEconomyReset.Begin(a, "save-a", out string whyA)) return (false, "first begin: " + whyA);
                 bool refused = !KmhEconomyReset.Begin(b, "save-b", out string whyB);
                 bool sameRefused = !KmhEconomyReset.Begin(a, "save-a", out _);
-                KmhEconomyReset.Run(a, "save-a");
+                KmhEconomyReset.Run(a);
                 Features.Economy.EconomyResetStore.Forget(a);
                 Features.Economy.EconomyResetStore.Forget(b);
                 KmhEconomyReset.ResetForTest();
@@ -164,7 +160,7 @@ namespace KMHServerAddon.Maintenance
                 try
                 {
                     if (!KmhEconomyReset.Begin(who, "", KmhResetScope.Player, out string why)) return (false, "begin: " + why);
-                    KmhEconomyReset.Run(who, "");
+                    KmhEconomyReset.Run(who);
                     KmhTransaction pre = KmhTransaction.Create(who, "personal_treasury", KmhTxType.Listing, "pre-wipe");
                     KmhEconomyReset.BumpDataGeneration("selftest season wipe");
                     bool stale = KmhTransactionRepository.IsStale(pre);

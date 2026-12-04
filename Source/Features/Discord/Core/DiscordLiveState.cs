@@ -45,14 +45,7 @@ namespace KMHServerAddon.Features.Discord
 
         public static DiscordLiveState LoadOrDefault()
         {
-            if (JsonFileStore.TryLoad(FilePath, out DiscordLiveState s) && s != null)
-            {
-                s.Status ??= new DiscordLiveSlot { Key = "status" };
-                s.Market ??= new DiscordLiveSlot { Key = "market" };
-                s.Logs ??= new List<DiscordActivityLogState>();
-                return s;
-            }
-            return new DiscordLiveState();
+            return JsonFileStore.TryLoad(FilePath, out DiscordLiveState s) && s != null ? KmhLoadRepair.Defaults(s) : new DiscordLiveState();
         }
 
         public void Save()

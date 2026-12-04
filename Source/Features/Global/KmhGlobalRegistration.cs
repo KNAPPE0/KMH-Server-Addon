@@ -197,6 +197,7 @@ namespace KMHServerAddon.Features.Global
             // Global spent it on success, so holding it any longer only widens the window it can leak in.
             _grant = "";
 
+            cfg = GlobalConfig.Current;
             cfg.RegisteredServerId = KmhServerIdentity.Id;
             cfg.SigningGeneration  = (int?)reg.Body?["signing_generation"] ?? cfg.SigningGeneration;
             cfg.BackendIdentity    = true;
@@ -222,12 +223,21 @@ namespace KMHServerAddon.Features.Global
             return new Outcome { Ok = true, Detail = "registered" };
         }
 
+        // Global did not answer, or asked to be asked later: nothing about the link code or the grant has changed.
+        internal static bool Transient(GlobalCallResult r)
+            => r == null || r.Unreachable || r.Status == 0 || r.Status == 408 || r.Status == 429 || r.Status >= 500;
+
+        // Only a definite refusal ends setup. An outage leaves the stage where it was, so the completer keeps waiting
+        // on the same code and a held grant can still register, instead of making the owner approve again.
         private static Outcome Failed(GlobalSetupState state, GlobalCallResult r, string what)
         {
-            state.Fail(r.ErrorCode, r.CorrelationId);
-            ServerLog.Warn($"Global: {what} ({(string.IsNullOrEmpty(r.ErrorCode) ? "unreachable" : r.ErrorCode)}"
-                         + $"{(string.IsNullOrEmpty(r.CorrelationId) ? "" : ", ref " + r.CorrelationId)}).");
-            return new Outcome { Ok = false, ErrorCode = r.ErrorCode, CorrelationId = r.CorrelationId, Detail = what };
+            bool transient = Transient(r);
+            if (!transient) state.Fail(r.ErrorCode, r.CorrelationId);
+            string line = $"Global: {what} ({(string.IsNullOrEmpty(r?.ErrorCode) ? "unreachable" : r.ErrorCode)}"
+                        + $"{(string.IsNullOrEmpty(r?.CorrelationId) ? "" : ", ref " + r.CorrelationId)})";
+            if (transient) ServerLog.Verbose(line + " - still waiting.");
+            else ServerLog.Warn(line + ".");
+            return new Outcome { Ok = false, ErrorCode = r?.ErrorCode, CorrelationId = r?.CorrelationId, Detail = what };
         }
     }
 }

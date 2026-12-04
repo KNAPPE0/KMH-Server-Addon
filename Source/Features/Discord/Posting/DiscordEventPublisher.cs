@@ -48,7 +48,7 @@ namespace KMHServerAddon.Features.Discord
                 DiscordConfig cfg = DiscordBridge.Config;
                 if (!MarketEventsOn(cfg)) return;
                 // A guild-only listing must not leak into a channel the whole server can read.
-                if (!string.Equals(e.Visibility, "public", StringComparison.OrdinalIgnoreCase)) return;
+                if (!Announces(e.Visibility)) return;
                 DiscordActivityLog.Add(cfg.MarketplaceChannelId, DiscordActivityLog.Listed(DateTime.UtcNow, e.SellerUsername, e.Qty,
                                        ItemLabelCache.LabelFor(e.ItemDefName), e.UnitPriceSilver));
             }
@@ -61,6 +61,7 @@ namespace KMHServerAddon.Features.Discord
             {
                 DiscordConfig cfg = DiscordBridge.Config;
                 if (!MarketEventsOn(cfg)) return;
+                if (!Announces(e.Visibility)) return;
                 DiscordActivityLog.Add(cfg.MarketplaceChannelId, DiscordActivityLog.Bought(DateTime.UtcNow, e.BuyerUsername, e.QtyBought,
                                        ItemLabelCache.LabelFor(e.ItemDefName), e.TotalSilverPaid, e.SellerUsername));
             }
@@ -107,6 +108,7 @@ namespace KMHServerAddon.Features.Discord
             {
                 DiscordConfig cfg = DiscordBridge.Config;
                 if (!ServerEventsOn(cfg)) return;
+                if (!Announces(e.Visibility)) return;
                 DiscordActivityLog.Add(cfg.AnnouncementsChannelId,
                     DiscordActivityLog.QuestDone(DateTime.UtcNow, e.ClaimerUsername, e.PosterUsername, e.BountyPaidSilver));
             }
@@ -124,6 +126,10 @@ namespace KMHServerAddon.Features.Discord
             }
             catch (Exception ex) { ServerLog.Verbose($"Discord: guild line failed: {ex.Message}"); }
         }
+
+        // Every channel here is readable server-wide, so only public posts and trades are announced.
+        internal static bool Announces(string visibility)
+            => string.IsNullOrEmpty(visibility) || string.Equals(visibility, "public", StringComparison.OrdinalIgnoreCase);
 
         private static bool MarketEventsOn(DiscordConfig cfg)
             => cfg != null && cfg.IsEnabled && cfg.PostMarketplaceEvents;

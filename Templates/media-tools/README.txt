@@ -26,8 +26,8 @@ anywhere else and you will need to move the finished Tools folder next to
 KMHServerAddon (or into KMH-Data) yourself.
 
 Restart the server afterwards. No config edit either way. If you already have
-copies you would rather use, put their paths in VideoHelperPath and FfmpegPath
-in KMH-Data/Config/Media.json.
+copies you would rather use, put the full path of each executable in HelperPath
+and FfmpegPath, in the "Video" block of KMH-Data/Config/Media.json.
 
 
 No internet on the server
@@ -67,10 +67,10 @@ Restart and look for these:
 
   Video server: using yt-dlp.exe
   Video server: using ffmpeg.exe
-  Video server: sharing the KMH API port 5099 - no extra port to open.
+  Video server: serving on the Colony Nexus transport port 5099 - no extra port to open.
 
-That last line means there is nothing extra to open on the firewall. Set
-VideoServerPort in Media.json if you would rather it had its own listener.
+That last line means there is nothing extra to open on the firewall: video
+always shares the Colony Nexus transport port, so the API transport must be on.
 
 Still says "off - yt-dlp and ffmpeg not found"? Then the binaries are somewhere
 KMH does not look. It checks these, beside KMHServerAddon and then again inside

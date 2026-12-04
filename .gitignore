@@ -35,7 +35,6 @@ Releases/
 /Temp/
 /kmh-data/
 /Source/Assets/*
-!/Source/Assets/Icons/
 !/Source/Assets/Fonts/
 /Source/Backups/
 /Source/Configs/

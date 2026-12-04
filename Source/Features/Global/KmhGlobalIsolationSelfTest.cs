@@ -92,11 +92,7 @@ namespace KMHServerAddon.Features.Global
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             // Counts only when disclosure would have allowed the request; otherwise "nothing sent" proves the wrong guard.
             (bool ok, string detail) Refused(Rig rig, string path, GlobalCallResult res, long heldBefore)
@@ -172,6 +168,62 @@ namespace KMHServerAddon.Features.Global
                           + $"{afterRead - before}, by the queued relay: {rig.Held - afterRead}; requests made: {rig.Sent}");
             });
 
+            Check("Global chat: a relay Global has not granted hands the channel back to KmhChat, and a burst keeps Global's pace", () =>
+            {
+                using Rig rig = new Rig();
+                KmhGlobalChatRelay.ClearForTest();
+                GlobalConfig.ApplyForTest(new GlobalConfig { Enabled = true, BaseUrl = "http://127.0.0.1:9", RegisteredServerId = ServerHex });
+                KmhGlobalClient.TransportForTest = (req, ct) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden)
+                    { Content = new StringContent("{\"error\":{\"code\":\"KMH-GCH-908\"}}") });
+                bool before = KmhGlobalChatRelay.Available;
+                KmhGlobalChatRelay.Send("kmh-st-relay", "relay probe", "test");
+                DateTime until = DateTime.UtcNow.AddSeconds(5);
+                while (KmhGlobalChatRelay.Available && DateTime.UtcNow < until) Thread.Sleep(50);
+                bool afterPost = !KmhGlobalChatRelay.Available;
+                KmhGlobalChatRelay.ClearForTest();
+                KmhGlobalChatRelay.RecentAsync(10, Ct).GetAwaiter().GetResult();
+                bool afterRead = !KmhGlobalChatRelay.Available;
+                bool paced = 5 * KmhGlobalChatRelay.PaceMs > 10_000;
+                return (before && afterPost && afterRead && paced,
+                        $"available at first={before}; handed back after a refused post={afterPost}, after a refused read={afterRead}; "
+                      + $"five lines span {5 * KmhGlobalChatRelay.PaceMs} ms");
+            });
+
+            Check("World chat bridge: nothing is polled before the bot is ready, an empty first page primes, and switching off re-primes", () =>
+            {
+                using Rig rig = new Rig();
+                Features.Discord.DiscordConfig hadDiscord = Features.Discord.DiscordBridge.Config;
+                Features.Discord.KmhWorldChatDiscordBridge.ResetForTest();
+                GlobalConfig.ApplyForTest(new GlobalConfig { Enabled = true, BaseUrl = "http://127.0.0.1:9", RegisteredServerId = ServerHex });
+                int reads = 0;
+                KmhGlobalClient.TransportForTest = (req, ct) =>
+                {
+                    Interlocked.Increment(ref reads);
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"messages\":[]}") });
+                };
+                try
+                {
+                    var cfg = new Features.Discord.DiscordConfig { Enabled = true };
+                    cfg.Bot.Token = "selftest-token";
+                    cfg.WorldChat.Channel = "123456789012345678";
+                    Features.Discord.DiscordBridge.SetConfigForTest(cfg);
+                    Features.Discord.KmhWorldChatDiscordBridge.TickAsync(Ct).GetAwaiter().GetResult();
+                    bool waitedForBot = reads == 0;
+                    Features.Discord.KmhWorldChatDiscordBridge.PollOnceAsync(Ct).GetAwaiter().GetResult();
+                    bool primedByEmpty = reads == 1 && Features.Discord.KmhWorldChatDiscordBridge.PrimedForTest;
+                    cfg.WorldChat.ToDiscord = false;
+                    Features.Discord.KmhWorldChatDiscordBridge.TickAsync(Ct).GetAwaiter().GetResult();
+                    bool reprimes = !Features.Discord.KmhWorldChatDiscordBridge.PrimedForTest;
+                    return (waitedForBot && primedByEmpty && reprimes,
+                            $"waited for the bot={waitedForBot}; primed by an empty page={primedByEmpty} (reads {reads}); re-primes once off={reprimes}");
+                }
+                finally
+                {
+                    Features.Discord.DiscordBridge.SetConfigForTest(hadDiscord);
+                    Features.Discord.KmhWorldChatDiscordBridge.ResetForTest();
+                }
+            });
+
             Check("Global isolation: background polling - the owner-link poll and the directory key - makes no request", () =>
             {
                 // Separate rigs: a failed poll marks setup Failed, and the key fetch must still be one disclosure allows.
@@ -238,7 +290,10 @@ namespace KMHServerAddon.Features.Global
                 // The multi-server run's own Global is local, and a request to it is not a bypass.
                 GlobalConfig had = GlobalConfig.ApplyForTest(new GlobalConfig { Enabled = true, BaseUrl = "http://127.0.0.1:9" });
                 KmhGlobalIsolationMonitor.Start();
-                KmhGlobalIsolationMonitor.ResetForTest();
+                IDisposable evidence = KmhGlobalIsolationMonitor.ScopeForTest();
+                long before = KmhGlobalIsolationMonitor.Escaped;
+                bool ok;
+                string detail;
                 try
                 {
                     // Never connects: the request is reported when it starts, before any lookup or connection.
@@ -247,20 +302,23 @@ namespace KMHServerAddon.Features.Global
                         ConnectCallback = (ctx, ct) => throw new IOException("isolation probe: no connection is made"),
                     });
                     try { stray.GetAsync("http://127.0.0.1:9/api/v1/probe").GetAwaiter().GetResult(); } catch (HttpRequestException) { }
-                    long afterLocal = KmhGlobalIsolationMonitor.Escaped;
+                    long afterLocal = KmhGlobalIsolationMonitor.Escaped - before;
                     GlobalConfig.ApplyForTest(Rig.Production());
                     try { stray.GetAsync(GlobalConfigCheck.OfficialBaseUrl + "/api/v1/probe").GetAwaiter().GetResult(); } catch (HttpRequestException) { }
-                    long afterGlobal = KmhGlobalIsolationMonitor.Escaped;
-                    bool ok = afterLocal == 0 && afterGlobal == 1;
-                    return (ok, $"local request counted: {afterLocal}; production request counted: {afterGlobal - afterLocal} "
-                              + $"({KmhGlobalIsolationMonitor.EscapedHosts})");
+                    long afterGlobal = KmhGlobalIsolationMonitor.Escaped - before;
+                    ok = afterLocal == 0 && afterGlobal == 1;
+                    detail = $"local request counted: {afterLocal}; production request counted: {afterGlobal - afterLocal} "
+                           + $"({KmhGlobalIsolationMonitor.EscapedHosts})";
                 }
                 finally
                 {
-                    KmhGlobalIsolationMonitor.ResetForTest();
+                    evidence.Dispose();
                     if (startedHere) KmhGlobalIsolationMonitor.StopForTest();
                     GlobalConfig.ApplyForTest(had);
                 }
+                // The run's own "nothing left the process" line still reads what happened outside this probe.
+                bool restored = KmhGlobalIsolationMonitor.Escaped == before;
+                return (ok && restored, detail + $"; evidence restored={restored}");
             });
 
             return r;

@@ -44,7 +44,7 @@ namespace KMHServerAddon.AdminCommands
                 try { lv = JsonConvert.SerializeObject(lo); dv = JsonConvert.SerializeObject(don); }
                 catch { continue; }
                 bool changed = lv != dv;
-                if (IsSensitive(p.Name))   // never print a bot token / secret; show only whether it's set
+                if (KmhConfigSchema.IsSecret(p.Name))   // never print a bot token / secret; show only whether it's set
                     outp.Add(new FieldDiff(name, changed ? "***set***" : "(unset)", "(unset)", changed));
                 else
                     outp.Add(new FieldDiff(name, Short(lv), Short(dv), changed));
@@ -58,19 +58,13 @@ namespace KMHServerAddon.AdminCommands
                && !typeof(System.Collections.IEnumerable).IsAssignableFrom(t)
                && t.Assembly == typeof(KmhConfigInspect).Assembly;
 
-        private static bool IsSensitive(string name)
-        {
-            string n = name.ToLowerInvariant();
-            return n.Contains("token") || n.Contains("secret") || n.Contains("password") || n.Contains("webhook") || n.Contains("apikey");
-        }
-
         private static string Short(string json)
         {
             if (string.IsNullOrEmpty(json)) return json;
             if (json[0] == '"' && json.Length >= 2 && json[json.Length - 1] == '"') return json.Substring(1, json.Length - 2);
             if (json[0] == '[') { try { int n = JArray.Parse(json).Count; return $"[{n} item{(n == 1 ? "" : "s")}]"; } catch { return "[list]"; } }
             if (json[0] == '{') return "{…}";   // never dump a nested object's contents - it can hold secrets (e.g. Discord Bot.Token)
-            return json.Length > 40 ? json.Substring(0, 39) + "…" : json;
+            return Util.KmhSafe.Clip(json, 40);
         }
 
         // Deferred because a live getter can hit disk, which must not happen while this table is being built.

@@ -30,7 +30,7 @@ namespace KmhDiscordCoordinator
                 if (!await KmhInteractionResponder.DeferAsync(cmd, path).ConfigureAwait(false)) return;
 
                 KmhDiscordCommandResult result = KmhSlashTree.IsCoordinatorPath(path)
-                    ? Local(registry, cmd, path)
+                    ? Local(registry, cmd.Channel?.Id ?? 0, path)
                     : await DispatchAsync(cfg, registry, cmd, path, options).ConfigureAwait(false);
 
                 await KmhInteractionResponder.ApplyAsync(cmd, result, deferredPrivate, CoordLog.Warn).ConfigureAwait(false);
@@ -41,7 +41,8 @@ namespace KmhDiscordCoordinator
             }
         }
 
-        private static KmhDiscordCommandResult Local(ServerRegistry registry, SocketSlashCommand cmd, string path)
+        // Every CoordinatorPaths entry needs a case here; anything else goes to a game server.
+        internal static KmhDiscordCommandResult Local(ServerRegistry registry, ulong channelId, string path)
         {
             DateTimeOffset now = DateTimeOffset.UtcNow;
             switch (path)
@@ -50,24 +51,18 @@ namespace KmhDiscordCoordinator
                 {
                     List<LiveServer> all = registry.All();
                     if (all.Count == 0) return KmhDiscordCommandResult.Text("No Colony Nexus servers are configured.");
-                    KmhEmbedSpecBuilder eb = new KmhEmbedSpecBuilder()
-                        .WithTitle($"Colony Nexus servers ({all.Count(s => s.Online(now))} online)")
-                        .WithColor(0xC88A2A)
-                        .WithCurrentTimestamp();
+                    // Compact text, never an embed (house rule for every bot post).
+                    StringBuilder sb = new StringBuilder($"**Colony Nexus servers** ({all.Count(s => s.Online(now))} online)");
                     foreach (LiveServer s in all)
-                    {
-                        bool up = s.Online(now);
-                        eb.AddField(GatewayHost.Label(s),
-                            up ? $"`{s.Alias}` · online · {s.Players} player(s) · Colony Nexus {s.KmhVersion}"
-                               : $"`{s.Alias}` · **offline**",
-                            false);
-                    }
-                    return KmhDiscordCommandResult.Embed(eb.Build());
+                        sb.Append('\n').Append(GatewayHost.Label(s)).Append(s.Online(now)
+                            ? $" · `{s.Alias}` · online · {s.Players} player(s) · Colony Nexus {s.KmhVersion}"
+                            : $" · `{s.Alias}` · **offline**");
+                    return KmhDiscordCommandResult.Text(sb.ToString());
                 }
 
                 case "here":
                 {
-                    LiveServer owner = registry.ByChannel(cmd.Channel?.Id ?? 0);
+                    LiveServer owner = registry.ByChannel(channelId);
                     return KmhDiscordCommandResult.Text(owner == null
                         ? "This channel is not mapped to a Colony Nexus server - pass `server:` to choose one."
                         : $"This channel talks to **{GatewayHost.Label(owner)}** (`{owner.Alias}`).", ephemeral: true);
@@ -97,7 +92,9 @@ namespace KmhDiscordCoordinator
                 return KmhDiscordCommandResult.Error(
                     $"**{GatewayHost.Label(target)}** does not offer `{need}`.", KmhDiscordError.Unsupported);
 
-            KmhDiscordCommandRequest req = Build(cmd, path, options, target);
+            KmhDiscordCommandRequest req = KmhSlashTree.ToRequest(cmd, path, options, target.ServerId);
+            // Awaited before it is queued: delivery checks the request is still wanted.
+            Task<KmhDiscordCommandResult> answer = registry.Await(req.RequestId, TimeSpan.FromSeconds(cfg.CommandTimeoutSeconds), target);
             target.Enqueue(new KmhDiscordInbound
             {
                 Kind = KmhDiscordInboundKind.Command,
@@ -107,11 +104,7 @@ namespace KmhDiscordCoordinator
                 Command = req,
             });
 
-            KmhDiscordCommandResult result = await registry
-                .Await(req.RequestId, TimeSpan.FromSeconds(cfg.CommandTimeoutSeconds), CancellationToken.None)
-                .ConfigureAwait(false);
-
-            return Finish(result, target);
+            return Finish(await answer.ConfigureAwait(false), target);
         }
 
         internal static KmhDiscordCommandResult Finish(KmhDiscordCommandResult result, LiveServer target)
@@ -152,40 +145,6 @@ namespace KmhDiscordCoordinator
                                       : string.Join(", ", live.Select(s => "`" + s.Alias + "`")));
             problem = KmhDiscordCommandResult.Error(sb.ToString(), KmhDiscordError.Ambiguous);
             return null;
-        }
-
-        private static KmhDiscordCommandRequest Build(SocketSlashCommand cmd, string path,
-                                                      Dictionary<string, string> options, LiveServer target)
-        {
-            KmhDiscordCommandRequest req = new KmhDiscordCommandRequest
-            {
-                RequestId = Guid.NewGuid().ToString("N"),
-                Path = path,
-                Options = options ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
-                ServerId = target.ServerId,
-                UserId = cmd.User?.Id ?? 0,
-                UserName = cmd.User?.Username ?? "",
-                UserDisplay = cmd.User?.GlobalName ?? cmd.User?.Username ?? "",
-                GuildId = cmd.GuildId ?? 0,
-                ChannelId = cmd.Channel?.Id ?? 0,
-                IsDirectMessage = cmd.GuildId == null,
-                Locale = cmd.UserLocale ?? "",
-                IssuedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-                ExpiresAtUnix = DateTimeOffset.UtcNow.AddMinutes(2).ToUnixTimeSeconds(),
-            };
-
-            // Discord's own permissions travel with the request; the target still applies its own policy.
-            if (cmd.User is SocketGuildUser gu)
-            {
-                req.IsGuildAdministrator = gu.GuildPermissions.Administrator;
-                foreach (SocketRole r in gu.Roles)
-                {
-                    if (r == null) continue;
-                    req.RoleIds.Add(r.Id.ToString());
-                    req.RoleNames.Add(r.Name ?? "");
-                }
-            }
-            return req;
         }
     }
 }

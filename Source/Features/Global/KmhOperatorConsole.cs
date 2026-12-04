@@ -48,7 +48,7 @@ namespace KMHServerAddon.Features.Global
         internal const int MaxLines     = 200;
         internal const int MaxLineBytes = 24 * 1024;
 
-        private static string _declinedFor = "";
+        private static string _declinedFor = "", _declineAnnounced = "";
         private static string _streamingFor = "";
         private static long   _sent;
 
@@ -65,19 +65,24 @@ namespace KMHServerAddon.Features.Global
                     ServerLog.Warn($"Global: the operator console session has ended ({_streamingFor}); "
                                  + "this server has stopped sending its console.");
                 _declinedFor = "";
+                _declineAnnounced = "";
                 _streamingFor = "";
                 return 0;
             }
 
             if (GlobalConfig.Current?.AllowOperatorConsole != true)
             {
-                // Once per session, not once per beat: the operator needs the answer, not a refusal every 4s.
+                // Once per session, not once per beat; a decline that did not land is resent on the next beat.
                 if (!string.Equals(session, _declinedFor, StringComparison.Ordinal))
                 {
-                    _declinedFor = session;
-                    ServerLog.Warn($"Global: an operator asked to read this server's console; "
-                                 + $"Global.AllowOperatorConsole is off, so it was declined ({session}).");
-                    await SendAsync(client, session, true, cursor, new List<KmhConsoleLine>(), "", ct).ConfigureAwait(false);
+                    if (!string.Equals(session, _declineAnnounced, StringComparison.Ordinal))
+                    {
+                        _declineAnnounced = session;
+                        ServerLog.Warn($"Global: an operator asked to read this server's console; "
+                                     + $"Global.AllowOperatorConsole is off, so it was declined ({session}).");
+                    }
+                    if (await SendAsync(client, session, true, cursor, new List<KmhConsoleLine>(), "", ct).ConfigureAwait(false))
+                        _declinedFor = session;
                 }
                 return 0;
             }
@@ -96,11 +101,19 @@ namespace KMHServerAddon.Features.Global
             return PollSeconds;
         }
 
-        private static async Task SendAsync(KmhGlobalClient client, string session, bool declined, long cursor,
-                                            List<KmhConsoleLine> lines, string status, CancellationToken ct)
+        internal static Func<string, bool, Task<GlobalCallResult>> PostForTest;
+
+        // True once Global holds the answer; a 404 means the session is gone, so nothing is left to resend.
+        private static async Task<bool> SendAsync(KmhGlobalClient client, string session, bool declined, long cursor,
+                                                  List<KmhConsoleLine> lines, string status, CancellationToken ct)
         {
             try
             {
+                if (PostForTest != null)
+                {
+                    GlobalCallResult t = await PostForTest(session, declined).ConfigureAwait(false);
+                    return t != null && (t.Ok || t.Status == 404);
+                }
                 GlobalConfig cfg = GlobalConfig.Current;
                 OperatorConsoleBody body = new OperatorConsoleBody
                 {
@@ -117,14 +130,15 @@ namespace KMHServerAddon.Features.Global
                     Status         = declined ? "" : status,
                 };
                 body.Signature = KmhServerKey.Sign(body.Canonical());
-                if (string.IsNullOrEmpty(body.Signature)) return;
+                if (string.IsNullOrEmpty(body.Signature)) return false;
 
                 GlobalCallResult r = await client.PostAsync("/api/v1/servers/console", body, null, ct).ConfigureAwait(false);
                 if (r.Ok) _sent += lines.Count;
                 else ServerLog.Verbose($"Global: console push refused ({r.ErrorCode}).");
+                return r.Ok || r.Status == 404;
             }
-            catch (OperationCanceledException) { }
-            catch (Exception ex) { ServerLog.Verbose($"Global: console push failed ({ex.GetType().Name})."); }
+            catch (OperationCanceledException) { return false; }
+            catch (Exception ex) { ServerLog.Verbose($"Global: console push failed ({ex.GetType().Name})."); return false; }
         }
 
         // Whole lines only (half a line misreads as complete); redacted because link codes and pasted credentials
@@ -136,7 +150,7 @@ namespace KMHServerAddon.Features.Global
             foreach (KmhConsoleLine l in lines)
             {
                 string one = l.Sequence + "\t"
-                           + Maintenance.KmhRedact.Addresses(Maintenance.KmhRedact.Text(l.Text ?? "")).Replace('\n', ' ').Replace('\r', ' ') + "\n";
+                           + Maintenance.KmhRedact.Outward(Maintenance.KmhRedact.Text(l.Text ?? "")).Replace('\n', ' ').Replace('\r', ' ') + "\n";
                 int add = KmhLogText.Utf8Bytes(one);
                 if (bytes + add > MaxLineBytes) break;
                 sb.Append(one);
@@ -189,7 +203,7 @@ namespace KMHServerAddon.Features.Global
                     ["console_lines_sent"] = _sent,
                     ["working_set_mb"]     = WorkingSetMb(),
                 };
-                return Maintenance.KmhRedact.Json(o.ToString(Formatting.None), Formatting.None);
+                return Maintenance.KmhRedact.Json(Util.KmhJsonText.Of(o), Formatting.None);
             }
             catch (Exception ex) { return "{\"error\":\"" + ex.GetType().Name + "\"}"; }
         }
@@ -200,6 +214,6 @@ namespace KMHServerAddon.Features.Global
             catch (Exception) { return 0; }
         }
 
-        internal static void ResetForTest() { _declinedFor = ""; _streamingFor = ""; _sent = 0; }
+        internal static void ResetForTest() { _declinedFor = ""; _declineAnnounced = ""; _streamingFor = ""; _sent = 0; PostForTest = null; }
     }
 }

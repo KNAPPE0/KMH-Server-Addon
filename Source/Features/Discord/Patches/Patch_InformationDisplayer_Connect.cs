@@ -13,7 +13,8 @@ namespace KMHServerAddon.Features.Discord.Patches
         {
             try
             {
-                DiscordPlayerAnnouncer.AnnounceJoined(client?.GetData<UserFile>()?.Username);
+                // RWT shows the login before PostLogin refuses a ban or holds the session for Config Enforcement.
+                DiscordPlayerAnnouncer.AnnounceWhenAdmitted(client);
             }
             catch (Exception ex)
             {

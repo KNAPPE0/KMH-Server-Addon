@@ -1,7 +1,12 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+using Discord;
+using Discord.WebSocket;
+using Newtonsoft.Json.Linq;
 
 namespace KMHServerAddon.Maintenance
 {
@@ -185,7 +190,8 @@ namespace KMHServerAddon.Maintenance
             r.Add(("marker: a value carrying markup never reaches a client",
                    Features.Chat.ChatConfig.ClampMarker("<color=red>x</color>") == "◈", ""));
             r.Add(("marker: an over-long value is cut to a marker-sized string",
-                   Features.Chat.ChatConfig.ClampMarker("ABCDEFGH").Length == 4, ""));
+                   Features.Chat.ChatConfig.ClampMarker("ABCDEFGH").Length == 4
+                   && !char.IsHighSurrogate(Features.Chat.ChatConfig.ClampMarker("◈" + char.ConvertFromUtf32(0x1F537) + char.ConvertFromUtf32(0x1F537))[^1]), ""));
 
             // Without sync, staff moderate one surface while the other keeps showing what they took down.
             Features.Discord.KmhChatRelayIndex.Clear();
@@ -254,6 +260,9 @@ namespace KMHServerAddon.Maintenance
             // Previews make a player's client contact a third-party host, so the gates are the feature.
             r.AddRange(ImageChecks());
 
+            // A part of a message Discord.Net cannot read is skipped with only a "Serializer Error" warning to show for it.
+            r.AddRange(GatewayChecks());
+
             // The live push path: a relayed message must reach open Communications windows without a reopen.
             string handler = handlerSource;
             if (handler != null)
@@ -261,10 +270,95 @@ namespace KMHServerAddon.Maintenance
                 r.Add(("Discord relay: relayed messages broadcast live to connected clients",
                        handler.Contains("BroadcastExternal") && handler.Contains("Kind.ChatMessage"), ""));
                 r.Add(("Discord relay: the broadcast reports how many clients it reached",
-                       handler.Contains("return sent;"), ""));
+                       handler.Contains("return to.Count;"), ""));
             }
 
             return r;
+        }
+
+        // The shape Carl-bot's free-game feed posts in the KMH guild (11-01): a Components V2 container Discord.Net 3.16 could not read.
+        private const string CarlContainer = """
+            {"type":17,"id":1,"accent_color":3450963,"spoiler":false,"components":[
+              {"type":10,"id":2,"content":"## Free game: Example"},
+              {"type":10,"id":3,"content":"Free until 2026-11-08"},
+              {"type":12,"id":4,"items":[{"media":{"id":"1434000000000000010","url":"https://example.com/offer.jpg",
+                "proxy_url":"https://images-ext-1.discordapp.net/external/x/offer.jpg","width":460,"height":215,
+                "placeholder":"3vcNG4h2h3d/d7d3tmBhBzY=","placeholder_version":1,"content_type":"image/jpeg",
+                "loading_state":2,"flags":0},"description":null,"spoiler":false}]},
+              {"type":1,"id":5,"components":[{"type":2,"id":6,"style":5,"label":"Claim","url":"https://example.com/open"}]}]}
+            """;
+
+        private static List<(string, bool, string)> GatewayChecks()
+        {
+            var r = new List<(string, bool, string)>();
+            var guild = Dispatch(GatewayMessage(true, CarlContainer, CarlContainer));
+            if (guild.Logs == null)
+            {
+                r.Add(("Discord gateway: Discord.Net's message dispatch is reachable", false, "DiscordSocketClient.ProcessMessageAsync not found"));
+                return r;
+            }
+            r.Add(("Discord gateway: a Components V2 message is read without a serializer error",
+                   !Has(guild.Logs, "Serializer Error"), Seen(guild.Logs, "Serializer Error")));
+            // Proves the payload got past parsing, so a clean log above is not a dispatch that never ran.
+            r.Add(("Discord gateway: a Components V2 message is parsed through to channel routing",
+                   Has(guild.Logs, "Unknown Channel (MESSAGE_CREATE") && !Has(guild.Logs, "Error handling"), Seen(guild.Logs, "Error handling")));
+
+            var dm = Dispatch(GatewayMessage(false, CarlContainer, CarlContainer));
+            r.Add(("Discord gateway: a Components V2 message reaches MessageReceived with its components",
+                   dm.Received != null && dm.Received.Components.Count == 2 && !Has(dm.Logs, "Error handling"),
+                   dm.Received == null ? "not received " + Seen(dm.Logs, "Error handling") : dm.Received.Components.Count + " component(s)"));
+
+            var later = Dispatch(GatewayMessage(false, CarlContainer, """{"type":99,"id":7,"content":"a type Discord adds later"}"""));
+            r.Add(("Discord gateway: a component type Discord adds later is kept, not a serializer error",
+                   later.Received != null && later.Received.Components.Count == 2 && !Has(later.Logs, "Serializer Error"),
+                   later.Received == null ? "not received" : later.Received.Components.Count + " component(s) " + Seen(later.Logs, "Serializer Error")));
+
+            // A component with no type is unreadable on every version, so it yields a real serializer warning to format.
+            var broken = Dispatch(GatewayMessage(false, """{"id":8,"content":"no type"}"""));
+            LogMessage warn = broken.Logs.Find(l => l.Message == "Serializer Error");
+            string line = warn.Exception == null ? "" : Features.Discord.DiscordBridge.WarningLine("Discord: Gateway: Serializer Error", warn);
+            r.Add(("Discord gateway: a serializer warning names the Discord.Net reader that failed",
+                   line.StartsWith("Discord: Gateway: Serializer Error (ArgumentNullException: ") && line.EndsWith(" in MessageComponentConverter.ReadJson)"), line));
+            string other = warn.Exception == null ? "" : Features.Discord.DiscordBridge.WarningLine("Discord: Gateway: Reconnecting",
+                new LogMessage(LogSeverity.Warning, "Gateway", "Reconnecting", warn.Exception));
+            r.Add(("Discord gateway: other warnings keep their one-line form", other.Length > 0 && !other.Contains("MessageComponentConverter"), other));
+            return r;
+        }
+
+        private static JObject GatewayMessage(bool inGuild, params string[] components)
+        {
+            JObject m = JObject.Parse("""
+                {"id":"1434000000000000001","channel_id":"1434000000000000002","type":0,"content":"","flags":32768,
+                 "author":{"id":"1434000000000000003","username":"Carl Gaming","discriminator":"0000","bot":true,"avatar":null},
+                 "timestamp":"2026-11-01T14:44:43.245000+00:00","edited_timestamp":null,"tts":false,"mention_everyone":false,
+                 "mentions":[],"mention_roles":[],"attachments":[],"embeds":[],"pinned":false}
+                """);
+            m["components"] = JArray.Parse("[" + string.Join(",", components) + "]");
+            // A guild message stops at the empty channel cache; a DM is created on the fly and reaches MessageReceived.
+            if (inGuild) { m["guild_id"] = "1434000000000000004"; m["webhook_id"] = "1434000000000000003"; }
+            return m;
+        }
+
+        private static (List<LogMessage> Logs, SocketMessage Received) Dispatch(JObject payload)
+        {
+            MethodInfo process = typeof(DiscordSocketClient).GetMethod("ProcessMessageAsync", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (process == null || process.GetParameters().Length != 4) return (null, null);
+            var logs = new List<LogMessage>();
+            SocketMessage received = null;
+            using var client = new DiscordSocketClient(new DiscordSocketConfig { LogLevel = LogSeverity.Debug, MessageCacheSize = 0 });
+            client.Log += m => { lock (logs) logs.Add(m); return Task.CompletedTask; };
+            client.MessageReceived += m => { received = m; return Task.CompletedTask; };
+            object dispatch = Enum.Parse(process.GetParameters()[0].ParameterType, "Dispatch");
+            ((Task)process.Invoke(client, new object[] { dispatch, 1, "MESSAGE_CREATE", payload })).GetAwaiter().GetResult();
+            return (logs, received);
+        }
+
+        private static bool Has(List<LogMessage> logs, string text) => logs.Exists(l => (l.Message ?? "").Contains(text));
+
+        private static string Seen(List<LogMessage> logs, string text)
+        {
+            LogMessage hit = logs.Find(l => (l.Message ?? "").Contains(text));
+            return hit.Message == null ? "" : hit.Message + (hit.Exception == null ? "" : " " + hit.Exception.GetType().Name + ": " + hit.Exception.Message);
         }
 
         private static List<(string, bool, string)> ImageChecks()
@@ -298,14 +392,16 @@ namespace KMHServerAddon.Maintenance
                    && !Features.Chat.ChatImagePolicy.LooksLikeImage("/a/b/")
                    && !Features.Chat.ChatImagePolicy.LooksLikeImage(""), ""));
 
-            // Previews default off, so on a stock server every one of these must come back empty.
-            bool previewsOn = Features.Chat.ChatConfig.Current?.AllowImagePreviews == true;
-            string vetted = Features.Chat.ChatImagePolicy.Vet("https://cdn.discordapp.com/a/b.png", typedByPlayer: false);
-            r.Add(("images: previews are OFF unless the owner turned them on",
-                   previewsOn || vetted == "", previewsOn ? "owner enabled them" : ""));
-
-            if (previewsOn)
+            // Both positions of the owner's switch, whatever the runner's config says.
+            Features.Chat.ChatConfig chat = Features.Chat.ChatConfig.Current;
+            bool hadPreviews = chat.AllowImagePreviews;
+            try
             {
+                chat.AllowImagePreviews = false;
+                r.Add(("images: with previews switched off nothing is vetted through",
+                       Features.Chat.ChatImagePolicy.Vet("https://cdn.discordapp.com/a/b.png", typedByPlayer: false) == "", ""));
+                chat.AllowImagePreviews = true;
+                string vetted = Features.Chat.ChatImagePolicy.Vet("https://cdn.discordapp.com/a/b.png", typedByPlayer: false);
                 r.Add(("images: an allowed https image is vetted through", vetted.Length > 0, vetted));
                 r.Add(("images: plain http is refused even from an allowed host",
                        Features.Chat.ChatImagePolicy.Vet("http://cdn.discordapp.com/a/b.png", false) == "", ""));
@@ -314,6 +410,7 @@ namespace KMHServerAddon.Maintenance
                 r.Add(("images: a non-image URL is refused",
                        Features.Chat.ChatImagePolicy.Vet("https://cdn.discordapp.com/a/b.exe", false) == "", ""));
             }
+            finally { chat.AllowImagePreviews = hadPreviews; }
 
             // An upgrade tops the host list up rather than replacing it, so an owner's own hosts survive.
             string[] shipped = Features.Chat.ChatConfig.DefaultImageHosts();
@@ -373,7 +470,7 @@ namespace KMHServerAddon.Maintenance
                    Features.Chat.ChatDiscordMedia.IsExpired(signed, expiry.AddMinutes(1))
                    && !Features.Chat.ChatDiscordMedia.IsExpired(signed, expiry.AddHours(-2)), ""));
             r.Add(("media: an unsigned url has no expiry and is left alone",
-                   !Features.Chat.ChatDiscordMedia.IsSigned("https://media.tenor.com/abc/thing.gif")
+                   Features.Chat.ChatDiscordMedia.SignedExpiryUtc("https://media.tenor.com/abc/thing.gif") == null
                    && !Features.Chat.ChatDiscordMedia.IsExpired("https://media.tenor.com/abc/thing.gif",
                                                                System.DateTime.UtcNow), ""));
 
@@ -494,11 +591,6 @@ namespace KMHServerAddon.Maintenance
                 r.Add(("media refresh: the handler authorises the reference before it reaches Discord",
                        guard > 0 && access > guard && reach > access, $"guard@{guard} access@{access} discord@{reach}"));
             }
-
-            r.Add(("media: a long signed url has a short label for display",
-                   Features.Chat.ChatDiscordMedia.ShortLabel(signed) == "anim.gif"
-                   && Features.Chat.ChatDiscordMedia.ShortLabel("https://klipy.com/gifs/thing") == "klipy.com",
-                   Features.Chat.ChatDiscordMedia.ShortLabel(signed)));
 
             // The late-embed path: Discord delivers the message first and attaches the preview as an edit.
             string ingestSrc = ReadSource(Path.Combine("Features", "Discord", "Posting", "KmhChatDiscordBridge.cs"));

@@ -84,11 +84,7 @@ namespace KMHServerAddon.Features.Transport
             return cfg;
         }
 
-        public static void EnsureGenerated()
-        {
-            if (!System.IO.File.Exists(KmhDataPaths.TransportConfigFile))
-                JsonFileStore.Save(KmhDataPaths.TransportConfigFile, new TransportConfig());
-        }
+        public static void EnsureGenerated() => JsonFileStore.SaveIfMissing(KmhDataPaths.TransportConfigFile, () => new TransportConfig());
 
         public static void Reload() => _current = LoadOrDefault();
 

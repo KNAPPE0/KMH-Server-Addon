@@ -68,6 +68,16 @@ namespace KMHServerAddon.Maintenance
             results.Add(("Config coverage: every target has a path", blankPaths.Count == 0,
                 blankPaths.Count == 0 ? "all resolve" : "blank path: " + string.Join(", ", blankPaths)));
 
+            // The setup wizard validates and repairs by its own list (it runs before RWT exists), so that list must match.
+            var setupPaths = new HashSet<string>(Setup.SetupServer.KmhConfigs.Select(c => c.RelativePath), StringComparer.OrdinalIgnoreCase);
+            var serverPaths = new HashSet<string>(KmhConfigValidation.ConfigTargets()
+                .Select(t => System.IO.Path.GetRelativePath(Persistence.KmhDataPaths.Folder, t.path ?? "").Replace('\\', '/')), StringComparer.OrdinalIgnoreCase);
+            var setupMissing = serverPaths.Where(p => !setupPaths.Contains(p)).ToList();
+            var setupStale = setupPaths.Where(p => !serverPaths.Contains(p)).ToList();
+            results.Add(("Config coverage: the setup wizard knows every config file", setupMissing.Count == 0 && setupStale.Count == 0,
+                setupMissing.Count == 0 && setupStale.Count == 0 ? $"{setupPaths.Count} file(s) match"
+                    : $"wizard lacks: {string.Join(", ", setupMissing)}; wizard has extra: {string.Join(", ", setupStale)}"));
+
             // Owners edit these files while the server is up, so a config the reload command never heard of means a restart.
             try
             {

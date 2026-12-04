@@ -57,10 +57,14 @@ namespace KMHServerAddon.Features.Discord
         }
 
         // A code seen by someone else must not link their Discord, so a used code only asks the player to confirm in game.
-        public static bool Redeem(string code, string display, ulong discordId, out string username)
+        // The prompt names the unique @username and id: a display name is anyone's to copy.
+        public static bool Redeem(string code, string display, string discordUsername, ulong discordId, out string username)
         {
-            if (!TryConsume(code, out username)) return false;
-            lock (_lock) _awaiting[username] = new Awaiting { Display = display, DiscordId = discordId, AtUtc = DateTime.UtcNow };
+            if (discordId == 0 || !TryConsume(code, out username)) { username = null; return false; }
+            lock (_lock) _awaiting[username] = new Awaiting
+            {
+                Display = display, DiscordUsername = discordUsername ?? "", DiscordId = discordId, AtUtc = DateTime.UtcNow,
+            };
             return true;
         }
 
@@ -78,6 +82,10 @@ namespace KMHServerAddon.Features.Discord
             }
         }
 
+        // What the player is asked to confirm: never the display name alone, which anyone can set to look like theirs.
+        public static string Describe(string discordUsername, string discriminator, ulong discordId)
+            => LinkedAccounts.DiscordIdentity.ShownForCode(discordUsername, discriminator, discordId);
+
         internal static void AgeConfirmationForTest(string username, TimeSpan by)
         {
             lock (_lock) if (_awaiting.TryGetValue(username, out Awaiting a)) a.AtUtc -= by;
@@ -86,20 +94,7 @@ namespace KMHServerAddon.Features.Discord
         // I, O, 1 and 0 are left out so a player reading a code aloud cannot produce a different one.
         private const string Alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-        private static string GenerateCode()
-        {
-            using (RandomNumberGenerator rng = RandomNumberGenerator.Create())
-            {
-                byte[] buf  = new byte[6];
-                rng.GetBytes(buf);
-                char[] code = new char[6];
-                for (int i = 0; i < 6; i++)
-                {
-                    code[i] = Alphabet[buf[i] % Alphabet.Length];
-                }
-                return new string(code);
-            }
-        }
+        private static string GenerateCode() => RandomNumberGenerator.GetString(Alphabet, 6);
 
         private static void ReapStaleLocked()
         {
@@ -122,6 +117,7 @@ namespace KMHServerAddon.Features.Discord
         private class Awaiting
         {
             public string   Display;
+            public string   DiscordUsername;
             public ulong    DiscordId;
             public DateTime AtUtc;
         }

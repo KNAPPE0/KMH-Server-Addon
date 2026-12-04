@@ -51,10 +51,6 @@ namespace KMHServerAddon.Features.Sites
                     ServerLog.Info($"Site catalog: established from '{user}' - {detail}.");
                     Settle();
                     break;
-                case SiteCatalogStore.PushResult.Refreshed:
-                    ServerLog.Verbose($"Site catalog: refreshed from '{user}' - {detail}.");
-                    Settle();
-                    break;
                 case SiteCatalogStore.PushResult.Accumulating:
                     ServerLog.Verbose($"SiteMeta: {user} - {detail}.");
                     break;

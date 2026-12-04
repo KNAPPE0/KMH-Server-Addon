@@ -35,7 +35,8 @@ explicit, prior, written permission from KNAPPE0:
      by any means including but not limited to: file sharing, code
      hosting platforms, public archives, mod portals (including but
      not limited to Steam Workshop, Nexus Mods, ModDB), or peer-to-
-     peer networks.
+     peer networks, except as Section 8 allows for official
+     container images.
   d. Sublicense, relicense, or attempt to remove or alter this
      LICENSE file or any copyright / attribution notices.
   e. Use the Work, in whole or in part, in any commercial product,
@@ -74,8 +75,8 @@ permission.
 Any violation of this License — including any unauthorized
 modification, redistribution, sublicensing, commercial use, or
 attempt to circumvent these terms — immediately and automatically
-terminates all rights granted under Section 1 with respect to the
-violator. Continued use after termination is unauthorized and may be
+terminates all rights granted under Sections 1 and 8 with respect to
+the violator. Continued use after termination is unauthorized and may be
 subject to legal action.
 
 
@@ -133,7 +134,37 @@ the contract-stability policy that protects extension authors from
 KMH internal changes between releases.
 
 
-8. Severability
+8. Official container images
+----------------------------
+
+The Author may publish official container images that contain the
+Work, such as the Colony Nexus server images at
+ghcr.io/knappe0/kmh-server-addon. Without asking for permission, you
+may copy an official image into a container registry or cache that
+you operate privately, and run it from there, solely to host servers
+for yourself, your household, or your own organisation.
+
+This permission applies only while:
+
+  - the image stays unmodified: you may give it tags of your own,
+    but not change, add, or remove any of its layers or files;
+  - the registry or cache is not open to the public, and the image
+    is not offered to anyone outside your household or organisation;
+  - the LICENSE file and every copyright and third-party notice in
+    the image stay intact.
+
+This permission covers only the Work. Third-party software in an
+image remains under its own license, as listed in
+THIRD-PARTY-NOTICES.txt and the notices in the image. RimWorld
+Together is not part of any official image: it is downloaded from
+its official release when a server is set up, under its own license
+(Section 6).
+
+Nothing in this Section permits public redistribution, distributing
+modified images, or commercial use (Section 2e).
+
+
+9. Severability
 ---------------
 
 If any provision of this License is held to be unenforceable, the

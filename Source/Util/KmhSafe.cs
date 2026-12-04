@@ -6,6 +6,8 @@ namespace KMHServerAddon.Util
     {
         public static long Clamp(long v, long lo, long hi) => v < lo ? lo : (v > hi ? hi : v);
         public static int  Clamp(int  v, int  lo, int  hi) => v < lo ? lo : (v > hi ? hi : v);
+        // NaN takes the low bound: it fails every comparison, so a plain clamp would pass it through.
+        public static double Clamp(double v, double lo, double hi) => double.IsNaN(v) ? lo : v < lo ? lo : (v > hi ? hi : v);
 
         // Saturating, because an unchecked `a += b` wraps a client-claimed fortune NEGATIVE and reverses every rule.
         public static int AddSaturating(int current, long add, out bool clamped)
@@ -42,10 +44,17 @@ namespace KMHServerAddon.Util
             return true;
         }
 
-        // A client-pushed catalog entry: a real def name and label are short.
+        // Client-pushed, and both parts reach other players and world text, so they stay plain.
         public static bool CatalogEntryFits(string key, string value)
-            => !string.IsNullOrEmpty(key) && key.Length <= MaxDefLength
-            && !string.IsNullOrEmpty(value) && value.Length <= MaxLabelLength;
+            => IsDefName(key) && !string.IsNullOrEmpty(value) && value.Length <= MaxLabelLength && IsPlainLabel(value);
+
+        // '|' separates the fields of an item key and a weather pool entry.
+        private static bool IsPlainLabel(string s)
+        {
+            foreach (char c in s)
+                if (c == '<' || c == '>' || c == '|' || char.IsControl(c)) return false;
+            return true;
+        }
 
         // Never ends on half an emoji, which Colony Nexus Global cannot store.
         public static string Cap(string s, int maxLen)
@@ -54,6 +63,10 @@ namespace KMHServerAddon.Util
             if (s.Length <= maxLen) return s;
             return s.Substring(0, char.IsHighSurrogate(s[maxLen - 1]) ? maxLen - 1 : maxLen);
         }
+
+        // At most maxLen characters, ending in "…" when cut.
+        public static string Clip(string s, int maxLen)
+            => s == null || s.Length <= maxLen ? s : maxLen <= 1 ? "…".Substring(0, Math.Max(0, maxLen)) : Cap(s, maxLen - 1) + "…";
 
         public static bool Eq(string a, string b) => string.Equals(a ?? "", b ?? "", StringComparison.OrdinalIgnoreCase);
 

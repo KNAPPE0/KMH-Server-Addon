@@ -10,6 +10,8 @@ namespace KMHServerAddon.Features.Discord
     {
         public ulong  Id        { get; set; }
         public string Username  { get; set; } = "";
+        // "0" for a migrated account; an older account's tag, shown beside its name where it is confirmed.
+        public string Discriminator { get; set; } = "";
         // What a relayed line is signed with: a global name where there is one, otherwise the old name#discriminator.
         public string Display   { get; set; } = "";
         public bool   IsBot     { get; set; }
@@ -44,11 +46,11 @@ namespace KMHServerAddon.Features.Discord
     // Replies go back through whichever gateway delivered the message.
     internal sealed class KmhDiscordChannel
     {
-        private readonly Func<ulong, string, KmhEmbedSpec[], KmhComponentSpec, Task> _send;
+        private readonly Func<ulong, string, KmhComponentSpec, Task> _send;
         private readonly Func<ulong, string, IReadOnlyList<(string Name, byte[] Bytes)>, Task> _sendFiles;
 
         public KmhDiscordChannel(ulong id, bool isDirectMessage,
-            Func<ulong, string, KmhEmbedSpec[], KmhComponentSpec, Task> send,
+            Func<ulong, string, KmhComponentSpec, Task> send,
             Func<ulong, string, IReadOnlyList<(string Name, byte[] Bytes)>, Task> sendFiles = null)
         {
             Id = id;
@@ -75,7 +77,7 @@ namespace KMHServerAddon.Features.Discord
                 string card = DiscordCompactText.Render(all);
                 body = string.IsNullOrEmpty(text) ? card : DiscordCompactText.Cap(text + "\n" + card, DiscordCompactText.MaxChars);
             }
-            try { return _send(Id, body, null, components) ?? Task.CompletedTask; }
+            try { return _send(Id, body, components) ?? Task.CompletedTask; }
             catch (Exception) { return Task.CompletedTask; }
         }
 

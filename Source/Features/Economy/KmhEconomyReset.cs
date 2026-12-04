@@ -18,7 +18,6 @@ namespace KMHServerAddon.Features.Economy
         public KmhResetScope Scope       { get; set; } = KmhResetScope.Economy;
         public KmhResetPhase Phase       { get; set; } = KmhResetPhase.None;
         public long          StartedUtc  { get; set; }
-        public long          Generation  { get; set; }
         public List<string>  DoneSteps   { get; set; } = new List<string>();
     }
 
@@ -60,7 +59,7 @@ namespace KMHServerAddon.Features.Economy
                 = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         }
 
-        // Bumped once per completed reset, so an operation holding a pre-reset value is refused rather than applied.
+        // Moved only by a season reset or a restore, which restart object ids; one player's reset moves just GenerationOf.
         public static long Generation { get { lock (_lock) return _generation; } }
 
         // Per player: a global counter would refuse everyone's in-flight work whenever one player started a new colony.
@@ -197,7 +196,6 @@ namespace KMHServerAddon.Features.Economy
                     Scope      = scope,
                     Phase      = KmhResetPhase.Preparing,
                     StartedUtc = DateTime.UtcNow.Ticks,
-                    Generation = _generation + 1,
                 };
                 if (!SaveLocked()) { _active = null; reason = "the reset could not be written down"; return false; }
             }
@@ -215,7 +213,7 @@ namespace KMHServerAddon.Features.Economy
             Apply(op);
         }
 
-        public static void Run(string username, string saveId)
+        public static void Run(string username)
         {
             KmhResetOperation op;
             lock (_lock) op = _active;
@@ -323,7 +321,7 @@ namespace KMHServerAddon.Features.Economy
                     Sites.SiteStore.PurgeOwner(user, dryRun: false);
                     Sites.SiteStore.RemoveWorkerEverywhere(user);
                 }, Sites.SiteStore.SaveToDisk)) return;
-                if (!Step(op, StepRecovery,     () => Recovery.RecoveryStore.ClearUser(user),
+                if (!Step(op, StepRecovery,     () => Recovery.RecoveryStore.ClearUser(user, keepSaleTax: true),
                           Recovery.RecoveryStore.SaveToDisk)) return;
                 // An unacked delivery would hand the destroyed value straight back on the next join.
                 if (!Step(op, StepDeliveries,   () => Delivery.DeliveryStore.PurgeUser(user),
@@ -367,16 +365,13 @@ namespace KMHServerAddon.Features.Economy
                 if (idSaved)
                     lock (_lock)
                     {
-                        long was = _generation;
                         bool had = _userGeneration.TryGetValue(user, out long mine);
-                        _generation = Math.Max(_generation, op.Generation);
                         _userGeneration[user] = Math.Max(mine, _playerFloor) + 1;
                         op.Phase = KmhResetPhase.Complete;
                         closed = SaveLocked();
                         if (closed) _active = null;
                         else
                         {
-                            _generation = was;
                             if (had) _userGeneration[user] = mine; else _userGeneration.Remove(user);
                             op.Phase = KmhResetPhase.Finalizing;
                         }

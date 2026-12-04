@@ -32,16 +32,7 @@ namespace KMHServerAddon.Features.Quests
             return n;
         }
 
-        private static (long Silver, int Units) Holds(string user)
-        {
-            long s = 0; int i = 0;
-            foreach (Recovery.Dto.RecoveryRecord rec in Recovery.RecoveryStore.ForUser(user))
-            {
-                if (rec == null || rec.Status == "resolved") continue;
-                if (rec.Kind == "silver") s += rec.Silver; else if (rec.Payload != null) i += rec.Payload.StackCount;
-            }
-            return (s, i);
-        }
+        private static (long Silver, int Units) Holds(string user) => Recovery.RecoveryStore.HeldTotalsForTest(user);
 
         private static (long Silver, int Units) Total(string p, string c)
         {
@@ -153,11 +144,7 @@ namespace KMHServerAddon.Features.Quests
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             (bool, string) Cut(string action, string phase, bool restart)
             {
@@ -170,17 +157,18 @@ namespace KMHServerAddon.Features.Quests
                     (long s0, int u0) = Total(p, c);
                     long ps0 = TreasuryStore.GetPersonalSilver(p), cs0 = TreasuryStore.GetPersonalSilver(c);
                     int pu0 = SteelOf(p), cu0 = SteelOf(c);
-                    Action<string> die = ph => { if (ph == phase) throw new OperationCanceledException("selftest: process died at " + ph); };
-                    QuestStore.AtSubmitPhaseForTest = die;
-                    QuestStore.AtPayoutPhaseForTest = die;
+                    var cut = new Diagnostics.KmhSelfTestResult.CrashPoint(phase);
+                    QuestStore.AtSubmitPhaseForTest = cut.At;
+                    QuestStore.AtPayoutPhaseForTest = cut.At;
                     try { Act(action, p, c, id); } catch (OperationCanceledException) { }
                     finally { QuestStore.AtSubmitPhaseForTest = null; QuestStore.AtPayoutPhaseForTest = null; }
+                    if (phase != "none" && !cut.Fired) return (false, $"the {action} never reached '{phase}', so nothing was interrupted");
                     (long sCut, int uCut) = Total(p, c);
                     if (restart) Restart();
                     QuestStore.RecoverOnBoot();
                     QuestStore.RecoverOnBoot();
                     (long s1, int u1) = Total(p, c);
-                    (bool fin, string fd) = Final(action, p, c, id, ps0 - (action == "expire" || action == "cancel" ? 0 : 0), cs0, pu0, cu0);
+                    (bool fin, string fd) = Final(action, p, c, id, ps0, cs0, pu0, cu0);
                     bool ok = sCut == s0 && uCut == u0 && s1 == s0 && u1 == u0 && fin;
                     return (ok, $"conserved {s0}s/{u0} -> cut {sCut}/{uCut} -> recovered {s1}/{u1}; {fd}");
                 }
@@ -242,7 +230,7 @@ namespace KMHServerAddon.Features.Quests
                     if (id == 0) return (false, "prepare: " + why);
                     int pu0 = SteelOf(p), cu0 = SteelOf(c);
                     bool ok1;
-                    using (JsonFileStore.FailWritesForTest(f => f == KmhDataPaths.TreasuryFile ? "selftest" : null))
+                    using (JsonFileStore.FailWritesForTest(f => KmhDataPaths.IsTreasuryStorePath(f) ? "selftest" : null))
                         ok1 = QuestStore.Submit(c, id, out _);
                     bool untouched = SteelOf(p) == pu0 && SteelOf(c) == cu0 && QuestStore.StateForTest(id) == QuestEntry.StateClaimed;
                     bool later = QuestStore.Submit(c, id, out _);
@@ -278,9 +266,11 @@ namespace KMHServerAddon.Features.Quests
                     (long s0, int u0) = Total(p, c);
                     long ps0 = TreasuryStore.GetPersonalSilver(p), cs0 = TreasuryStore.GetPersonalSilver(c);
                     int pu0 = SteelOf(p), cu0 = SteelOf(c);
-                    QuestStore.AtSubmitPhaseForTest = ph => { if (ph == "handed-over") throw new OperationCanceledException("selftest"); };
+                    var cut = new Diagnostics.KmhSelfTestResult.CrashPoint("handed-over");
+                    QuestStore.AtSubmitPhaseForTest = cut.At;
                     try { QuestStore.Submit(c, id, out _); } catch (OperationCanceledException) { }
                     finally { QuestStore.AtSubmitPhaseForTest = null; }
+                    if (!cut.Fired) return (false, "the delivery never reached 'handed-over', so nothing was interrupted");
                     Restart();
                     QuestStore.RecoverOnBoot();
                     (long s1, int u1) = Total(p, c);
@@ -300,7 +290,7 @@ namespace KMHServerAddon.Features.Quests
                     if (id == 0) return (false, "prepare: " + why);
                     (long s0, int u0) = Total(p, c);
                     bool cancelled;
-                    using (JsonFileStore.FailWritesForTest(f => f == KmhDataPaths.TreasuryFile ? "selftest" : null))
+                    using (JsonFileStore.FailWritesForTest(f => KmhDataPaths.IsTreasuryStorePath(f) ? "selftest" : null))
                         cancelled = QuestStore.Cancel(p, id);
                     (long owedS, _) = QuestStore.OwedTotalsForTest(p);
                     int paid = QuestStore.RetryOwed();
@@ -327,7 +317,7 @@ namespace KMHServerAddon.Features.Quests
                     QuestStore.SaveToDisk();
                     Restart();
                     QuestStore.RecoverOnBoot();
-                    bool ok = dropped == 1 && TreasuryStore.GetPersonalSilver(p) == ps0 && QuestStore.OwedCountForTest == 0;
+                    bool ok = dropped == 1 && TreasuryStore.GetPersonalSilver(p) == ps0 && QuestStore.OwedCount == 0;
                     return (ok, $"dropped={dropped} posterSilver {ps0}->{TreasuryStore.GetPersonalSilver(p)}");
                 }
                 finally { Cleanup(p, c); }
@@ -369,6 +359,13 @@ namespace KMHServerAddon.Features.Quests
                       QuestStore.Submit(c, id, out _);
                       return QuestStore.ReleaseStaleReviews(DateTime.UtcNow.Ticks).Exists(x => x.Id == id);
                   }, "reopened"));
+            Check("Quest review: a re-sent proof does not restart the review clock",
+                  () => Review("review", (p, c, id) =>
+                  {
+                      QuestStore.BackdateReviewForTest(id, TimeSpan.FromHours(QuestsConfig.Current.ReviewTimeoutHours + 1));
+                      bool resent = QuestStore.SubmitProof(c, id, "proof again", "", out _);
+                      return resent && QuestStore.ReleaseStaleReviews(DateTime.UtcNow.Ticks).Exists(x => x.Id == id);
+                  }, "reopened"));
             Check("Quest review: a released submission's quest then expires and refunds the poster once",
                   () => Review("approve", (p, c, id) =>
                   {
@@ -394,7 +391,7 @@ namespace KMHServerAddon.Features.Quests
                         QuestStore.Submit(c, id, out _);
                     bool handedOver = QuestStore.StateForTest(id) == QuestEntry.StateClaimed && SteelOf(c) == cu0 - Qty;
                     if (!Economy.KmhEconomyReset.Begin(p, "", out string beginWhy)) return (false, "begin: " + beginWhy);
-                    Economy.KmhEconomyReset.Run(p, "");
+                    Economy.KmhEconomyReset.Run(p);
                     long paid = TreasuryStore.GetPersonalSilver(c) - cs0;
                     int steel = SteelOf(c);
                     bool ok = handedOver && !Economy.KmhEconomyReset.InProgress && paid == Bounty && steel == cu0 - Qty + BountySteel;

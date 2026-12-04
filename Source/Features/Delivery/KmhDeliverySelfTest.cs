@@ -13,11 +13,7 @@ namespace KMHServerAddon.Features.Delivery
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             // The offline runner never boots KmhDataMeta; without this no id below carries the namespace the first check needs.
             string bootedIdentity = KmhServerIdentity.Id;
@@ -150,6 +146,20 @@ namespace KMHServerAddon.Features.Delivery
                 bool ok = first != null && second != null && first.Id == second.Id && owed == 1;
                 return (ok, ok ? "the second caller got the first one's delivery"
                               : $"first={first?.Id ?? "null"}, second={second?.Id ?? "null"}, owed={owed} - ONE OPERATION PAID {owed} TIMES");
+            });
+
+            // One operation can pay two people (a sale's buyer and seller); each is owed their own delivery.
+            Check("Delivery: one operation owing two players mints one delivery each, not one shared", () =>
+            {
+                string a = User(), b = User(), op = "selftest-op-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                try
+                {
+                    OutboundDelivery da = DeliveryStore.OweOnce(a, 30, op), db = DeliveryStore.OweOnce(b, 40, op);
+                    OutboundDelivery again = DeliveryStore.OweOnce(a, 30, op);
+                    bool ok = da != null && db != null && da.Id != db.Id && db.Player == b && db.Silver == 40 && again?.Id == da.Id;
+                    return (ok, $"a={da?.Id} b={db?.Id} (player {db?.Player}, {db?.Silver}s) a-again={again?.Id}");
+                }
+                finally { DeliveryStore.PurgeUser(a); DeliveryStore.PurgeUser(b); }
             });
 
             Check("Delivery: a grant carrying more than one kind of value is refused, not half-landed", () =>
@@ -319,6 +329,22 @@ namespace KMHServerAddon.Features.Delivery
                               : $"heldBefore={heldBefore}, confirmed={confirmed}, prunable={prunable}, stable={stable}");
             });
 
+            Check("Link E/F: an ack re-sent after a crash between the two saves still closes the operation, for its owner only", () =>
+            {
+                string who = User(), other = User();
+                OutboundDelivery d = DeliveryStore.OweForOperation(who, KmhTxType.Withdrawal, "selftest", 120, null, null);
+                if (d == null) return (false, "could not open the operation");
+                KmhTransaction t = null;
+                foreach (KmhTransaction x in KmhTransactionRepository.ForPlayer(who)) if (x.DeliveryId == d.Id) t = x;
+                // The delivery's own save landed; the server died before the ledger's.
+                DeliveryStore.Ack(who, d.Id);
+                DeliveryHandler.Settle(other, d.Id);
+                bool othersIgnored = t != null && t.State == KmhTxState.Delivered;
+                DeliveryHandler.Settle(who, d.Id);
+                bool closed = t != null && t.State == KmhTxState.Confirmed;
+                return (othersIgnored && closed, $"another player's re-ack left it open={othersIgnored}; the owner's re-ack closed it={closed}");
+            });
+
             Check("Link F: a settled operation is still retained while its delivery is owed", () =>
             {
                 string who = User();
@@ -362,6 +388,56 @@ namespace KMHServerAddon.Features.Delivery
                 bool stillOwed = DeliveryStore.OwedFor(who).Count == 1;
                 return (!acked && stillOwed, !acked && stillOwed
                     ? "still owed until the ack is durable" : $"acked={acked}, stillOwed={stillOwed}");
+            });
+
+            Check("Delivery: a landed delivery keeps no saved item state, and a refused ack keeps all of it", () =>
+            {
+                string who = User();
+                try
+                {
+                    var stack = new Items.KmhThingPayload { DefName = "Steel", ScribeXml = "<savegame/>", StackCount = 1 };
+                    OutboundDelivery d = DeliveryStore.Owe(who, 0, null, new[] { stack }, "");
+                    if (d == null) return (false, "could not seed a delivery");
+                    bool refused;
+                    using (JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.DeliveryFile ? "injected: disk full" : null))
+                        refused = !DeliveryStore.Ack(who, d.Id);
+                    List<OutboundDelivery> owed = DeliveryStore.OwedFor(who);
+                    bool kept = owed.Count == 1 && owed[0].Payloads.Count == 1;
+                    bool acked = DeliveryStore.Ack(who, d.Id);
+                    bool dropped = d.Payloads.Count == 0;
+                    return (refused && kept && acked && dropped, $"refused={refused} keptForReplay={kept} acked={acked} droppedAfter={dropped}");
+                }
+                finally { DeliveryStore.PurgeUser(who); }
+            });
+
+            Check("Delivery: past the settled-row cap an ack is one write that trims the oldest settled row and keeps its own", () =>
+            {
+                string old = User(), who = User();
+                try
+                {
+                    int cap = DeliveryStore.MaxAckedRetainedForTest;
+                    DeliveryStore.SeedAckedForTest(old, Math.Max(0, cap - DeliveryStore.AckedCountForTest));
+                    if (DeliveryStore.AckedCountForTest != cap) return (false, $"seed: {DeliveryStore.AckedCountForTest} settled, cap {cap}");
+                    OutboundDelivery d = DeliveryStore.Owe(who, 40, null, null, "");
+                    if (d == null) return (false, "could not owe");
+                    int writes = 0;
+                    bool acked;
+                    using (JsonFileStore.FailWritesForTest(p => { if (p == KmhDataPaths.DeliveryFile) writes++; return null; }))
+                        acked = DeliveryStore.Ack(who, d.Id);
+                    bool keptOwn = DeliveryStore.HasRowForTest(d.Id);
+                    bool atCap = DeliveryStore.AckedCountForTest == cap;
+                    // The row being acked is never the one trimmed, even when it is the oldest settled row.
+                    var rows = new List<OutboundDelivery>
+                    {
+                        new OutboundDelivery { Id = "a", Acked = true }, new OutboundDelivery { Id = "o" },
+                        new OutboundDelivery { Id = "b", Acked = true }, new OutboundDelivery { Id = "c", Acked = true },
+                    };
+                    DeliveryStore.TrimAcked(rows, "a", 2);
+                    string left = string.Join(",", rows.ConvertAll(x => x.Id));
+                    bool ok = acked && writes == 1 && keptOwn && atCap && left == "a,o,c";
+                    return (ok, $"acked={acked} writes={writes} keptOwnRow={keptOwn} settled={DeliveryStore.AckedCountForTest}/{cap} trimmed[a*,o,b,c]->{left} (a,o,c expected)");
+                }
+                finally { DeliveryStore.PurgeUser(old); DeliveryStore.PurgeUser(who); }
             });
 
             return r;

@@ -20,11 +20,7 @@ namespace KMHServerAddon.Features.Sites
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             Check("Site matrix: every archetype at every site tier answers the road ladder the same way", () =>
             {
@@ -73,7 +69,7 @@ namespace KMHServerAddon.Features.Sites
                 {
                     if (SiteArchetypes.Normalize(a) != a) wrong.Add($"{a} does not normalize to itself");
                     if (SiteArchetypes.Normalize(a.ToUpperInvariant() + "  ") != a) wrong.Add($"{a} is case/space sensitive");
-                    if (string.IsNullOrEmpty(SiteArchetypes.DisplayName(a))) wrong.Add($"{a} has no display name");
+                    if (string.IsNullOrEmpty(SiteArchetypeRegistry.Get(a).DisplayName)) wrong.Add($"{a} has no display name");
 
                     string skill = SiteStore.SkillFor(a, SiteOutputFamilies.Crafted, "Crafting");
                     if (string.IsNullOrEmpty(skill)) wrong.Add($"{a} resolves no skill");

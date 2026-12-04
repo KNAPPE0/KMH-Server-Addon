@@ -85,8 +85,7 @@ namespace KMHServerAddon.Features.Global
         {
             get
             {
-                return Uri.TryCreate(GlobalConfigCheck.OfficialBaseUrl, UriKind.Absolute, out Uri u)
-                    ? u.Host : "global.knappe0.games";
+                return new Uri(GlobalConfigCheck.OfficialBaseUrl).Host;
             }
         }
 

@@ -10,7 +10,8 @@ namespace KMH.Sdk.Server.Apis
         /// <summary>Current silver balance for the user's vault. 0 if they have no vault yet.</summary>
         long GetSilver(string username);
 
-        /// <summary>Items in the user's vault as defName → quantity, as a snapshot the store cannot mutate.</summary>
+        /// <summary>Plain item stacks in the user's vault as item key → quantity, as a snapshot the store cannot mutate.</summary>
+        /// <remarks>A key is a defName, or <c>def|stuff|quality</c> for a made item; full-state goods (gear) are not listed.</remarks>
         IReadOnlyDictionary<string, int> GetItems(string username);
 
         /// <summary>Recent transactions, newest last, capped by the server's retention setting.</summary>
@@ -22,7 +23,7 @@ namespace KMH.Sdk.Server.Apis
         /// <summary>Take silver. Returns false if the user does not have enough; a vault never goes negative.</summary>
         bool WithdrawSilver(string username, int amount, string note = "");
 
-        /// <summary>Add an item stack to the vault.</summary>
+        /// <summary>Add an item stack to the vault; refused for silver, a malformed key, or an item that needs its full state.</summary>
         bool DepositItem(string username, string defName, int qty, string note = "");
 
         /// <summary>Take an item stack. Returns false if the quantity is not available; there are no partial withdrawals.</summary>

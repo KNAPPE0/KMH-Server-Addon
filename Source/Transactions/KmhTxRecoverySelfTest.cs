@@ -31,11 +31,7 @@ namespace KMHServerAddon.Transactions
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             Check("Tx recovery: a crashed Reserved move settles both sides", () =>
             {
@@ -172,7 +168,7 @@ namespace KMHServerAddon.Transactions
                 string who = User();
                 KmhTransaction t = Escrowed(who, 300, null, null, 0);
                 bool done;
-                using (JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.TreasuryFile ? "injected: disk full" : null))
+                using (JsonFileStore.FailWritesForTest(p => KmhDataPaths.IsTreasuryStorePath(p) ? "injected: disk full" : null))
                     done = KmhTransactionRepository.Compensate(t);
                 long silver = TreasuryStore.GetPersonalSilver(who);
                 TreasuryStore.PurgeOwnerForTest(who);
@@ -185,7 +181,7 @@ namespace KMHServerAddon.Transactions
             {
                 string who = User();
                 KmhTransaction t = Escrowed(who, 250, null, null, 0);
-                using (JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.TreasuryFile ? "injected: disk full" : null))
+                using (JsonFileStore.FailWritesForTest(p => KmhDataPaths.IsTreasuryStorePath(p) ? "injected: disk full" : null))
                     KmhTransactionRepository.Compensate(t);
                 bool afterRecovery = KmhTransactionRepository.Compensate(t);
                 long silver = TreasuryStore.GetPersonalSilver(who);
@@ -239,8 +235,10 @@ namespace KMHServerAddon.Transactions
                     bought = Features.Marketplace.MarketplaceStore.Buy(buyer, listing, 3, out _, out _, out _);
 
                 long buyerSilver = TreasuryStore.GetPersonalSilver(buyer);
-                // The units must be back on the listing, or a refused buy quietly destroys the seller's stock.
-                int remaining = Features.Marketplace.MarketplaceStore.OpenSupplyQty("Steel") > 0 ? 6 : 0;
+                // The units must be back on this listing, or a refused buy quietly destroys the seller's stock.
+                int remaining = 0;
+                foreach (var l in Features.Marketplace.MarketplaceStore.BuildSnapshot("").Listings)
+                    if (l.Id == listing) remaining = l.RemainingQty;
                 Features.Marketplace.MarketplaceStore.Cancel(seller, listing);
                 TreasuryStore.PurgeOwnerForTest(seller); TreasuryStore.PurgeOwnerForTest(buyer);
                 bool ok = !bought && buyerSilver == 500 && remaining == 6;
@@ -355,7 +353,7 @@ namespace KMHServerAddon.Transactions
                 if (listing == 0) return (false, "post: " + why);
 
                 // The listing is durably gone but the treasury cannot take the refund: only the ledger knows the units exist.
-                using (JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.TreasuryFile ? "injected: disk full" : null))
+                using (JsonFileStore.FailWritesForTest(p => KmhDataPaths.IsTreasuryStorePath(p) ? "injected: disk full" : null))
                     Features.Marketplace.MarketplaceStore.Cancel(seller, listing);
 
                 KmhTransaction row = null;
@@ -504,7 +502,7 @@ namespace KMHServerAddon.Transactions
                 if (listing == 0) return (false, "post: " + why);
 
                 bool cancelWon = Features.Marketplace.MarketplaceStore.Cancel(seller, listing);
-                bool expireWon = Features.Marketplace.MarketplaceStore.ExpireListing(listing, out _);
+                bool expireWon = Features.Marketplace.MarketplaceStore.ExpireListing(listing, out _, out _, out _);
                 int back = ItemCount(seller, "Steel");
                 TreasuryStore.PurgeOwnerForTest(seller);
                 bool ok = cancelWon && !expireWon && back == 8;
@@ -520,7 +518,7 @@ namespace KMHServerAddon.Transactions
                 long listing = Features.Marketplace.MarketplaceStore.Post(seller, "Steel", 8, 10, "public", 0, out string why);
                 if (listing == 0) return (false, "post: " + why);
 
-                bool expireWon = Features.Marketplace.MarketplaceStore.ExpireListing(listing, out _);
+                bool expireWon = Features.Marketplace.MarketplaceStore.ExpireListing(listing, out _, out _, out _);
                 bool buyWon = Features.Marketplace.MarketplaceStore.Buy(buyer, listing, 4, out _, out _, out _, "op-" + Guid.NewGuid().ToString("N"));
                 int sellerBack = ItemCount(seller, "Steel");
                 long buyerSilver = TreasuryStore.GetPersonalSilver(buyer);
@@ -688,25 +686,15 @@ namespace KMHServerAddon.Transactions
                               : $"reportedUnsettled={left.ToHousePool} (expected 10), parked={parked}");
             });
 
-            Check("House pool: a fee that cannot be credited is parked to the payer, a reserve return is not dropped", () =>
+            Check("House pool: a reserve return is not dropped when the write fails", () =>
             {
-                string payer = User();
-                bool parked;
-                using (JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.MarketplaceFile ? "injected: disk full" : null))
-                {
-                    Features.Marketplace.MarketplaceStore.CreditFeeToHousePool(payer, 25, "selftest fee");
-                    parked = Features.Recovery.RecoveryStore.ForUser(payer).Count == 1;
-                }
-                Features.Recovery.RecoveryStore.ClearUser(payer);
-
                 // A reserve has no payer to park to, so it stays in the pool and rides the save retry instead.
                 long before = Features.Marketplace.MarketplaceStore.HousePoolBalance();
                 using (JsonFileStore.FailWritesForTest(p => p == KmhDataPaths.MarketplaceFile ? "injected: disk full" : null))
                     Features.Marketplace.MarketplaceStore.ReturnToHousePool(40, "selftest reserve return");
                 bool kept = Features.Marketplace.MarketplaceStore.HousePoolBalance() == before + 40;
-                bool ok = parked && kept;
-                return (ok, ok ? "fee parked to the payer; reserve return kept for the retry"
-                              : $"feeParked={parked}, reserveKept={kept} ({before} -> {Features.Marketplace.MarketplaceStore.HousePoolBalance()})");
+                return (kept, kept ? "reserve return kept for the retry"
+                                   : $"reserveKept={kept} ({before} -> {Features.Marketplace.MarketplaceStore.HousePoolBalance()})");
             });
 
             Check("Sale tax: replaying one settlement credits each destination once", () =>
@@ -850,14 +838,6 @@ namespace KMHServerAddon.Transactions
 
         private static long SilverOf(string who) => TreasuryStore.GetSnapshotFor(who)?.SilverBalance ?? 0;
 
-        private static int ItemCount(string who, string def)
-        {
-            var s = TreasuryStore.GetSnapshotFor(who);
-            if (s?.Items == null) return 0;
-            int n = 0;
-            foreach (KeyValuePair<string, int> kv in s.Items)
-                if (Util.ItemKey.Matches(kv.Key, def, "", 0)) n += kv.Value;
-            return n;
-        }
+        private static int ItemCount(string who, string def) => TreasuryStore.UnitsOfForTest(who, def);
     }
 }

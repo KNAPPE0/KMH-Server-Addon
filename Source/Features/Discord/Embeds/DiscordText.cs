@@ -25,6 +25,9 @@
             return t;
         }
 
+        // A look-alike backtick cannot close the span; zero-width spaces would be stripped by the compact renderer.
+        public static string InCode(string s) => OneLine(s).Replace('`', (char)0x02CB);
+
         // A zero-width space after the @, which kills the ping while still reading as the text the player typed.
         public static string NoMentions(string s) => (s ?? "").Replace("@", "@​");
 

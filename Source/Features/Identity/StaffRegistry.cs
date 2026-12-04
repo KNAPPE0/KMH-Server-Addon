@@ -8,11 +8,19 @@ namespace KMHServerAddon.Features.Identity
     // Stamped onto outbound snapshots rather than stored, so no import or hand-edited save can smuggle a role in.
     internal static class StaffRegistry
     {
+        // The badge a player shows: their authority, unless the owner hides badges.
         public static string RoleFor(string username)
+        {
+            StaffConfig cfg = StaffConfig.Current;
+            return cfg == null || !cfg.ShowStaffBadges ? StaffRoles.None : AuthorityOf(username);
+        }
+
+        // What a player may do. Never read through RoleFor: hiding badges must not strip moderators of their powers.
+        public static string AuthorityOf(string username)
         {
             if (string.IsNullOrWhiteSpace(username)) return StaffRoles.None;
             StaffConfig cfg = StaffConfig.Current;
-            if (cfg == null || !cfg.ShowStaffBadges) return StaffRoles.None;
+            if (cfg == null) return StaffRoles.None;
             return Resolve(username, cfg, cfg.TreatRwtAdminsAsStaff && IsRwtAdmin(username));
         }
 

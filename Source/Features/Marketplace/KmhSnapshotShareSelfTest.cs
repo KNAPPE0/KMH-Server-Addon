@@ -29,8 +29,10 @@ namespace KMHServerAddon.Features.Marketplace
             r.Add(("Share key: null seller set still yields a guild key",
                    Guilds.GuildVisibility.SnapshotShareKey("bob", null) != null, ""));
 
+            // A stored set could go stale against the listings; a derived one is built afresh each time it is asked for.
             HashSet<string> derived = MarketplaceStore.SellersWithGuildOnlyListings();
-            r.Add(("Share key: seller set is derived, never stored", derived != null, $"{derived.Count} seller(s)"));
+            r.Add(("Share key: seller set is derived, never stored",
+                   derived != null && !ReferenceEquals(derived, MarketplaceStore.SellersWithGuildOnlyListings()), $"{derived?.Count} seller(s)"));
 
             // A hook decides per viewer for reasons core cannot see, so sharing fails closed while one is registered.
             r.Add(("Share key: a visibility hook disables sharing entirely",

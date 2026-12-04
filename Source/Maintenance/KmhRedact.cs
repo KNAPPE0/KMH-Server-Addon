@@ -32,6 +32,14 @@ namespace KMHServerAddon.Maintenance
 
         internal static void ClearSecrets() { lock (_knownSecrets) _knownSecrets.Clear(); }
 
+        // A suite that clears the list for its own probes hands the server's registered secrets back when it ends.
+        internal static IDisposable SecretsScopeForTest()
+        {
+            string[] had;
+            lock (_knownSecrets) { had = new string[_knownSecrets.Count]; _knownSecrets.CopyTo(had); }
+            return Diagnostics.KmhSelfTestResult.OnDispose(() => { lock (_knownSecrets) { _knownSecrets.Clear(); _knownSecrets.UnionWith(had); } });
+        }
+
         internal static bool IsSensitiveKey(string key)
         {
             if (string.IsNullOrWhiteSpace(key)) return false;
@@ -48,7 +56,7 @@ namespace KMHServerAddon.Maintenance
             {
                 JToken root = JToken.Parse(json);
                 Walk(root);
-                return Text(root.ToString(formatting));
+                return Text(Util.KmhJsonText.Of(root, formatting));
             }
             catch { return Text(json); }
         }
@@ -121,5 +129,23 @@ namespace KMHServerAddon.Maintenance
                        && a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? AddressMask : v;
             });
         }
+
+        internal const string PathMask = "[path]";
+
+        private static readonly Regex WindowsFolders = new Regex(
+            @"(?<![\w.])(?:[A-Za-z]:|\\\\[^\\/\s'""]+)[\\/](?:[^\\/:*?""<>|\r\n']+[\\/])+", RegexOptions.CultureInvariant);
+
+        private static readonly Regex UnixFolders = new Regex(@"(?<![\w.:/~\\-])/(?:[^/\s'""<>|:]+/)+", RegexOptions.CultureInvariant);
+
+        // A folder can be the owner's OS account name; the file name stays because it says what failed.
+        internal static string Paths(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return text ?? "";
+            string outp = WindowsFolders.Replace(text, m => PathMask + m.Value[m.Value.Length - 1]);
+            return UnixFolders.Replace(outp, m => PathMask + "/");
+        }
+
+        // Text leaving this machine: no player address and no host folder.
+        internal static string Outward(string text) => Paths(Addresses(text));
     }
 }

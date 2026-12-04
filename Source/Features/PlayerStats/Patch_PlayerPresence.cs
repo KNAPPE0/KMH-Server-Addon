@@ -17,7 +17,7 @@ namespace KMHServerAddon.Features.PlayerStats.Patches
                 if (string.IsNullOrEmpty(username)) return;
                 PlayerStatsStore.EnsurePlayer(username);
                 PlayerStatsStore.TouchSeen(username);
-                PlayerStatsStore.BeginSession(username);
+                PlayerStatsStore.BeginSession(username, client);
             }
             catch (Exception ex) { ServerLog.Error("Presence: login stamp threw", ex); }
         }
@@ -32,7 +32,7 @@ namespace KMHServerAddon.Features.PlayerStats.Patches
             try
             {
                 string username = client?.GetData<UserFile>()?.Username;
-                PlayerStatsStore.RollSession(username, ending: true);
+                PlayerStatsStore.RollSession(username, ending: true, owner: client);
                 PlayerStatsStore.TouchSeen(username);
             }
             catch (Exception ex) { ServerLog.Error("Presence: disconnect stamp threw", ex); }

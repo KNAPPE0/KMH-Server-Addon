@@ -25,13 +25,13 @@ namespace KMHServerAddon.Features.Global
             {
                 try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
                 catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-                finally { KmhGlobalRegistrar.ClearRevokedForTest(); KmhGlobalRegistrar.Reset(); }
+                finally { KmhGlobalRegistrar.ClearRevoked(); KmhGlobalRegistrar.Reset(); }
             }
 
             Check("Global: a revoked registration stops the server acting registered", () =>
             {
                 KmhGlobalRegistrar.Reset();
-                KmhGlobalRegistrar.ClearRevokedForTest();
+                KmhGlobalRegistrar.ClearRevoked();
                 KmhGlobalRegistrar.NoteSuccess();
                 bool liveBefore = KmhGlobalRegistrar.State == GlobalLinkState.Live
                                && !KmhGlobalRegistrar.IsRevoked;
@@ -54,12 +54,12 @@ namespace KMHServerAddon.Features.Global
                                                 "KMH-SRV-316", "KMH-SRV-CLOCK-SKEW", "KMH-SRV-999" })
                 {
                     KmhGlobalRegistrar.Reset();
-                    KmhGlobalRegistrar.ClearRevokedForTest();
+                    KmhGlobalRegistrar.ClearRevoked();
                     KmhGlobalRegistrar.NoteFailure(Refused(code));
                     if (KmhGlobalRegistrar.IsRevoked) stillLinked.Add(code);
                 }
                 KmhGlobalRegistrar.Reset();
-                KmhGlobalRegistrar.ClearRevokedForTest();
+                KmhGlobalRegistrar.ClearRevoked();
                 KmhGlobalRegistrar.NoteFailure(GlobalCallResult.Offline("no route"));
                 bool outageOk = !KmhGlobalRegistrar.IsRevoked
                              && KmhGlobalRegistrar.State == GlobalLinkState.Unreachable;
@@ -72,7 +72,7 @@ namespace KMHServerAddon.Features.Global
             Check("Global: a revocation is sticky and is announced once, not on every beat", () =>
             {
                 KmhGlobalRegistrar.Reset();
-                KmhGlobalRegistrar.ClearRevokedForTest();
+                KmhGlobalRegistrar.ClearRevoked();
                 KmhGlobalRegistrar.NoteFailure(Refused(Revoked));
                 bool first = KmhGlobalRegistrar.IsRevoked;
 
@@ -104,7 +104,7 @@ namespace KMHServerAddon.Features.Global
             Check("Global: a sequence Global has already seen is adopted, not retried forever", () =>
             {
                 KmhGlobalRegistrar.Reset();
-                KmhGlobalRegistrar.ClearRevokedForTest();
+                KmhGlobalRegistrar.ClearRevoked();
                 long mine = KmhGlobalRegistrar.NextSequence();
 
                 KmhGlobalRegistrar.NoteFailure(Refused(SequenceGap, ("last_accepted", "500")));
@@ -128,7 +128,7 @@ namespace KMHServerAddon.Features.Global
             Check("Global: a run of failures backs off instead of retrying at the same rate", () =>
             {
                 KmhGlobalRegistrar.Reset();
-                KmhGlobalRegistrar.ClearRevokedForTest();
+                KmhGlobalRegistrar.ClearRevoked();
                 var seen = new List<int>();
                 for (int i = 0; i < 8; i++)
                 {
@@ -154,22 +154,27 @@ namespace KMHServerAddon.Features.Global
                 // Side effects invisible in registrar state, so only an IL check catches their removal.
                 List<string> calls = Maintenance.KmhIlReader.CallsMadeBy(
                     "KMHServerAddon.Features.Global.KmhGlobalRegistrar", "Revoked");
-                bool stopsService = calls.Contains("Stop");
+                List<string> qualified = Maintenance.KmhIlReader.QualifiedCallsMadeBy(
+                    "KMHServerAddon.Features.Global.KmhGlobalRegistrar", "Revoked");
+                bool stopsService = qualified.Contains("KmhGlobalService.StopHeartbeat") && !qualified.Contains("KmhGlobalService.Stop")
+                                 && !qualified.Contains("KmhIdentityChange.Stop")
+                                 && !Maintenance.KmhIlReader.QualifiedCallsMadeBy("KMHServerAddon.Features.Global.KmhGlobalService", "StopHeartbeat").Contains("KmhIdentityChange.Stop")
+                                 && Maintenance.KmhIlReader.QualifiedCallsMadeBy("KMHServerAddon.Features.Global.KmhGlobalService", "Stop").Contains("KmhIdentityChange.Stop");
                 // The early-out reads the flag before setting it, so a repeat beat cannot re-announce.
                 bool readsFlagFirst = calls.Contains("get_IsRevoked");
                 bool warns = calls.Contains("Warn");
 
                 bool ok = stopsService && readsFlagFirst && warns;
-                return (ok, ok ? "stops the service, warns the owner, and only on the first refusal"
-                              : $"stopsService={stopsService}, checksFlagBeforeSetting={readsFlagFirst}, warns={warns} "
-                                + $"(calls: {string.Join(", ", calls)})");
+                return (ok, ok ? "stops the beats but not a pending rebind's poll, warns the owner, and only on the first refusal"
+                              : $"stopsBeatsOnly={stopsService}, checksFlagBeforeSetting={readsFlagFirst}, warns={warns} "
+                                + $"(calls: {string.Join(", ", qualified)})");
             });
 
             Check("Global: an outage reads as unreachable, never as a refusal", () =>
             {
                 // Unreachable retries; refused needs an owner.
                 KmhGlobalRegistrar.Reset();
-                KmhGlobalRegistrar.ClearRevokedForTest();
+                KmhGlobalRegistrar.ClearRevoked();
                 KmhGlobalRegistrar.NoteFailure(GlobalCallResult.Offline("dns"));
                 bool unreachable = KmhGlobalRegistrar.State == GlobalLinkState.Unreachable;
                 string text = KmhGlobalRegistrar.OwnerDiagnostic();

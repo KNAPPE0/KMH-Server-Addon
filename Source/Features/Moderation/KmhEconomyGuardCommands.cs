@@ -99,13 +99,14 @@ namespace KMHServerAddon.Features.Moderation
             foreach (string guild in Guilds.Contributions.KmhGuildContributionLedger.GuildsOf(f.Username))
             {
                 if (Treasury.TreasuryStore.KnowsGuildTxnMarker(guild, marker)) { reply($"  guild '{guild}': already taken back."); continue; }
-                long given = Guilds.Contributions.KmhGuildContributionLedger
-                    .SummaryFor(guild, f.Username, Guilds.GuildStore.EarliestJoinTicks(guild)).Silver;
+                // A season reset emptied the vault, so donations from before it are not in there to take back.
+                long since = Math.Max(Guilds.GuildStore.EarliestJoinTicks(guild), Seasons.SeasonStore.SeasonStartedTicks);
+                long given = Guilds.Contributions.KmhGuildContributionLedger.SummaryFor(guild, f.Username, since).Silver;
                 if (given <= 0) continue;
                 guilds++;
                 long held = Treasury.TreasuryStore.GetGuildSilver(guild);
                 int take = (int)Math.Min(int.MaxValue, Math.Min(given, held));
-                reply($"  guild '{guild}': donated {Fmt(given)} (net of returns), vault holds {Fmt(held)} -> {(commit ? "taking" : "would take")} {Fmt(take)}"
+                reply($"  guild '{guild}': donated {Fmt(given)} this season (net of returns), vault holds {Fmt(held)} -> {(commit ? "taking" : "would take")} {Fmt(take)}"
                     + (take < given ? $" ({Fmt(given - take)} already spent by the guild)" : ""));
                 if (!commit || take <= 0) continue;
                 if (Treasury.TreasuryStore.WithdrawGuildSilverOnce(guild, marker, take, actor, $"clawback of {f.Username}'s donations (frozen by staff)"))

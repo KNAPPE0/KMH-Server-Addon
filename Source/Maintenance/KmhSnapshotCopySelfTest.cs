@@ -12,10 +12,57 @@ namespace KMHServerAddon.Maintenance
             r.AddRange(AuctionChecks());
             r.AddRange(GuildChecks());
             r.AddRange(WorldQuestChecks());
+            r.AddRange(QuestChecks());
             r.AddRange(MarketplaceChecks());
             r.AddRange(TreasuryChecks());
+            r.AddRange(SeasonChecks());
+            r.AddRange(PlayerStatsChecks());
             r.AddRange(PersistedComparerChecks());
             r.AddRange(SerializerMutationCheck());
+            return r;
+        }
+
+        // Every field set by reflection, so a field added later is covered without editing this fixture.
+        private static List<(string, bool, string)> PlayerStatsChecks()
+        {
+            var e = new Features.PlayerStats.Dto.PlayerLeaderboardEntry();
+            int n = 0;
+            foreach (System.Reflection.PropertyInfo p in e.GetType().GetProperties())
+            {
+                if (!p.CanWrite) continue;
+                n++;
+                if (p.PropertyType == typeof(string)) p.SetValue(e, "v" + n);
+                else if (p.PropertyType == typeof(long)) p.SetValue(e, 1000L + n);
+                else if (p.PropertyType == typeof(int)) p.SetValue(e, 1000 + n);
+                else if (p.PropertyType == typeof(bool)) p.SetValue(e, true);
+            }
+            e.Settlements = new List<Features.PlayerStats.Dto.SettlementReport> { new Features.PlayerStats.Dto.SettlementReport { Name = "Haven", Wealth = 5, Population = 3 } };
+            var copy = Features.PlayerStats.PlayerStatsStore.Copy(e);
+            return KmhCopyCoverage.Check("PlayerStats", e, copy);
+        }
+
+        // A season roll raises a server record in place, so two snapshots must never share one.
+        private static List<(string, bool, string)> SeasonChecks()
+        {
+            var r = new List<(string, bool, string)>();
+            string file = Persistence.KmhDataPaths.SeasonsFile;
+            Features.Seasons.SeasonStore.SaveToDisk();
+            byte[] keep = System.IO.File.Exists(file) ? System.IO.File.ReadAllBytes(file) : null;
+            try
+            {
+                var record = new Features.Seasons.Dto.SeasonRecordDto { Category = "Richest Colony", Holder = "Ada", Value = 5, Season = 2 };
+                Persistence.JsonFileStore.Save(file, new { CurrentSeason = 3, ServerRecords = new[] { record } });
+                Features.Seasons.SeasonStore.LoadFromDisk();
+                var a = Features.Seasons.SeasonStore.BuildSnapshot().ServerRecords;
+                var b = Features.Seasons.SeasonStore.BuildSnapshot().ServerRecords;
+                bool own = a.Count == 1 && b.Count == 1 && !ReferenceEquals(a[0], b[0]) && a[0].Holder == "Ada" && a[0].Value == 5;
+                r.Add(("Seasons: each archive snapshot carries its own server records", own, $"records={a.Count}/{b.Count}"));
+            }
+            finally
+            {
+                if (keep != null) System.IO.File.WriteAllBytes(file, keep);
+                Features.Seasons.SeasonStore.LoadFromDisk();
+            }
             return r;
         }
 
@@ -99,14 +146,25 @@ namespace KMHServerAddon.Maintenance
                    missing.Count == 0,
                    missing.Count == 0 ? "" : $"renamed or gone: {string.Join(", ", missing)}"));
 
-            var snap = Features.Treasury.TreasuryStore.GetSnapshotFor("kmh-copy-coverage-probe");
-            r.Add(("Treasury: a snapshot withholds server-only bookkeeping",
-                   snap != null && (snap.RecentCommittedTxns == null || snap.RecentCommittedTxns.Count == 0)
-                   && (snap.CommittedDeposits == null || snap.CommittedDeposits.Count == 0)
-                   && (snap.PendingTakes == null || snap.PendingTakes.Count == 0)
-                   && (snap.LedgerGenerations == null || snap.LedgerGenerations.Count == 0)
-                   && snap.LastSaveGeneration == 0,
-                   "reading a treasury must also not create one"));
+            // A vault that really holds bookkeeping, or an empty one would pass however the copy behaved.
+            string who = "kmh-copy-coverage-" + System.Guid.NewGuid().ToString("N").Substring(0, 8);
+            try
+            {
+                Features.Treasury.TreasuryStore.BeginPendingDeposit(who, new Features.Treasury.Dto.PendingDeposit
+                    { TxnId = "copy-probe", Kind = Features.Treasury.Dto.PendingDeposit.KindSilver, Silver = 5 });
+                Features.Treasury.TreasuryStore.ConfirmDeposits(who, new[] { "copy-probe" });
+                int held = Features.Treasury.TreasuryStore.CommittedCountForTest(who);
+                var snap = Features.Treasury.TreasuryStore.GetSnapshotFor(who);
+                r.Add(("Treasury: a snapshot withholds server-only bookkeeping",
+                       held > 0 && snap != null && snap.SilverBalance == 5
+                       && (snap.RecentCommittedTxns == null || snap.RecentCommittedTxns.Count == 0)
+                       && (snap.CommittedDeposits == null || snap.CommittedDeposits.Count == 0)
+                       && (snap.PendingTakes == null || snap.PendingTakes.Count == 0)
+                       && (snap.LedgerGenerations == null || snap.LedgerGenerations.Count == 0)
+                       && snap.LastSaveGeneration == 0,
+                       $"vault holds {held} bookkeeping row(s); the copy shows {snap?.RecentCommittedTxns?.Count ?? 0}/{snap?.CommittedDeposits?.Count ?? 0}"));
+            }
+            finally { Features.Treasury.TreasuryStore.PurgeOwnerForTest(who); }
             return r;
         }
 
@@ -132,6 +190,22 @@ namespace KMHServerAddon.Maintenance
                    && copy.Contributors["Ada"] == 12 && copy.ContributorFirstUtc["Ada"] == 3,
                    "serialization runs after the store lock is released"));
             return r;
+        }
+
+        private static List<(string, bool, string)> QuestChecks()
+        {
+            var q = new Features.Quests.Dto.QuestEntry
+            {
+                Id = 7, Kind = "hunt", State = "claimed", Visibility = "guild_only", PosterUsername = "Ada", PosterTreasuryKey = "ada",
+                Title = "t", Description = "d", BountySilver = 50, BountyItems = new Dictionary<string, int>(System.StringComparer.OrdinalIgnoreCase) { ["Steel"] = 3 },
+                TargetItemDefName = "Steel", TargetItemQty = 4, TargetQualityIndex = 5, TargetTreasuryKey = "bob",
+                PostedUtcTicks = 11, ExpiresUtcTicks = 22, ClaimedByUsername = "Bob", ClaimedUtcTicks = 33, CompletedUtcTicks = 44,
+                EscortPickupTile = 1, EscortDropoffTile = 2, EscortTargetDescription = "e", DefendColonyTile = 3, DefendDurationGameTicks = 55,
+                HuntTargetKind = "pawn_kind", HuntTargetDefName = "Boomalope", HuntTargetCount = 6, BuildAtTile = 4, BuildStructureDefName = "Wall",
+                BuildCount = 7, ProofText = "p", ProofImageUrl = "https://x", ProofSubmittedUtcTicks = 66, ReviewState = "pending",
+                ReviewNote = "n", ReviewSubmittedUtcTicks = 77,
+            };
+            return KmhCopyCoverage.Check("Quests", q, Features.Quests.QuestStore.CopyForTest(q));
         }
 
         private static List<(string, bool, string)> WantChecks()

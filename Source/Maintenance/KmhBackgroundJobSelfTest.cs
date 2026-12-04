@@ -16,19 +16,22 @@ namespace KMHServerAddon.Maintenance
             ("persistence-retry",  "retrying an unwritable store is how a persistence freeze ENDS"),
             ("expiry-sweep",       "its snapshot/prune/export duties must survive a freeze; the value half asks admission itself"),
             ("chat-save",          "saving what is already in memory moves no value"),
+            ("notices-save",       "writes acknowledgements already applied in memory; moves no value"),
+            ("world-save",         "writes hunt and build tallies already applied in memory; moves no value"),
             ("playerstats-save",   "writes display stats already in memory; moves no value"),
             ("video-cache-sweep",  "a file cache, not authoritative state"),
             ("history-prune",      "trims history rows, moves no value"),
+            ("treasury-check",     "writes a vault change already committed in memory; moves no value"),
+            ("treasury-blob-sweep","deletes payload files no vault references; moves no value"),
+            ("scheduled-backup",   "only reads, and a freeze is exactly when an owner wants a recent backup"),
+            ("discord-live",       "posts boards built from state; moves no value"),
+            ("discord-activity",   "flushes queued Discord posts; moves no value"),
         };
 
         public static List<(string Name, bool Ok, string Detail)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
             Type jobType = typeof(KmhScheduler).GetNestedType("Job", BindingFlags.NonPublic);
             MethodInfo mayRun = typeof(KmhScheduler).GetMethod("MayRun",
@@ -81,20 +84,31 @@ namespace KMHServerAddon.Maintenance
                               : $"before={before}, barredWhileDegraded={barred}, retryRan={retryStillRuns}");
             });
 
-            Check("Jobs: every registered job declares which side it is on", () =>
+            Check("Jobs: every job registered in the source is classified here, on the side it registers as", () =>
             {
-                // The compiler already forces the argument; this catches a job registered under a name nobody classified.
-                var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (string s in MutatingJobs) known.Add(s);
-                foreach ((string n, string _) in InfrastructureJobs) known.Add(n);
+                // Read from the registration sites, so it holds in the gate, where nothing has registered a job.
+                string root = KmhSourceProbe.SourceRoot();
+                if (root == null) return (false, Diagnostics.KmhSelfTestResult.SkipPrefix + "no source tree beside this build");
+                var rx = new System.Text.RegularExpressions.Regex(@"KmhScheduler\.Register\(\s*""([^""]+)""[^;]*?KmhJobKind\.(\w+)",
+                                                                  System.Text.RegularExpressions.RegexOptions.Singleline);
+                var registered = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string f in System.IO.Directory.EnumerateFiles(root, "*.cs", System.IO.SearchOption.AllDirectories))
+                {
+                    if (f.Contains(System.IO.Path.DirectorySeparatorChar + "obj" + System.IO.Path.DirectorySeparatorChar)
+                     || f.Contains(System.IO.Path.DirectorySeparatorChar + "bin" + System.IO.Path.DirectorySeparatorChar)) continue;
+                    foreach (System.Text.RegularExpressions.Match m in rx.Matches(KmhSourceProbe.Code(System.IO.File.ReadAllText(f))))
+                        registered[m.Groups[1].Value] = m.Groups[2].Value;
+                }
+                var expected = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string s in MutatingJobs) expected[s] = nameof(KmhJobKind.Mutating);
+                foreach ((string n, string _) in InfrastructureJobs) expected[n] = nameof(KmhJobKind.Infrastructure);
 
-                var unlisted = new List<string>();
-                foreach ((string name, int _, int __, string ___, int ____) in KmhScheduler.Describe())
-                    if (!known.Contains(name)) unlisted.Add(name);
-
-                return (unlisted.Count == 0,
-                        unlisted.Count == 0 ? $"{known.Count} job(s) classified, none unlisted"
-                                            : "not classified: " + string.Join(", ", unlisted));
+                var wrong = new List<string>();
+                foreach (KeyValuePair<string, string> kv in registered)
+                    if (!expected.TryGetValue(kv.Key, out string side) || side != kv.Value) wrong.Add($"{kv.Key}={kv.Value}");
+                foreach (string n in expected.Keys) if (!registered.ContainsKey(n)) wrong.Add($"{n} (listed, never registered)");
+                return (registered.Count > 0 && wrong.Count == 0,
+                        wrong.Count == 0 ? $"{registered.Count} registration(s), all classified on their side" : "wrong: " + string.Join(", ", wrong));
             });
 
             Check("Jobs: the world engine and the frontier director are on the value-moving side", () =>

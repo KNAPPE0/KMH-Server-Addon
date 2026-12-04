@@ -69,21 +69,20 @@ namespace KMHServerAddon.Features.Moderation
             }
         }
 
-        // A network ban matches the Global account this name last verified as, so skipping the ticket does not skip it.
+        // Bans first, so a name the shape checks choke on cannot skip them; both match the Global account this name last verified as.
         internal static string RefusalFor(string username, string ip, long nowUnix)
         {
-            if (IsReservedName(username)) return "that name is reserved for Colony Nexus itself";
-            string staff = StaffLookAlike(username, Identity.StaffConfig.Current);
-            if (staff != null) return $"that name is too close to this server's staff member {staff}";
-
-            BanEntry hit = BanStore.Find(username, "", ip, nowUnix);
+            string known = Global.KmhKnownIdentities.IdFor(username);
+            BanEntry hit = BanStore.Find(username, known, ip, nowUnix);
             if (hit != null) return string.IsNullOrEmpty(hit.Reason) ? "banned here" : hit.Reason;
 
-            string known = Global.KmhKnownIdentities.IdFor(username);
             Global.NetworkBanEntry net = known.Length > 0 ? Global.KmhNetworkBans.Find(known, nowUnix) : null;
             if (net != null) return "banned from official servers (account last verified as this name)"
                                   + (string.IsNullOrEmpty(net.Reason) ? "" : $" - {net.Reason}");
-            return null;
+
+            if (IsReservedName(username)) return "that name is reserved for Colony Nexus itself";
+            string staff = StaffLookAlike(username, Identity.StaffConfig.Current);
+            return staff != null ? $"that name is too close to this server's staff member {staff}" : null;
         }
     }
 }

@@ -44,7 +44,7 @@ namespace KMHServerAddon.Features.Chat
             reason = null;
             if (string.IsNullOrEmpty(from))          { reason = "No sender.";      return null; }
             if (!ChatChannels.IsWellFormed(channel)) { reason = "Unknown channel."; return null; }
-            string body = Clamp(Sanitize(bodyIn), MaxMessageLength);
+            string body = Normalize(bodyIn);
             if (string.IsNullOrEmpty(body))         { reason = "Empty message.";  return null; }
 
             long now = DateTime.UtcNow.Ticks;
@@ -86,7 +86,7 @@ namespace KMHServerAddon.Features.Chat
         {
             List<ChatMessage> outList = new List<ChatMessage>();
             if (!ChatChannels.IsWellFormed(channel)) return outList;
-            long cutoff = RetentionHours > 0 ? DateTime.UtcNow.Ticks - TimeSpan.FromHours(RetentionHours).Ticks : long.MinValue;
+            long cutoff = DateTime.UtcNow.Ticks - TimeSpan.FromHours(RetentionHours).Ticks;
             lock (_lock)
                 if (_byChannel.TryGetValue(channel, out List<ChatMessage> ring))
                     foreach (ChatMessage m in ring) if (m.SentUtcTicks >= cutoff) outList.Add(m);
@@ -185,7 +185,7 @@ namespace KMHServerAddon.Features.Chat
         private static bool AllowSendLocked(string from, long now)
             => _recentSends.Allow(from, now, MaxSendsPerWindow, SendWindowSeconds);
 
-        internal static string Normalize(string s) => Clamp(Sanitize(s), MaxMessageLength);
+        internal static string Normalize(string s) => Util.KmhSafe.Cap(Sanitize(s), MaxMessageLength);
 
         private static string Sanitize(string s)
         {
@@ -195,13 +195,11 @@ namespace KMHServerAddon.Features.Chat
             return sb.ToString().Trim();
         }
 
-        private static string Clamp(string s, int max) => string.IsNullOrEmpty(s) ? "" : (s.Length > max ? s.Substring(0, max) : s);
-
         // The empty state is written through, so the wipe is deliberate rather than something a restart could undo.
         public static void ClearForNewSeason()
         {
-            lock (_lock) { _byChannel.Clear(); _recentSends.Clear(); _nextId = 1; }
-            // Ids restart at 1, so a kept relay mapping would let a Discord delete remove an unrelated new line.
+            // Ids keep counting: connected clients still hold last season's lines and would drop a reissued id.
+            lock (_lock) { _byChannel.Clear(); _recentSends.Clear(); }
             Discord.KmhChatRelayIndex.Clear();
             SaveToDisk();
         }
@@ -233,14 +231,17 @@ namespace KMHServerAddon.Features.Chat
                 {
                     // An older or hand-edited file can name a channel this build cannot route.
                     if (string.IsNullOrEmpty(kv.Key) || kv.Value == null || !ChatChannels.IsWellFormed(kv.Key)) continue;
+                    // Older files keyed a DM by the client's spelling; every spelling of a pair folds into one ring.
+                    string key = ChatChannels.TryParseDm(kv.Key, out string dmA, out string dmB) ? ChatChannels.Dm(dmA, dmB) : kv.Key;
+                    if (string.IsNullOrEmpty(key)) continue;
 
-                    List<ChatMessage> ring = new List<ChatMessage>();
+                    List<ChatMessage> ring = _byChannel.TryGetValue(key, out List<ChatMessage> merged) ? merged : new List<ChatMessage>();
                     foreach (ChatMessage m in kv.Value)
                     {
                         if (m == null || string.IsNullOrEmpty(m.FromUsername) || string.IsNullOrEmpty(m.Body)) continue;
                         // Re-stamped and re-sanitized because the file is owner-editable.
-                        m.Channel = kv.Key;
-                        m.Body    = Clamp(Sanitize(m.Body), MaxMessageLength);
+                        m.Channel = key;
+                        m.Body    = Normalize(m.Body);
                         m.Origin  = string.IsNullOrEmpty(m.Origin) ? "ingame" : m.Origin;
                         if (string.IsNullOrEmpty(m.Body)) continue;
                         if (m.Id > maxId) maxId = m.Id;
@@ -249,7 +250,8 @@ namespace KMHServerAddon.Features.Chat
                     ring.Sort((a, b) => a.SentUtcTicks.CompareTo(b.SentUtcTicks));
                     // Applied on load too, or time passing while the server was down would resurrect a week-old ring.
                     TrimRing(ring, now);
-                    if (ring.Count > 0) _byChannel[kv.Key] = ring;
+                    if (ring.Count > 0) _byChannel[key] = ring;
+                    else _byChannel.Remove(key);
                 }
                 // Ids must never be reissued, because staff removal and client dedup both key on them.
                 _nextId = Math.Max(s.NextId, maxId + 1);
@@ -257,32 +259,36 @@ namespace KMHServerAddon.Features.Chat
             }
         }
 
-        // The id cache is wiped at boot, so ids are re-derived here rather than trusted from the file.
+        // The policy may have changed while the server was down, so a stored link it now refuses is dropped from history
+        // (the stored url is otherwise kept as written: vetting again would re-transcode it). The id cache is wiped at boot,
+        // so ids are re-derived, and one that cannot be is cleared rather than trusted; the client then uses the link.
         internal static int RebuildMediaIds(PersistedState s)
         {
             if (s?.Channels == null) return 0;
             ChatConfig cfg = ChatConfig.Current;
-            if (cfg == null || !Media.MediaConfig.Current.Images.ResolverEnabled) return 0;
+            bool resolve = cfg != null && Media.MediaConfig.Current.Images.ResolverEnabled;
 
-            int rebuilt = 0;
+            int changed = 0;
             foreach (KeyValuePair<string, List<ChatMessage>> kv in s.Channels)
             {
                 if (kv.Value == null) continue;
                 foreach (ChatMessage m in kv.Value)
                 {
                     if (m == null) continue;
-                    string id = ResolverIdFor(cfg, m.ImageUrl, m.IsVideo);
-                    if (string.IsNullOrEmpty(id)) continue;
-                    if (!string.Equals(id, m.MediaId, StringComparison.Ordinal)) { m.MediaId = id; rebuilt++; }
+                    if (!string.IsNullOrEmpty(m.ImageUrl)
+                        && ChatImagePolicy.VetMedia(cfg, m.ImageUrl, typedByPlayer: false, knownImage: true, out _).Length == 0)
+                    { m.ImageUrl = ""; m.IsVideo = false; changed++; }
+                    string id = resolve ? ResolverIdFor(cfg, m.ImageUrl, m.IsVideo) ?? "" : "";
+                    if (!string.Equals(id, m.MediaId ?? "", StringComparison.Ordinal)) { m.MediaId = id; changed++; }
                 }
             }
-            if (rebuilt > 0) Diagnostics.ServerLog.Debug($"Chat: re-pointed {rebuilt} media id(s) at their source.");
-            return rebuilt;
+            if (changed > 0) Diagnostics.ServerLog.Debug($"Chat: re-checked stored media against the current policy ({changed} change(s)).");
+            return changed;
         }
 
-        public static void SaveToDisk()
+        public static bool SaveToDisk()
         {
-            if (!ChatConfig.Current.Limits.PersistHistory) return;
+            if (!ChatConfig.Current.Limits.PersistHistory) return true;
             long seq;
             PersistedState s;
             lock (_lock)
@@ -291,7 +297,10 @@ namespace KMHServerAddon.Features.Chat
                 seq    = JsonFileStore.NextSequence();
                 _dirty = false;
             }
-            JsonFileStore.Save(KmhDataPaths.ChatFile, s, seq);
+            // Dirty again after a failed write, so the next save tries instead of thinking the history is on disk.
+            if (JsonFileStore.Save(KmhDataPaths.ChatFile, s, seq)) return true;
+            lock (_lock) _dirty = true;
+            return false;
         }
 
         // The scheduler's periodic drain is load-bearing: FlushAll alone would lose everything on a force-kill.
@@ -306,19 +315,23 @@ namespace KMHServerAddon.Features.Chat
             SaveToDisk();
         }
 
+        // Trims live rings and drops empty ones, or a ring nobody posts to again is held forever.
         private static PersistedState BuildStateLocked(long now)
         {
             PersistedState s = new PersistedState();
-            foreach (KeyValuePair<string, List<ChatMessage>> kv in _byChannel)
+            foreach (string key in new List<string>(_byChannel.Keys))
             {
-                if (kv.Value == null || kv.Value.Count == 0) continue;
-                List<ChatMessage> ring = KmhDeepCopy.OfList(kv.Value);
-                TrimRing(ring, now);
-                if (ring.Count > 0) s.Channels[kv.Key] = ring;
+                List<ChatMessage> live = _byChannel[key];
+                if (live != null) TrimRing(live, now);
+                if (live == null || live.Count == 0) { _byChannel.Remove(key); continue; }
+                s.Channels[key] = KmhDeepCopy.OfList(live);
             }
             s.NextId = _nextId;
             return s;
         }
+
+        internal static int ChannelCountForTest { get { lock (_lock) return _byChannel.Count; } }
+        internal static bool HasChannelForTest(string channel) { lock (_lock) return _byChannel.ContainsKey(channel); }
 
         // Snapshot and restore without touching disk, so a suite can put the server's real state back afterwards.
         internal static PersistedState BuildStateForTest(long now) { lock (_lock) return BuildStateLocked(now); }

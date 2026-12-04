@@ -16,8 +16,7 @@ namespace KMHServerAddon.Security
 
         private static string Hash(string s)
         {
-            using (var sha = System.Security.Cryptography.SHA256.Create())
-                return BitConverter.ToString(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(s))).Replace("-", "");
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(s)));
         }
 
         // An empty id is an older client with no op id to dedup on, and is never suppressed.

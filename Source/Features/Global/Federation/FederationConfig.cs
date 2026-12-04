@@ -30,22 +30,15 @@ namespace KMHServerAddon.Features.Global.Federation
             return cfg;
         }
 
-        public static void EnsureGenerated()
-        {
-            if (!System.IO.File.Exists(KmhDataPaths.FederationConfigFile))
-                JsonFileStore.Save(KmhDataPaths.FederationConfigFile, new FederationConfig());
-        }
+        public static void EnsureGenerated() => JsonFileStore.SaveIfMissing(KmhDataPaths.FederationConfigFile, () => new FederationConfig());
 
         // Defaults are the ceiling: an owner can lower a bonus, never raise it past what ships.
         public void Clamp()
         {
-            MaxSiteOutputBonusPercent = Clamp(MaxSiteOutputBonusPercent, 0, 3);
-            MaxRoadworksBonusPercent  = Clamp(MaxRoadworksBonusPercent, 0, 3);
-            RewardScale               = Clamp(RewardScale, 0, 2);
+            MaxSiteOutputBonusPercent = Util.KmhSafe.Clamp(MaxSiteOutputBonusPercent, 0d, 3d);
+            MaxRoadworksBonusPercent  = Util.KmhSafe.Clamp(MaxRoadworksBonusPercent, 0d, 3d);
+            RewardScale               = Util.KmhSafe.Clamp(RewardScale, 0d, 2d);
         }
-
-        private static double Clamp(double v, double min, double max)
-            => double.IsNaN(v) ? min : v < min ? min : v > max ? max : v;
 
         internal static FederationConfig ApplyForTest(FederationConfig cfg) { FederationConfig prev = _current; _current = cfg; return prev; }
     }

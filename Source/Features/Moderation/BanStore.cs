@@ -49,8 +49,6 @@ namespace KMHServerAddon.Features.Moderation
             }
         }
 
-        public static void Reload() { lock (_lock) { _file = null; _dirty = false; } }
-
         private static bool SaveLocked()
         {
             try
@@ -160,9 +158,32 @@ namespace KMHServerAddon.Features.Moderation
             lock (_lock) return File_.Bans.Where(b => b != null && !b.IsExpired_(nowUnix)).ToList();
         }
 
+        internal static int NameSetsForTest;
+
+        // The names Find matches on, trimmed as Same trims them, so a whole board reads the list once.
+        public static HashSet<string> ActiveUsernames(long nowUnix)
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            lock (_lock)
+            {
+                NameSetsForTest++;
+                foreach (BanEntry b in File_.Bans)
+                    if (b != null && !b.IsExpired_(nowUnix) && !string.IsNullOrEmpty(b.Username)) names.Add(b.Username.Trim());
+            }
+            return names;
+        }
+
         internal static void ResetForTest()
         {
             lock (_lock) { _file = new BanFile(); _dirty = false; }
+        }
+
+        internal static List<BanEntry> SnapshotForTest() { lock (_lock) return new List<BanEntry>(File_.Bans); }
+
+        // Memory and file both, so a suite's own bans never outlive it on disk.
+        internal static void RestoreForTest(List<BanEntry> bans)
+        {
+            lock (_lock) { _file = new BanFile { Bans = new List<BanEntry>(bans ?? new List<BanEntry>()) }; SaveLocked(); }
         }
 
         internal static bool DirtyForTest { get { lock (_lock) return _dirty; } }

@@ -101,20 +101,11 @@ namespace KMHServerAddon.Features.Mods
             return ids;
         }
 
-        internal static string Sha256Upper(byte[] bytes)
-        {
-            using (SHA256 sha = SHA256.Create())
-            {
-                byte[] h = sha.ComputeHash(bytes);
-                StringBuilder hex = new StringBuilder(h.Length * 2);
-                foreach (byte b in h) hex.Append(b.ToString("X2"));
-                return hex.ToString();
-            }
-        }
+        internal static string Sha256Upper(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 
         public static void WarnIfUntrusted(Parsed p)
         {
-            if (p == null || p.Trusted || string.IsNullOrEmpty(p.Failure)) return;
+            if (p == null || p.Trusted || string.IsNullOrEmpty(p.Failure) || !ModProfile.ShouldSayOnce("order:" + p.Failure)) return;
             ServerLog.Warn($"Mod order: {p.Failure} - Colony Nexus will publish no load order for this server, so clients "
                          + "are not asked to reorder anything.");
         }

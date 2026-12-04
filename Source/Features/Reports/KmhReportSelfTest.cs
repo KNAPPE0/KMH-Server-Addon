@@ -49,6 +49,28 @@ namespace KMHServerAddon.Features.Reports
                     return (ok, $"ok={res.Ok} forwarding={res.Forwarding} title='{s?.Title}' sections={sections} screenshot={shot} state={s?.ForwardState}");
                 });
 
+                Check("Reports: only the owner or the console can turn forwarding to Global on or resend old reports", () =>
+                {
+                    Features.Global.GlobalConfig cfg = Features.Global.GlobalConfig.Current;
+                    bool had = cfg.ForwardReports;
+                    try
+                    {
+                        cfg.ForwardReports = false;
+                        var said = new List<string>();
+                        AdminCommands.KmhServerCommands.Dispatch(new[] { "reports", "forward", "on" }, true, "selftest-not-owner", said.Add);
+                        bool adminRefused = !cfg.ForwardReports;
+                        AdminCommands.KmhServerCommands.Dispatch(new[] { "reports", "forward", "on" }, true, "console", said.Add, fromConsole: true);
+                        bool consoleAllowed = cfg.ForwardReports;
+                        AdminCommands.KmhServerCommands.Dispatch(new[] { "reports", "forward", "off" }, true, "selftest-not-owner", said.Add);
+                        bool adminMayTurnOff = !cfg.ForwardReports;
+                        bool retryGated = AdminCommands.KmhReportCommands.SendsOffServer(new[] { "reports", "retry" })
+                                       && !AdminCommands.KmhReportCommands.SendsOffServer(new[] { "reports", "list" });
+                        bool ok = adminRefused && consoleAllowed && adminMayTurnOff && retryGated;
+                        return (ok, $"adminRefused={adminRefused} console={consoleAllowed} adminOff={adminMayTurnOff} retryGated={retryGated}");
+                    }
+                    finally { cfg.ForwardReports = had; cfg.Save(); }
+                });
+
                 Check("Reports: a resend is the same report, and another player cannot take its id", () =>
                 {
                     string id = NewId();
@@ -60,18 +82,33 @@ namespace KMHServerAddon.Features.Reports
                     return (ok, $"first={first.Ok} resend={again.Ok} (kept '{s?.Title}') other player={other.Ok}/{other.Reason}");
                 });
 
+                Check("Reports: a resend that widens a report it cannot save is refused, not answered as delivered", () =>
+                {
+                    string id = NewId();
+                    ReportResultWire first = ReportHandler.Accept(Client("tester"), "tester", Submit(id, destinations: new[] { "server" }), DateTimeOffset.UtcNow);
+                    ReportResultWire failed;
+                    using (Persistence.JsonFileStore.FailWritesForTest(p => p.EndsWith(id + ".json", StringComparison.Ordinal) ? "injected: disk full" : null))
+                        failed = ReportHandler.Accept(Client("tester"), "tester", Submit(id, destinations: new[] { "server", "developers" }), DateTimeOffset.UtcNow);
+                    ReportResultWire retried = ReportHandler.Accept(Client("tester"), "tester", Submit(id, destinations: new[] { "server", "developers" }), DateTimeOffset.UtcNow);
+                    StoredReport s = ReportStore.Load(id);
+                    bool ok = first.Ok && !failed.Ok && failed.Reason == ReportHandler.ReasonStorage && retried.Ok
+                              && s != null && ReportDestinations.WantsDevelopers(s.Destinations);
+                    return (ok, $"first={first.Ok} unsaved widen={failed.Ok}/{failed.Reason} retried={retried.Ok} destinations='{s?.Destinations}'");
+                });
+
                 Check("Reports: a kind and a title are required, and a bad screenshot is dropped rather than the report", () =>
                 {
                     ReportResultWire noKind  = ReportHandler.Accept(Client("tester"), "tester", Submit(NewId(), kind: "rant"), DateTimeOffset.UtcNow);
                     ReportResultWire noTitle = ReportHandler.Accept(Client("tester"), "tester", Submit(NewId(), title: " \u0001 "), DateTimeOffset.UtcNow);
                     ReportResultWire badId   = ReportHandler.Accept(Client("tester"), "tester", Submit("../escape"), DateTimeOffset.UtcNow);
+                    bool deviceRefused = !ReportText.IsReportId("NUL") && !ReportText.IsReportId("com1") && ReportText.IsReportId("nullable");
                     ReportHandler.ResetForTest();
                     string id = NewId();
                     ReportResultWire junk = ReportHandler.Accept(Client("tester"), "tester", Submit(id, shot: new byte[] { 1, 2, 3, 4 }), DateTimeOffset.UtcNow);
                     StoredReport s = ReportStore.Load(id);
-                    bool ok = !noKind.Ok && !noTitle.Ok && !badId.Ok && junk.Ok && s != null && string.IsNullOrEmpty(s.ScreenshotFile)
+                    bool ok = !noKind.Ok && !noTitle.Ok && !badId.Ok && deviceRefused && junk.Ok && s != null && string.IsNullOrEmpty(s.ScreenshotFile)
                               && !File.Exists(Path.Combine(ReportStore.DirForTest, "..", "escape.json"));
-                    return (ok, $"no kind={noKind.Ok} no title={noTitle.Ok} bad id={badId.Ok} junk screenshot kept report={junk.Ok}, file='{s?.ScreenshotFile}'");
+                    return (ok, $"no kind={noKind.Ok} no title={noTitle.Ok} bad id={badId.Ok} device-name id refused={deviceRefused} junk screenshot kept report={junk.Ok}, file='{s?.ScreenshotFile}'");
                 });
 
                 Check("Reports: a player gets a short burst and a day's worth, then is told to wait", () =>
@@ -139,6 +176,16 @@ namespace KMHServerAddon.Features.Reports
                     return (local && masked && stampKept, $"local copy keeps them: {local}; Global copy masked: {masked}; timestamps intact: {stampKept}");
                 });
 
+                Check("Reports: a host folder in a forwarded console line reaches Global masked, and stays in the local copy", () =>
+                {
+                    string stamp = DateTime.UtcNow.ToString("O");
+                    KmhConsoleTail.Append($"[{stamp}] [warn] Could not save Bans.json: Access to the path 'C:\\Users\\hostowner\\KMH-Data\\Bans.json' is denied.");
+                    var (full, forward) = ReportDiagnostics.Build(Client("reporter-three"), "reporter-three", DateTimeOffset.UtcNow);
+                    bool local = full.Contains("hostowner");
+                    bool masked = !forward.Contains("hostowner") && forward.Contains("Bans.json");
+                    return (local && masked, $"local copy keeps it: {local}; Global copy masked with the file named: {masked}");
+                });
+
                 Check("Reports: a reporter named like a word pulls in others' lines, but Global's copy names no other player", () =>
                 {
                     var accounts = new Dictionary<string, Features.Identity.StaffRegistry.RwtAccount>(StringComparer.Ordinal)
@@ -197,8 +244,7 @@ namespace KMHServerAddon.Features.Reports
 
                     // A local test Global takes it: one request, signed by this server's key, and the report is settled.
                     rig.Config.BaseUrl = "http://127.0.0.1:9";
-                    held.NextAttemptUnix = 0;
-                    ReportStore.Update(held);
+                    ReportStore.Change(id, x => x.NextAttemptUnix = 0);
                     rig.Answer = "{\"report_id\":\"g-0001\",\"duplicate\":false}";
                     ReportForwarder.PassAsync(DateTimeOffset.UtcNow, CancellationToken.None).GetAwaiter().GetResult();
                     StoredReport sent = ReportStore.Load(id);
@@ -276,6 +322,7 @@ namespace KMHServerAddon.Features.Reports
 
                 Check("Reports: 'kmh reports' lists, shows by a short id, and deletes", () =>
                 {
+                    Fresh(dir, "lister");
                     string id = NewId();
                     ReportHandler.Accept(Client("lister"), "lister", Submit(id, title: "Listed one"), DateTimeOffset.UtcNow);
                     List<string> list = Said("reports");
@@ -314,6 +361,30 @@ namespace KMHServerAddon.Features.Reports
                               + $"'kmh reports retry' left it alone={retry} (requeued {requeued}); requests to Global={rig.Sent}");
                 });
 
+                Check("Reports: a triage or a widened resend made while the report is being sent is kept, and the report stays", () =>
+                {
+                    Fresh(dir, "in-flight");
+                    using Rig rig = new Rig();
+                    rig.Answer = "{\"report_id\":\"g-0003\",\"duplicate\":false}";
+                    string id = NewId();
+                    ReportHandler.Accept(Client("tester"), "tester",
+                        Submit(id, title: "Changed mid-send", destinations: new[] { "developers" }), DateTimeOffset.UtcNow);
+                    ReportForwarder.WaitIdleForTest(TimeSpan.FromSeconds(5));
+                    rig.Config.BaseUrl = "http://127.0.0.1:9";
+                    ReportStore.Change(id, x => x.NextAttemptUnix = 0);
+                    rig.OnSend = () => ReportStore.Change(id, mid =>
+                    {
+                        mid.Status = ReportStatuses.Acknowledged;
+                        mid.Destinations = ReportDestinations.Union(mid.Destinations, ReportDestinations.Server);
+                    });
+                    ReportForwarder.PassAsync(DateTimeOffset.UtcNow, CancellationToken.None).GetAwaiter().GetResult();
+                    StoredReport after = ReportStore.Load(id);
+                    bool ok = rig.Sent == 1 && after != null && after.Status == ReportStatuses.Acknowledged && after.StaffVisible
+                              && after.ForwardState == ReportForwardStates.Sent && after.ForwardedId == "g-0003";
+                    return (ok, $"sends={rig.Sent} kept={after != null} status={after?.Status} staff={after?.StaffVisible} "
+                              + $"state={after?.ForwardState} id={after?.ForwardedId}");
+                });
+
                 Check("Reports: a report for the developers only is relayed, never shown to staff, and not kept once Global has it", () =>
                 {
                     Fresh(dir, "developers-only");
@@ -340,8 +411,7 @@ namespace KMHServerAddon.Features.Reports
                     bool switchedOff = !ReportDiscord.ShouldPost(new StoredReport { Destinations = "server" }, cfg);
 
                     rig.Config.BaseUrl = "http://127.0.0.1:9";
-                    held.NextAttemptUnix = 0;
-                    ReportStore.Update(held);
+                    ReportStore.Change(id, x => x.NextAttemptUnix = 0);
                     ReportForwarder.PassAsync(DateTimeOffset.UtcNow, CancellationToken.None).GetAwaiter().GetResult();
                     bool sentThenGone = rig.Sent == 1 && ReportStore.Load(id) == null;
 
@@ -414,8 +484,11 @@ namespace KMHServerAddon.Features.Reports
                                  && lines[0].Contains("Sometimes") && lines[0].Contains("Marketplace");
                     // The player's own line break stays inside the excerpt's line instead of starting a new one.
                     bool compact = lines.Length >= 3 && lines.Length <= 5 && lines[1].Contains("then \\*bold\\*");
-                    return (noPing && reads && compact, $"no mention survives={noPing}; command, severity, frequency, area={reads}; "
-                                                      + $"{lines.Length} line(s): {text.Replace("\n", " / ")}");
+                    r.Body = new string('a', ReportDiscord.ExcerptChars - 1) + "\U0001F41E tail";
+                    string cut = ReportDiscord.Text(r);
+                    bool whole = !cut.Where((c, i) => char.IsHighSurrogate(c) && (i + 1 >= cut.Length || !char.IsLowSurrogate(cut[i + 1]))).Any();
+                    return (noPing && reads && compact && whole, $"no mention survives={noPing}; command, severity, frequency, area={reads}; "
+                                                      + $"an emoji at the cut stays whole={whole}; {lines.Length} line(s): {text.Replace("\n", " / ")}");
                 });
 
                 Check("Reports: triage sets a status and note by short reference, and a closed report leaves the open list", () =>
@@ -432,9 +505,12 @@ namespace KMHServerAddon.Features.Reports
                     bool open = !Said("reports", "list").Any(l => l.Contains("Triage me"));
                     bool all = Said("reports", "list", "all").Any(l => l.Contains("Triage me") && l.Contains("fixed"));
                     bool shown = Said("reports", "show", reference).Any(l => l.Contains("status: fixed") && l.Contains("note: in rel-280"));
+                    // Written through the store's locked change, so a forwarder's "sent" landing meanwhile is not undone.
+                    bool locked = KMHServerAddon.Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.AdminCommands.KmhReportCommands", "Status").Contains("Change")
+                               && KMHServerAddon.Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Reports.ReportForwarder", "Requeue").Contains("Change");
                     bool ok = bad.Any(l => l.Contains("is not a state")) && afterOdd?.Status == ReportStatuses.WontFix && afterOdd.StaffNote == "dup of 1a2b"
-                              && after?.Status == ReportStatuses.Fixed && after.StaffNote == "in rel-280" && after.StatusAtUnix > 0 && open && all && shown;
-                    return (ok, $"bad state refused; \"won't fix\" -> {afterOdd?.Status}; fixed with note '{after?.StaffNote}'; gone from open={open}; in all={all}; shown={shown}");
+                              && after?.Status == ReportStatuses.Fixed && after.StaffNote == "in rel-280" && after.StatusAtUnix > 0 && open && all && shown && locked;
+                    return (ok, $"bad state refused; \"won't fix\" -> {afterOdd?.Status}; fixed with note '{after?.StaffNote}'; gone from open={open}; in all={all}; shown={shown}; lockedWrite={locked}");
                 });
 
                 Check("Reports: Global is sent a kind it knows, the true one riding in the hashed diagnostics", () =>
@@ -519,6 +595,7 @@ namespace KMHServerAddon.Features.Reports
         {
             public int Sent;
             public string Answer = "{}", LastBody, LastPath;
+            public Action OnSend;
             public readonly GlobalConfig Config;
             private readonly GlobalConfig _cfg;
             private readonly GlobalSetupState _setup;
@@ -539,6 +616,7 @@ namespace KMHServerAddon.Features.Reports
                 KmhGlobalSafety.SelfTestOverride = true;
                 KmhGlobalClient.TransportForTest = async (req, ct) =>
                 {
+                    OnSend?.Invoke();
                     Interlocked.Increment(ref Sent);
                     LastPath = req.RequestUri?.AbsolutePath;
                     LastBody = req.Content == null ? null : await req.Content.ReadAsStringAsync(ct).ConfigureAwait(false);

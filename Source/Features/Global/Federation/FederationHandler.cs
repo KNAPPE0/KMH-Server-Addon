@@ -14,17 +14,32 @@ namespace KMHServerAddon.Features.Global.Federation
     {
         public static void Register()
         {
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationRequest,      OnRequest);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationCreate,       OnCreate);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationJoin,         OnJoin);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationInvite,       OnInvite);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationInviteRevoke, OnInviteRevoke);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationLeave,        OnLeave);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationRemove,       OnRemove);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationTransfer,     OnTransfer);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationUpdate,       OnUpdate);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationDisband,      OnDisband);
-            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationReprove,      OnReprove);
+            CancellationToken none = CancellationToken.None;
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationRequest, OnRequest);
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationCreate, Claimed("federation.create", (e, u, id) => FederationService.CreateAsync(
+                u, id, Text(e, "name"), Text(e, "tag"), Text(e, "description"), Text(e, "color"), none)));
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationJoin, Claimed("federation.join", (e, u, id) => FederationService.JoinAsync(u, id, Text(e, "invite"), none)));
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationInvite, Claimed("federation.invite", (e, u, id) => FederationService.InviteAsync(u, id, Text(e, "target_server"), none)));
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationInviteRevoke, Claimed("federation.invite_revoke", (e, u, id) => FederationService.RevokeInviteAsync(u, id, Text(e, "invite_id"), none)));
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationLeave, Claimed("federation.leave", (e, u, id) => FederationService.LeaveAsync(u, id, none)));
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationRemove, Claimed("federation.remove", (e, u, id) => FederationService.RemoveAsync(u, id, Text(e, "link_id"), none)));
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationTransfer, Claimed("federation.transfer", (e, u, id) => FederationService.TransferAsync(u, id, Text(e, "link_id"), none)));
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationUpdate, Claimed("federation.update", (e, u, id) => FederationService.UpdateAsync(
+                u, id, Text(e, "name"), Text(e, "tag"), Text(e, "description"), Text(e, "color"), none)));
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationDisband, Claimed("federation.disband", (e, u, id) => FederationService.DisbandAsync(
+                u, id, Text(e, "confirm"), Text(e, "reason"), none)));
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.FederationReprove, Claimed("federation.reprove", (e, u, id) => FederationService.ReproveAsync(u, id, none)));
+        }
+
+        // Each claims its op id under its own scope and releases it when nothing happened, so a retry works.
+        private static Action<ServerClient, KmhEnvelope> Claimed(string scope, Func<KmhEnvelope, string, string, Task<FederationResult>> call)
+        {
+            string action = scope.Substring(scope.IndexOf('.') + 1);
+            return (c, env) =>
+            {
+                var op = new Security.KmhOpClaim(scope, UserOf(c), env);
+                if (!Act(c, op, action, (u, id) => Run(() => call(env, u, id)))) op.Release();
+            };
         }
 
         private static string UserOf(ServerClient client) => client?.GetData<UserFile>()?.Username;
@@ -71,79 +86,6 @@ namespace KMHServerAddon.Features.Global.Federation
             });
         }
 
-        // Each handler claims its op id under its own scope and releases it when nothing happened, so a retry works.
-        private static void OnCreate(ServerClient c, KmhEnvelope env)
-        {
-            var op = new Security.KmhOpClaim("federation.create", UserOf(c), env);
-            if (!Act(c, op, "create", (u, id) => Run(() => FederationService.CreateAsync(u, id, Text(env, "name"),
-                     Text(env, "tag"), Text(env, "description"), Text(env, "color"), CancellationToken.None))))
-                op.Release();
-        }
-
-        private static void OnJoin(ServerClient c, KmhEnvelope env)
-        {
-            var op = new Security.KmhOpClaim("federation.join", UserOf(c), env);
-            if (!Act(c, op, "join", (u, id) => Run(() => FederationService.JoinAsync(u, id, Text(env, "invite"), CancellationToken.None))))
-                op.Release();
-        }
-
-        private static void OnInvite(ServerClient c, KmhEnvelope env)
-        {
-            var op = new Security.KmhOpClaim("federation.invite", UserOf(c), env);
-            if (!Act(c, op, "invite", (u, id) => Run(() => FederationService.InviteAsync(u, id, Text(env, "target_server"), CancellationToken.None))))
-                op.Release();
-        }
-
-        private static void OnInviteRevoke(ServerClient c, KmhEnvelope env)
-        {
-            var op = new Security.KmhOpClaim("federation.invite_revoke", UserOf(c), env);
-            if (!Act(c, op, "invite_revoke", (u, id) => Run(() => FederationService.RevokeInviteAsync(u, id, Text(env, "invite_id"), CancellationToken.None))))
-                op.Release();
-        }
-
-        private static void OnLeave(ServerClient c, KmhEnvelope env)
-        {
-            var op = new Security.KmhOpClaim("federation.leave", UserOf(c), env);
-            if (!Act(c, op, "leave", (u, id) => Run(() => FederationService.LeaveAsync(u, id, CancellationToken.None))))
-                op.Release();
-        }
-
-        private static void OnRemove(ServerClient c, KmhEnvelope env)
-        {
-            var op = new Security.KmhOpClaim("federation.remove", UserOf(c), env);
-            if (!Act(c, op, "remove", (u, id) => Run(() => FederationService.RemoveAsync(u, id, Text(env, "link_id"), CancellationToken.None))))
-                op.Release();
-        }
-
-        private static void OnTransfer(ServerClient c, KmhEnvelope env)
-        {
-            var op = new Security.KmhOpClaim("federation.transfer", UserOf(c), env);
-            if (!Act(c, op, "transfer", (u, id) => Run(() => FederationService.TransferAsync(u, id, Text(env, "link_id"), CancellationToken.None))))
-                op.Release();
-        }
-
-        private static void OnUpdate(ServerClient c, KmhEnvelope env)
-        {
-            var op = new Security.KmhOpClaim("federation.update", UserOf(c), env);
-            if (!Act(c, op, "update", (u, id) => Run(() => FederationService.UpdateAsync(u, id, Text(env, "name"),
-                     Text(env, "tag"), Text(env, "description"), Text(env, "color"), CancellationToken.None))))
-                op.Release();
-        }
-
-        private static void OnDisband(ServerClient c, KmhEnvelope env)
-        {
-            var op = new Security.KmhOpClaim("federation.disband", UserOf(c), env);
-            if (!Act(c, op, "disband", (u, id) => Run(() => FederationService.DisbandAsync(u, id, Text(env, "confirm"),
-                     Text(env, "reason"), CancellationToken.None))))
-                op.Release();
-        }
-
-        private static void OnReprove(ServerClient c, KmhEnvelope env)
-        {
-            var op = new Security.KmhOpClaim("federation.reprove", UserOf(c), env);
-            if (!Act(c, op, "reprove", (u, id) => Run(() => FederationService.ReproveAsync(u, id, CancellationToken.None))))
-                op.Release();
-        }
 
         private static T Run<T>(Func<Task<T>> f) => f().GetAwaiter().GetResult();
 
@@ -216,6 +158,8 @@ namespace KMHServerAddon.Features.Global.Federation
                 case "invite.target":        return "That is not another server's Server ID. Ask an Admin or the Owner of that server's guild to copy it from the Manage tab of their Federation window.";
                 case "invite.missing":       return "Colony Nexus Global made the invite but sent no code back. Try again.";
                 case "link.missing":         return "Colony Nexus Global answered without naming the federation. Try again.";
+                case "federation.busy":      return "Guild Federation requests from this guild are paused for a few minutes - try again shortly.";
+                case "link.previous":        return "Colony Nexus Global still has the link of an earlier guild with this name, which is being closed. Try again in a few minutes.";
                 case "operation.inflight":   return "A Connected Treasury operation for your guild is still finishing. Try again once it has.";
                 case "persistence.refused":  return "This server could not write the change down, so it did not happen. Try again shortly.";
                 case "signing.unavailable":  return "This server cannot sign for Colony Nexus Global right now.";

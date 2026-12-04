@@ -103,11 +103,7 @@ namespace KMHServerAddon.Features.Discord
             return outp;
         }
 
-        private static string Clip(string s)
-        {
-            s = DiscordText.SafeName((s ?? "").Trim());
-            return s.Length <= 300 ? s : s.Substring(0, 299) + "…";
-        }
+        private static string Clip(string s) => Util.KmhSafe.Clip(DiscordText.SafeName((s ?? "").Trim()), 300);
 
         internal static Inputs Gather(DateTime now)
         {

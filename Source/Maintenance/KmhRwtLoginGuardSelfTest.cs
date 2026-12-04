@@ -10,38 +10,14 @@ namespace KMHServerAddon.Maintenance
 {
     internal static class KmhRwtLoginGuardSelfTest
     {
-        private sealed class Conn { public string Name; public Conn(string n) { Name = n; } }
         private sealed class SyncPacket { public int ToTile { get; set; } }
 
         public static List<(string, bool, string)> Run()
         {
             var r = new List<(string, bool, string)>();
-            void Check(string name, Func<(bool ok, string detail)> probe)
-            {
-                try { (bool ok, string detail) = probe(); r.Add((name, ok, detail)); }
-                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
-            }
+            void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
-            Check("Login: a connection that has not logged in yet is passed over, and only the same player's older session is closed", () =>
-            {
-                var me = new Conn("alice");
-                var scanner = new Conn(null);
-                var older = new Conn("alice");
-                var other = new Conn("bob");
-                var differentCase = new Conn("Alice");
-                List<Conn> hit = Patch_PM_Login_OldSessions.OlderSessions(me, "alice",
-                    new[] { scanner, me, older, null, other, differentCase }, c => c.Name);
-                bool ok = hit.Count == 1 && ReferenceEquals(hit[0], older);
-                return (ok, ok ? "older session only" : $"{hit.Count} closed");
-            });
-
-            Check("Login: a player with no name yet closes nothing", () =>
-            {
-                List<Conn> hit = Patch_PM_Login_OldSessions.OlderSessions(new Conn(null), null, new[] { new Conn("alice") }, c => c.Name);
-                return (hit.Count == 0, $"{hit.Count} closed");
-            });
-
-            Check("Connections: a connection that never logged in is passed over by the relay to all but the sender, the lookup by name and RWT's old-session check, rather than dropping whoever asked", () =>
+            Check("Connections: a connection that never logged in is passed over by the relay to all but the sender, the lookup by name and the login's old-session check, rather than dropping whoever asked", () =>
             {
                 var h = new HarmonyLib.Harmony("kmh.selftest.unlogged-peers");
                 ServerClient Fake(string name)
@@ -109,6 +85,21 @@ namespace KMHServerAddon.Maintenance
                 return (ok, JoinDiagnostics.Describe(missing, notAllowed));
             });
 
+            Check("Join: on a build that compares ModIDs, a hand copy of a required Workshop mod is named as missing and as not allowed", () =>
+            {
+                const string enforcer = "KMH - Forced Medieval (WTL Enforcer)";
+                var server = new List<(string, string, bool)> { ("Core", "Core", true), (enforcer, "3639038218", true), ("Extra", "1234567890", false) };
+                var client = new List<(string, string)> { ("Core", "Core"), (enforcer, "ForcedMedieval_WTL_Enforcer") };
+                var (missing, notAllowed) = JoinDiagnostics.MismatchById(server, client);
+                var (byName, _) = JoinDiagnostics.Mismatch(server.Select(s => (s.Item1, s.Item3)).ToList(), client.Select(c => c.Item1).ToList());
+                bool ok = missing.Count == 1 && missing[0].Contains("3639038218") && notAllowed.Count == 1 && notAllowed[0].Contains("ForcedMedieval_WTL_Enforcer")
+                       && byName.Count == 0
+                       && Patch_PM_Mods_ModIdentity.ComparesIds(new List<string> { "get_ModID", "get_Type" })
+                       && !Patch_PM_Mods_ModIdentity.ComparesIds(new List<string> { "get_ModID", "get_ModName" })
+                       && !Patch_PM_Mods_ModIdentity.ComparesIds(new List<string> { "get_FileName" });
+                return (ok, JoinDiagnostics.Describe(missing, notAllowed));
+            });
+
             // An IPv6 address cut at its last group still names one household's /64, and a mapped IPv4 loses everything.
             Check("Join: an address in the log keeps the network, not the player - IPv4 to /24, IPv6 to /48", () =>
             {
@@ -133,76 +124,9 @@ namespace KMHServerAddon.Maintenance
             });
 
 #if RWT_RT
-            Check("Login: the guarded RimWorld Together method exists in this generation", () =>
-                (Patch_PM_Login_OldSessions.Target() != null, Patch_PM_Login_OldSessions.Target()?.Name ?? "MISSING - the guard would be skipped"));
-            Check("Join: the mod check and the refusal RimWorld Together sends exist in this generation", () =>
-                (Patch_PM_Mods_ModIdentity.Target() != null && Patch_PM_Login_DenyDiagnostics.Target() != null,
-                 $"{Patch_PM_Mods_ModIdentity.Target()?.Name ?? "MISSING"}, {Patch_PM_Login_DenyDiagnostics.Target()?.Name ?? "MISSING"}"));
-
-            // Built from this build's own types, as a join delivers them: the prefix reaches them only by member name.
-            Check("Join: a Workshop mod renamed in its 1.7 update keeps its listed name on this build's own mod list types; a local mod is left alone", () =>
-            {
-                System.Reflection.PropertyInfo cfgProp = typeof(Master).GetProperty("ModConfig");
-                Type cfgType = cfgProp?.PropertyType;
-                System.Reflection.PropertyInfo listProp = cfgType?.GetProperty("ModConfigs");
-                Type dataType = listProp?.PropertyType.GetGenericArguments().FirstOrDefault();
-                System.Reflection.PropertyInfo nameProp = dataType?.GetProperty("ModName") ?? dataType?.GetProperty("FileName");
-                if (nameProp == null || dataType.GetProperty("ModID") == null) return (false, "no ModConfig.ModConfigs[].ModName/ModID on this build");
-                object Entry(string name, string id, string type)
-                {
-                    object d = Activator.CreateInstance(dataType);
-                    nameProp.SetValue(d, name);
-                    dataType.GetProperty("ModID").SetValue(d, id);
-                    System.Reflection.PropertyInfo tp = dataType.GetProperty("Type");
-                    if (tp != null && type != null) tp.SetValue(d, Enum.Parse(tp.PropertyType, type));
-                    return d;
-                }
-                object Config(params object[] entries)
-                {
-                    object c = Activator.CreateInstance(cfgType);
-                    var list = (System.Collections.IList)Activator.CreateInstance(listProp.PropertyType);
-                    foreach (object e in entries) list.Add(e);
-                    listProp.SetValue(c, list);
-                    return c;
-                }
-                object had = cfgProp.GetValue(null);
-                try
-                {
-                    cfgProp.SetValue(null, Config(Entry("Power Tab", "3528086894", "Required"), Entry("Local Thing", "LocalFolder", "Required")));
-                    object client = Config(Entry("Power Tab (1.7)", "3528086894", null), Entry("Local Thing 1.7", "LocalFolder", null));
-                    Patch_PM_Mods_ModIdentity.PrefixForTest(null, client);
-                    var sent = (System.Collections.IList)listProp.GetValue(client);
-                    string workshop = (string)nameProp.GetValue(sent[0]), local = (string)nameProp.GetValue(sent[1]);
-                    bool ok = workshop == "Power Tab" && local == "Local Thing 1.7";
-                    return (ok, $"workshop mod reported as '{workshop}', local mod as '{local}'");
-                }
-                finally { cfgProp.SetValue(null, had); }
-            });
-
-            Check("Connections: RimWorld Together's map object handler and packet reader exist in this generation", () =>
-                (Patch_PM_WorldObject_KeepConnection.Target() != null && Patch_Listener_DropDiagnostics.Target() != null,
-                 $"{Patch_PM_WorldObject_KeepConnection.Target()?.Name ?? "MISSING"}, {Patch_Listener_DropDiagnostics.Target()?.Name ?? "MISSING"}"));
-
-            // Unpatched, a WorldObject packet error drops the player with nothing in either log saying why.
-            Check("Connections: a map object RimWorld Together cannot record keeps the player; any other packet error is logged and still ends the connection; a lost socket is not logged", () =>
-            {
-                var boom = new InvalidOperationException("tile taken");
-                Exception kept = Patch_PM_WorldObject_KeepConnection.FinalizerForTest(boom, null);
-                Exception clean = Patch_PM_WorldObject_KeepConnection.FinalizerForTest(null, null);
-                var locked = new IOException("The process cannot access the file because it is being used by another process.");
-                Exception dropped = Patch_Listener_DropDiagnostics.FinalizerForTest(locked, null);
-                var gone = new IOException("Unable to read data from the transport connection.", new System.Net.Sockets.SocketException(10054));
-                Exception lost = Patch_Listener_DropDiagnostics.FinalizerForTest(gone, null);
-                List<JoinDiagnostics.Event> seen = JoinDiagnostics.Snapshot(2);
-                bool ok = kept == null && clean == null && ReferenceEquals(dropped, locked) && ReferenceEquals(lost, gone)
-                       && seen.Count == 2 && seen[0].What.StartsWith("kept connected", StringComparison.Ordinal) && seen[0].Detail.Contains("tile taken")
-                       && seen[1].What.StartsWith("dropped", StringComparison.Ordinal) && seen[1].Detail.Contains("being used by another process");
-                return (ok, $"map object suppressed={kept == null}, packet error rethrown={ReferenceEquals(dropped, locked)}, socket loss rethrown={ReferenceEquals(lost, gone)}; "
-                          + string.Join(" | ", seen.Select(e => e.What + ": " + e.Detail)));
-            });
-
-            Check("Connections: RimWorld Together's settlement removal exists in this generation", () =>
-                (Patch_PM_Settlements_StaleRemoval.Target() != null, Patch_PM_Settlements_StaleRemoval.Target()?.Name ?? "MISSING - the guard would be skipped"));
+            Check("Connections: RimWorld Together's settlement removal and its old-session check exist in this generation", () =>
+                (Patch_PM_Settlements_StaleRemoval.Target() != null && HarmonyLib.AccessTools.Method(typeof(PM_Login), "RemoveOldClientSessions") != null,
+                 $"{Patch_PM_Settlements_StaleRemoval.Target()?.Name ?? "MISSING - the guard would be skipped"}"));
 
             // Unpatched, RWT calls the removal illegal and drops the player; a connection with no listener throws there instead.
             Check("Connections: removing a settlement this server no longer has, or another player's, keeps the player and removes nothing; removing your own still goes to RimWorld Together", () =>
@@ -317,9 +241,90 @@ namespace KMHServerAddon.Maintenance
                 catch (TargetInvocationException e) { return (false, $"RWT threw {e.InnerException?.GetType().Name}: {e.InnerException?.Message}"); }
                 finally { try { File.Delete(ownFile); File.Delete(otherFile); File.Delete(otherMap); } catch { } h.UnpatchAll(h.Id); }
             });
+            Check("Join: the mod check and the refusal RimWorld Together sends exist in this generation", () =>
+                (Patch_PM_Mods_ModIdentity.Target() != null && Patch_PM_Login_DenyDiagnostics.Target() != null,
+                 $"{Patch_PM_Mods_ModIdentity.Target()?.Name ?? "MISSING"}, {Patch_PM_Login_DenyDiagnostics.Target()?.Name ?? "MISSING"}"));
+            Check("Join: the refusal detail compares mods the way this build's own check does, read from its code", () =>
+            {
+                List<string> calls = KmhIlReader.CallsMadeBy(Patch_PM_Mods_ModIdentity.Target());
+                bool seen = calls.Contains("get_ModID") || calls.Contains("get_ModName") || calls.Contains("get_FileName");
+                string rwt = Features.Global.GlobalStatusProbe.RwtVersion();
+                bool known = Version.TryParse(rwt, out Version v);
+                bool byId = Patch_PM_Mods_ModIdentity.MatchesById;
+                return (seen && known && byId == (v >= new Version(26, 11, 2, 1)) && byId == Patch_PM_Mods_ModIdentity.ComparesIds(calls),
+                        $"RWT {rwt} {(byId ? "by ModID" : "by name")}; reads {string.Join(",", calls.Where(c => c.StartsWith("get_Mod") || c == "get_FileName").Distinct())}");
+            });
+
+            // Built from this build's own types, as a join delivers them: the prefix reaches them only by member name.
+            Check("Join: a renamed Workshop mod takes its listed name only where this build compares names, and a hand copy is named where it compares ModIDs", () =>
+            {
+                System.Reflection.PropertyInfo cfgProp = typeof(Master).GetProperty("ModConfig");
+                Type cfgType = cfgProp?.PropertyType;
+                System.Reflection.PropertyInfo listProp = cfgType?.GetProperty("ModConfigs");
+                Type dataType = listProp?.PropertyType.GetGenericArguments().FirstOrDefault();
+                System.Reflection.PropertyInfo nameProp = dataType?.GetProperty("ModName") ?? dataType?.GetProperty("FileName");
+                if (nameProp == null || dataType.GetProperty("ModID") == null) return (false, "no ModConfig.ModConfigs[].ModName/ModID on this build");
+                object Entry(string name, string id, string type)
+                {
+                    object d = Activator.CreateInstance(dataType);
+                    nameProp.SetValue(d, name);
+                    dataType.GetProperty("ModID").SetValue(d, id);
+                    System.Reflection.PropertyInfo tp = dataType.GetProperty("Type");
+                    if (tp != null && type != null) tp.SetValue(d, Enum.Parse(tp.PropertyType, type));
+                    return d;
+                }
+                object Config(params object[] entries)
+                {
+                    object c = Activator.CreateInstance(cfgType);
+                    var list = (System.Collections.IList)Activator.CreateInstance(listProp.PropertyType);
+                    foreach (object e in entries) list.Add(e);
+                    listProp.SetValue(c, list);
+                    return c;
+                }
+                object had = cfgProp.GetValue(null);
+                try
+                {
+                    cfgProp.SetValue(null, Config(Entry("Power Tab", "3528086894", "Required"), Entry("Local Thing", "LocalFolder", "Required")));
+                    object client = Config(Entry("Power Tab (1.7)", "3528086894", null), Entry("Local Thing 1.7", "LocalFolder", null));
+                    Patch_PM_Mods_ModIdentity.PrefixForTest(null, client);
+                    var sent = (System.Collections.IList)listProp.GetValue(client);
+                    string workshop = (string)nameProp.GetValue(sent[0]), local = (string)nameProp.GetValue(sent[1]);
+                    string expected = Patch_PM_Mods_ModIdentity.MatchesById ? "Power Tab (1.7)" : "Power Tab";
+                    bool ok = workshop == expected && local == "Local Thing 1.7";
+
+                    const string enforcer = "KMH - Forced Medieval (WTL Enforcer)";
+                    cfgProp.SetValue(null, Config(Entry(enforcer, "3639038218", "Required")));
+                    string detail = Patch_PM_Mods_ModIdentity.DetailForTest(Config(Entry(enforcer, "ForcedMedieval_WTL_Enforcer", null)));
+                    bool handCopy = Patch_PM_Mods_ModIdentity.MatchesById
+                        ? detail.Contains("3639038218") && detail.Contains("ForcedMedieval_WTL_Enforcer")
+                        : detail.Length == 0;
+                    return (ok && handCopy, $"workshop mod reported as '{workshop}', local mod as '{local}'; hand copy: '{detail}'");
+                }
+                finally { cfgProp.SetValue(null, had); }
+            });
+
+            Check("Connections: RimWorld Together's map object handler and packet reader exist in this generation", () =>
+                (Patch_PM_WorldObject_KeepConnection.Target() != null && Patch_Listener_DropDiagnostics.Target() != null,
+                 $"{Patch_PM_WorldObject_KeepConnection.Target()?.Name ?? "MISSING"}, {Patch_Listener_DropDiagnostics.Target()?.Name ?? "MISSING"}"));
+
+            // Unpatched, a WorldObject packet error drops the player with nothing in either log saying why.
+            Check("Connections: a map object RimWorld Together cannot record keeps the player; any other packet error is logged and still ends the connection; a lost socket is not logged", () =>
+            {
+                var boom = new InvalidOperationException("tile taken");
+                Exception kept = Patch_PM_WorldObject_KeepConnection.FinalizerForTest(boom, null);
+                Exception clean = Patch_PM_WorldObject_KeepConnection.FinalizerForTest(null, null);
+                var locked = new IOException("The process cannot access the file because it is being used by another process.");
+                Exception dropped = Patch_Listener_DropDiagnostics.FinalizerForTest(locked, null);
+                var gone = new IOException("Unable to read data from the transport connection.", new System.Net.Sockets.SocketException(10054));
+                Exception lost = Patch_Listener_DropDiagnostics.FinalizerForTest(gone, null);
+                List<JoinDiagnostics.Event> seen = JoinDiagnostics.Snapshot(2);
+                bool ok = kept == null && clean == null && ReferenceEquals(dropped, locked) && ReferenceEquals(lost, gone)
+                       && seen.Count == 2 && seen[0].What.StartsWith("kept connected", StringComparison.Ordinal) && seen[0].Detail.Contains("tile taken")
+                       && seen[1].What.StartsWith("dropped", StringComparison.Ordinal) && seen[1].Detail.Contains("being used by another process");
+                return (ok, $"map object suppressed={kept == null}, packet error rethrown={ReferenceEquals(dropped, locked)}, socket loss rethrown={ReferenceEquals(lost, gone)}; "
+                          + string.Join(" | ", seen.Select(e => e.What + ": " + e.Detail)));
+            });
 #else
-            Check("Login: the guard is skipped on generations it was not written for", () =>
-                (Patch_PM_Login_OldSessions.Target() == null, ""));
             Check("Connections: the settlement removal guard is skipped on generations it was not written for", () =>
                 (Patch_PM_Settlements_StaleRemoval.Target() == null, ""));
             Check("Connections: the own-settlement guard is skipped on generations it was not written for", () =>
@@ -338,6 +343,31 @@ namespace KMHServerAddon.Maintenance
                     bool nobodyRunsRwt = SimulatedColonyGate.OfflineIfSimulated(null, ref nobody);
                     bool ok = !simRunsRwt && !sim && personRunsRwt && person && nobodyRunsRwt;
                     return (ok, $"sim: runs RWT {simRunsRwt}, online {sim}; person: runs RWT {personRunsRwt}; no name: runs RWT {nobodyRunsRwt}");
+                }
+            });
+
+            Check("Simulated players: a damaged accounts file keeps the last list, so sims never start counting as people", () =>
+            {
+                string path = SimulatedAccounts.FilePath;
+                string had = System.IO.File.Exists(path) ? System.IO.File.ReadAllText(path) : null;
+                try
+                {
+                    System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
+                    System.IO.File.WriteAllText(path, "{\"Accounts\":[\"SimFile\"]}");
+                    SimulatedAccounts.Reload();
+                    bool before = SimulatedAccounts.IsSimulated("SimFile");
+                    System.IO.File.WriteAllText(path, "{\"Accounts\":[\"SimFile\"");
+                    System.IO.File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5));
+                    SimulatedAccounts.Reload();
+                    bool after = SimulatedAccounts.IsSimulated("SimFile");
+                    bool fileKept = System.IO.File.Exists(path);
+                    return (before && after && fileKept, $"before={before} afterDamage={after} fileLeftInPlace={fileKept}");
+                }
+                finally
+                {
+                    if (had != null) System.IO.File.WriteAllText(path, had);
+                    else if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
+                    SimulatedAccounts.Reload();
                 }
             });
 
@@ -511,6 +541,47 @@ namespace KMHServerAddon.Maintenance
                 return (ok, $"failures {o.Failures.Count}, alice's save still in place {stayed}, others renamed {o.Saves}");
             });
 
+            Check("RWT files: on an RWT that finds a player's guild by hash, each player and site in an RWT guild gets the guild's hash once, keeping its old name, its other values and an untouched copy", () =>
+            {
+                RwtHashKeyMigration.Outcome o = null, again = null;
+                string alice = "", bob = "", carol = "", site = "", plain = "", kept = "";
+                const string since = "\"Since\":\"2026-11-21T10:00:00.0000000+00:00\"";
+                HashFiles((u, s, g, park) =>
+                {
+                    string sites = Path.Combine(Path.GetDirectoryName(u), "Sites");
+                    Directory.CreateDirectory(sites);
+                    File.WriteAllText(Path.Combine(u, "HA.json"), "{\"Username\":\"alice\",\"Hash\":\"HA\",\"GuildName\":\"Smiths\"," + since + "}");
+                    File.WriteAllText(Path.Combine(u, "bob.json"), "{\"Username\":\"bob\",\"Hash\":\"HB\",\"GuildName\":\"Smiths\",\"GuildHash\":\"OWN\"}");
+                    File.WriteAllText(Path.Combine(sites, "12.json"), "{\"Tile\":12,\"Username\":\"alice\",\"GuildName\":\"Smiths\"}");
+                    File.WriteAllText(Path.Combine(sites, "13.json"), "{\"Tile\":13,\"Username\":\"carol\",\"GuildName\":\"\"}");
+                    o = RwtHashKeyMigration.Run(u, s, g, park, fakeHash, sitesDir: sites, guildLinksByHash: true);
+                    again = RwtHashKeyMigration.Run(u, s, g, park, fakeHash, sitesDir: sites, guildLinksByHash: true);
+                    alice = File.ReadAllText(Path.Combine(u, "HA.json"));
+                    bob = File.ReadAllText(Path.Combine(u, "bob.json"));
+                    carol = File.ReadAllText(Path.Combine(u, "HC.json"));
+                    site = File.ReadAllText(Path.Combine(sites, "12.json"));
+                    plain = File.ReadAllText(Path.Combine(sites, "13.json"));
+                    string p = Path.Combine(park, "Users", "HA.json");
+                    kept = File.Exists(p) ? File.ReadAllText(p) : "missing";
+                });
+                bool aliceOk = alice.Contains("\"GuildHash\": \"GSMITHS\"") && alice.Contains("\"GuildName\": \"Smiths\"") && alice.Contains("2026-11-21T10:00:00.0000000+00:00");
+                bool othersOk = bob.Contains("\"GuildHash\":\"OWN\"") && !carol.Contains("GuildHash") && site.Contains("\"GuildHash\": \"GSMITHS\"") && !plain.Contains("GuildHash");
+                bool keptOk = kept.Contains("\"GuildName\":\"Smiths\"") && !kept.Contains("GuildHash");
+                bool ok = o.GuildLinks == 2 && o.Failures.Count == 0 && again.Pending == 0 && again.Failures.Count == 0 && aliceOk && othersOk && keptOk;
+                return (ok, $"links {o.GuildLinks}, second run {again.Pending}, failures {string.Join("; ", o.Failures.Concat(again.Failures))}; alice {aliceOk}, others {othersOk}, original kept {keptOk}");
+            });
+
+            // A power cut can only be read from the code: each rewrite goes through one flushed write, never a bare WriteAllText.
+            Check("RWT files: a rewritten player, site or guild file is flushed to disk before it replaces the original", () =>
+            {
+                const string type = "KMHServerAddon.Maintenance.RwtHashKeyMigration";
+                List<string> run = KmhIlReader.CallsMadeBy(type, "Run"), links = KmhIlReader.CallsMadeBy(type, "LinkGuildsByHash");
+                List<string> write = KmhIlReader.CallsMadeBy(type, "WriteDurably");
+                bool ok = run.Contains("WriteDurably") && links.Contains("WriteDurably") && !run.Contains("WriteAllText") && !links.Contains("WriteAllText")
+                       && write.Contains("Flush") && write.IndexOf("Move") > write.IndexOf("Flush");
+                return (ok, $"Run: {string.Join(",", run.Where(c => c.StartsWith("Write") || c == "Move"))}; LinkGuildsByHash: {string.Join(",", links.Where(c => c.StartsWith("Write") || c == "Move"))}; write: {string.Join(",", write)}");
+            });
+
             Check("RWT guilds: with an RWT guild on the server, a player in no guild is looked up as in no guild instead of throwing at login", () =>
             {
                 var h = new HarmonyLib.Harmony("kmh.selftest.no-guild");
@@ -521,11 +592,20 @@ namespace KMHServerAddon.Maintenance
                     Directory.CreateDirectory(dir);
                     File.WriteAllText(Path.Combine(dir, "G.json"), "{\"Name\":\"Smiths\",\"Hash\":\"G\",\"IconID\":1,\"IconColor\":1,\"GuildMembers\":[]}");
                     Master.GuildsPath = dir;
-                    h.CreateClassProcessor(typeof(Patch_GuildManagerH_NoGuild)).Patch();
+                    bool atBoot = HarmonyLib.GeneralExtensions.HasHarmonyAttribute(typeof(Patch_GuildManagerH_NoGuild));
                     MethodBase find = Patch_GuildManagerH_NoGuild.Target();
+                    if (find == null)
+                    {
+                        MethodBase byHash = Patch_GuildManagerH_NoGuild.UpstreamLookup();
+                        if (byHash == null) return (false, "RWT has neither GetGuildFromName nor GetGuildFromHash - unknown guild lookup");
+                        object noneH = byHash.Invoke(null, new object[] { null });
+                        object foundH = byHash.Invoke(null, new object[] { "G" });
+                        bool okH = atBoot && noneH == null && foundH != null;
+                        return (okH, $"RWT looks guilds up by hash and handles no guild itself (patch not needed here): no guild -> {noneH ?? "none"}, guild G -> {(foundH == null ? "none" : "found")}");
+                    }
+                    h.CreateClassProcessor(typeof(Patch_GuildManagerH_NoGuild)).Patch();
                     object none = find.Invoke(null, new object[] { null });
                     object other = find.Invoke(null, new object[] { "Nobody" });
-                    bool atBoot = HarmonyLib.GeneralExtensions.HasHarmonyAttribute(typeof(Patch_GuildManagerH_NoGuild));
                     bool ok = atBoot && none == null && other == null && Patch_GuildManagerH_NoGuild.PrefixForTest("Smiths") == "Smiths";
                     return (ok, $"patched at boot {atBoot}, no guild -> {none ?? "none"}, unknown guild -> {other ?? "none"}");
                 }
@@ -558,23 +638,29 @@ namespace KMHServerAddon.Maintenance
             {
                 string version = typeof(UserFile).Assembly.GetType("RTShared.Misc.CommonValues")?.GetField("ExecutableVersion")?.GetRawConstantValue() as string;
                 bool expectHash = Version.TryParse(version, out Version v) && v >= new Version(26, 11, 21, 1);
-                string u0 = Master.UsersPath, s0 = Master.SavesPath, g0 = Master.GuildsPath;
-                bool booted = false, renamed = false;
+                string u0 = Master.UsersPath, s0 = Master.SavesPath, g0 = Master.GuildsPath, t0 = Master.SitesPath;
+                bool booted = false, renamed = false, linked = false;
                 try
                 {
                     HashFiles((u, s, g, park) =>
                     {
-                        Master.UsersPath = u; Master.SavesPath = s; Master.GuildsPath = g;
-                        booted = RwtHashKeyMigration.RunAtBoot();
+                        string sites = Path.Combine(Path.GetDirectoryName(u), "Sites");
+                        Directory.CreateDirectory(sites);
+                        File.WriteAllText(Path.Combine(sites, "12.json"), "{\"Tile\":12,\"Username\":\"alice\",\"GuildName\":\"Smiths\"}");
+                        Master.UsersPath = u; Master.SavesPath = s; Master.GuildsPath = g; Master.SitesPath = sites;
+                        booted = RwtHashKeyMigration.RunAtBoot(version ?? "", park);
                         renamed = File.Exists(Path.Combine(s, "HA.json"));
+                        linked = File.ReadAllText(Path.Combine(sites, "12.json")).Contains("GuildHash");
                     });
                 }
-                finally { Master.UsersPath = u0; Master.SavesPath = s0; Master.GuildsPath = g0; }
+                finally { Master.UsersPath = u0; Master.SavesPath = s0; Master.GuildsPath = g0; Master.SitesPath = t0; }
                 Func<string, string> hasher = RwtHashKeyMigration.RwtHasher();
                 string sha = BitConverter.ToString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.ASCII.GetBytes("Smiths"))).Replace("-", "");
                 bool hashOk = !expectHash || hasher?.Invoke("Smiths") == sha;
-                bool ok = booted && renamed == expectHash && RwtHashKeyMigration.RwtKeysByHash == expectHash && hashOk;
-                return (ok, $"RWT {version ?? "?"}: keys by hash {RwtHashKeyMigration.RwtKeysByHash}, renamed at boot {renamed}, boot ok {booted}, RWT hash matches {hashOk}");
+                bool expectLinks = Patch_GuildManagerH_NoGuild.UpstreamLookup() != null;
+                bool ok = booted && renamed == expectHash && RwtHashKeyMigration.RwtKeysByHash == expectHash && hashOk
+                       && linked == expectLinks && RwtHashKeyMigration.RwtGuildLinksByHash == expectLinks;
+                return (ok, $"RWT {version ?? "?"}: keys by hash {RwtHashKeyMigration.RwtKeysByHash}, renamed at boot {renamed}, boot ok {booted}, RWT hash matches {hashOk}, finds guilds by player hash {expectLinks}, links detected {RwtHashKeyMigration.RwtGuildLinksByHash} and set at boot {linked}");
             });
 #endif
             return r;

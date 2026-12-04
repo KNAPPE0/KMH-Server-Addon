@@ -66,7 +66,6 @@ namespace KMHServerAddon.Features.Global.Treasury
         [JsonProperty("updated")]  public long UpdatedUtcTicks { get; set; }
 
         [JsonIgnore] public bool IsDeposit  => Kind == ConnectedOpKind.Deposit;
-        [JsonIgnore] public bool IsWithdraw => Kind == ConnectedOpKind.Withdraw;
         [JsonIgnore] public bool IsOpen     => !ConnectedOpPhase.IsTerminal(Phase);
         [JsonIgnore] public bool IsGuild    => Scope == ConnectedOpScope.Guild;
     }

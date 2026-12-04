@@ -12,6 +12,7 @@ namespace KMHServerAddon.Features.Economy
         public long   PoolBoost;         // market boom: house-pool silver added to the payout, bounded by the pool
         public long   PoolReturn;        // market crash: seller-share silver returned to the pool
         public string GuildName = "";
+        public string GuildIdentity;     // that guild's incarnation when the sale was priced, so a reused name is not paid
         public string Seller = "";       // whose daily boom-boost allowance the boost is charged to
 
         public bool Balances =>
@@ -71,6 +72,7 @@ namespace KMHServerAddon.Features.Economy
             {
                 s.GuildTax  = (long)Math.Floor(sellerShare * (gpct / 100.0));
                 s.GuildName = guildName ?? "";
+                s.GuildIdentity = Guilds.GuildIdentity.Of(s.GuildName);
             }
             s.SellerPayout = sellerShare - s.GuildTax;
             return s;
@@ -92,6 +94,7 @@ namespace KMHServerAddon.Features.Economy
             public long ToHousePool;
             public long ToGuild;
             public string GuildName;
+            public string GuildIdentity;
             public bool Any => ToHousePool > 0 || ToGuild > 0;
         }
 
@@ -101,27 +104,29 @@ namespace KMHServerAddon.Features.Economy
             if (!Balances)
                 Diagnostics.ServerLog.Warn($"SaleSplit imbalance ({note}): charge={BuyerCharge} payout={SellerPayout} " +
                                            $"tax={ServerTax} guild={GuildTax} boost={PoolBoost} return={PoolReturn}");
-            Unsettled left = new Unsettled { GuildName = GuildName };
+            Unsettled left = new Unsettled { GuildName = GuildName, GuildIdentity = GuildIdentity };
             long toPool = ServerTax + PoolReturn;
             string house = string.IsNullOrEmpty(settlementKey) ? null : settlementKey + ":house";
             string guild = string.IsNullOrEmpty(settlementKey) ? null : settlementKey + ":guild";
-            if (toPool > 0 && !Marketplace.MarketplaceStore.TryCreditHousePoolOnce(house, toPool, note))
+            // A leg a replay finds parked in Recovery is paid from there, never credited a second time here.
+            if (toPool > 0 && (Recovery.RecoveryStore.HoldsSaleTax(house)
+                               || !Marketplace.MarketplaceStore.TryCreditHousePoolOnce(house, toPool, note)))
                 left.ToHousePool = toPool;
             if (GuildTax > 0 && !string.IsNullOrEmpty(GuildName)
-                && !Treasury.TreasuryStore.SettleGuildTaxOnce(GuildName, null, guild, GuildTax, seller, note + " - guild sale tax"))
+                && (Recovery.RecoveryStore.HoldsSaleTax(guild)
+                    || !Treasury.TreasuryStore.SettleGuildTaxOnce(GuildName, GuildIdentity, guild, GuildTax, seller, note + " - guild sale tax")))
                 left.ToGuild = GuildTax;
-            HoldUnsettled(left, seller, note);
+            HoldUnsettled(left, seller, note, house, guild);
             return left;
         }
 
         // Parked, not dropped: the buyer already paid this tax, so dropping it would destroy silver on every failed write.
-        private static void HoldUnsettled(Unsettled left, string seller, string note)
+        private static void HoldUnsettled(Unsettled left, string seller, string note, string houseKey, string guildKey)
         {
             if (left.ToHousePool > 0)
-                Recovery.RecoveryStore.HoldSilver(seller, left.ToHousePool, note, "house tax could not be credited");
+                Recovery.RecoveryStore.HoldSaleTaxOnce(seller, left.ToHousePool, note, houseKey);
             if (left.ToGuild > 0)
-                Recovery.RecoveryStore.HoldSilver(string.IsNullOrEmpty(left.GuildName) ? seller : left.GuildName,
-                    left.ToGuild, note, "guild sale tax could not be credited");
+                Recovery.RecoveryStore.HoldSaleTaxOnce(seller, left.ToGuild, note, guildKey, left.GuildName ?? "", left.GuildIdentity);
         }
     }
 }

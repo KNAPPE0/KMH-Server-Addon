@@ -67,9 +67,8 @@ namespace KMHServerAddon.Maintenance
             {
                 bool rule = KmhApiServer.HeldSilent(10_000, 10_000) && KmhApiServer.HeldSilent(9_950, 10_000)
                          && !KmhApiServer.HeldSilent(3, 10_000) && !KmhApiServer.HeldSilent(5_000, 10_000) && !KmhApiServer.HeldSilent(10_000, 0);
-                string src = KmhSourceProbe.Read(System.IO.Path.Combine("Features", "Transport", "KmhApiServer.cs"));
-                if (src == null) return (rule, "rule only (no source tree beside this build)");
-                bool wired = src.Contains("if (HeldSilent(Environment.TickCount64 - started, _authTimeoutMs)) NoteAuthFail(ip);");
+                List<string> calls = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Transport.KmhApiServer", "HandleClient");
+                bool wired = calls.Contains("HeldSilent") && calls.Contains("NoteAuthFail");
                 return (rule && wired, $"rule={rule} wiredIntoFirstRead={wired}");
             });
 

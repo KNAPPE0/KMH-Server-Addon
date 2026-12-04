@@ -12,7 +12,7 @@ namespace KMHServerAddon.Extensibility
         public ExtensionStorageImpl(string extensionName)
         {
             string safe = Sanitize(extensionName);
-            RootPath    = Path.Combine(KmhDataPaths.Folder, "extensions", safe);
+            RootPath    = Path.Combine(KmhDataPaths.ExtensionsDir, safe);
             try
             {
                 if (!Directory.Exists(RootPath)) Directory.CreateDirectory(RootPath);
@@ -37,7 +37,7 @@ namespace KMHServerAddon.Extensibility
             {
                 string root = Path.GetFullPath(RootPath).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
                 string full = Path.GetFullPath(Path.Combine(RootPath, filename));
-                return full.StartsWith(root, StringComparison.OrdinalIgnoreCase) ? full : null;
+                return full.StartsWith(root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ? full : null;
             }
             catch { return null; }
         }
@@ -64,15 +64,8 @@ namespace KMHServerAddon.Extensibility
 
         public bool Delete(string filename)
         {
-            try
-            {
-                string path = ResolveInScope(filename);
-                if (path == null) return false;
-                if (!File.Exists(path)) return true;
-                File.Delete(path);
-                return true;
-            }
-            catch { return false; }
+            string path = ResolveInScope(filename);
+            return path != null && JsonFileStore.DeleteDurable(path);
         }
 
         private static string Sanitize(string s)

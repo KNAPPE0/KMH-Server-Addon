@@ -18,7 +18,6 @@ namespace KMHServerAddon.Features.Media
             public string Error = "";
             public byte[] Bytes;
             public string ContentType = "";
-            public string FinalUrl = "";
             public int    Hops;
         }
 
@@ -77,17 +76,9 @@ namespace KMHServerAddon.Features.Media
 
                     if (code != 200) { result.Error = $"HTTP {code}"; return result; }
 
-                    // The header is only a claim, so it is trusted to refuse early but never to permit.
-                    long? declared = res.Content.Headers.ContentLength;
-                    if (declared.HasValue && declared.Value > cfg.Images.MaxSourceBytes)
-                    {
-                        result.Error = $"source too large: {declared.Value} bytes over the {cfg.Images.MaxSourceBytes} limit";
-                        return result;
-                    }
-
                     byte[] body;
                     KMHServerAddon.Util.KmhBodyFailure failure;
-                    // The fetch budget already bounds the time; the shared reader bounds the size as it reads.
+                    // The fetch budget bounds the time; the shared reader bounds the size, declared or read.
                     try { (body, failure) = await KMHServerAddon.Util.KmhBoundedHttp.ReadBytesAsync(res, cfg.Images.MaxSourceBytes, Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false); }
                     catch (OperationCanceledException) { result.Error = "timed out reading"; return result; }
                     if (failure == KMHServerAddon.Util.KmhBodyFailure.TooLarge) { result.Error = $"source too large: over the {cfg.Images.MaxSourceBytes} byte limit"; return result; }
@@ -96,7 +87,6 @@ namespace KMHServerAddon.Features.Media
                     result.Ok = true;
                     result.Bytes = body;
                     result.ContentType = res.Content.Headers.ContentType?.MediaType ?? "";
-                    result.FinalUrl = uri.ToString();
                     return result;
                 }
             }

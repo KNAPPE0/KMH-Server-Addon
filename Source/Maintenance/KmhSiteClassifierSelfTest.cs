@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.RegularExpressions;
 using KMHServerAddon.Features.Sites;
 using KMHServerAddon.Features.Sites.Dto;
@@ -114,34 +115,50 @@ namespace KMHServerAddon.Maintenance
                    SiteOutputFamilies.SkillFor(SiteOutputFamilies.Unknown) == "", ""));
             r.Add(("Sites: null metadata is Unknown", SiteOutputClassifier.Classify(null) == SiteOutputFamilies.Unknown, ""));
 
+            // A system or neutral outpost read as player-owned would hand its control to whoever matches its empty owner.
+            r.Add(("Sites: every owner kind keeps its meaning, and anything else is a player site",
+                   SiteOwnership.NormalizeKind(" SYSTEM ") == SiteEntry.OwnerSystem && SiteOwnership.NormalizeKind("Guild") == SiteEntry.OwnerGuildKind
+                   && SiteOwnership.NormalizeKind("neutral") == SiteEntry.OwnerNeutral && SiteOwnership.NormalizeKind("player") == SiteEntry.OwnerPlayer
+                   && SiteOwnership.NormalizeKind("dragon") == SiteEntry.OwnerPlayer && SiteOwnership.NormalizeKind(null) == SiteEntry.OwnerPlayer
+                   && SiteOutputFamilies.IsKnown(" Mineral ") && !SiteOutputFamilies.IsKnown(SiteOutputFamilies.Unknown) && !SiteOutputFamilies.IsKnown(""), ""));
+
             r.Add(("Sites: Quarry REFUSES meat",
-                   !SiteArchetypeRegistry.Accepts(SiteArchetypes.Quarry, SiteOutputFamilies.Animal), ""));
+                   !SiteArchetypeRegistry.Get(SiteArchetypes.Quarry).Allows(SiteOutputFamilies.Animal), ""));
             r.Add(("Sites: Farmland REFUSES steel",
-                   !SiteArchetypeRegistry.Accepts(SiteArchetypes.Farmland, SiteOutputFamilies.Mineral), ""));
+                   !SiteArchetypeRegistry.Get(SiteArchetypes.Farmland).Allows(SiteOutputFamilies.Mineral), ""));
             r.Add(("Sites: Ranch REFUSES uranium",
-                   !SiteArchetypeRegistry.Accepts(SiteArchetypes.Ranch, SiteOutputFamilies.Mineral), ""));
+                   !SiteArchetypeRegistry.Get(SiteArchetypes.Ranch).Allows(SiteOutputFamilies.Mineral), ""));
             r.Add(("Sites: Woodland REFUSES components",
-                   !SiteArchetypeRegistry.Accepts(SiteArchetypes.Woodland, SiteOutputFamilies.Crafted), ""));
+                   !SiteArchetypeRegistry.Get(SiteArchetypes.Woodland).Allows(SiteOutputFamilies.Crafted), ""));
 
             r.Add(("Sites: Ranch accepts animal products",
-                   SiteArchetypeRegistry.Accepts(SiteArchetypes.Ranch, SiteOutputFamilies.Animal), ""));
+                   SiteArchetypeRegistry.Get(SiteArchetypes.Ranch).Allows(SiteOutputFamilies.Animal), ""));
             r.Add(("Sites: Quarry accepts minerals",
-                   SiteArchetypeRegistry.Accepts(SiteArchetypes.Quarry, SiteOutputFamilies.Mineral), ""));
+                   SiteArchetypeRegistry.Get(SiteArchetypes.Quarry).Allows(SiteOutputFamilies.Mineral), ""));
             r.Add(("Sites: Woodland accepts forestry",
-                   SiteArchetypeRegistry.Accepts(SiteArchetypes.Woodland, SiteOutputFamilies.Forestry), ""));
+                   SiteArchetypeRegistry.Get(SiteArchetypes.Woodland).Allows(SiteOutputFamilies.Forestry), ""));
 
             r.Add(("Sites: no archetype accepts Unknown, Custom included",
-                   !SiteArchetypeRegistry.Accepts(SiteArchetypes.Custom, SiteOutputFamilies.Unknown)
-                   && !SiteArchetypeRegistry.Accepts(SiteArchetypes.Farmland, SiteOutputFamilies.Unknown), ""));
+                   !SiteArchetypeRegistry.Get(SiteArchetypes.Custom).Allows(SiteOutputFamilies.Unknown)
+                   && !SiteArchetypeRegistry.Get(SiteArchetypes.Farmland).Allows(SiteOutputFamilies.Unknown), ""));
 
             // Skills are the server's, never the player's.
             r.Add(("Sites: a preset's skill is fixed regardless of output",
-                   SiteArchetypeRegistry.ResolveSkill(SiteArchetypes.Quarry, SiteOutputFamilies.Animal) == "Mining", ""));
+                   SiteStore.SkillFor(SiteArchetypes.Quarry, SiteOutputFamilies.Animal, "Animals") == "Mining", ""));
             r.Add(("Sites: Custom derives its skill from the output family",
-                   SiteArchetypeRegistry.ResolveSkill(SiteArchetypes.Custom, SiteOutputFamilies.Animal) == "Animals"
-                   && SiteArchetypeRegistry.ResolveSkill(SiteArchetypes.Custom, SiteOutputFamilies.Mineral) == "Mining", ""));
-            r.Add(("Sites: Custom gets NO skill for an Unknown output",
-                   SiteArchetypeRegistry.ResolveSkill(SiteArchetypes.Custom, SiteOutputFamilies.Unknown) == "", ""));
+                   SiteStore.SkillFor(SiteArchetypes.Custom, SiteOutputFamilies.Animal, "Crafting") == "Animals"
+                   && SiteStore.SkillFor(SiteArchetypes.Custom, SiteOutputFamilies.Mineral, "Crafting") == "Mining", ""));
+            r.Add(("Sites: Custom gets no family skill for an Unknown output, only the server's own classification",
+                   SiteStore.SkillFor(SiteArchetypes.Custom, SiteOutputFamilies.Unknown, "") == ""
+                   && SiteStore.SkillFor(SiteArchetypes.Custom, SiteOutputFamilies.Unknown, "Cooking") == "Cooking", ""));
+
+            // The name guess stands until the catalog classifies the item; the first matching row wins.
+            var guesses = new (string Def, string Skill)[] {
+                ("Steel", "Mining"), ("BlocksGranite", "Mining"), ("RawRice", "Plants"), ("WoodLog", "Plants"), ("MealSimple", "Cooking"),
+                ("MedicineHerbal", "Medicine"), ("Meat_Muffalo", "Animals"), ("ComponentIndustrial", "Intellectual"),
+                ("Bricks", "Construction"), ("RawFood", "Plants"), ("Cloth", "Crafting"), (null, "Crafting") };
+            var missed = guesses.Where(g => SiteOutputRules.SkillByName(g.Def) != g.Skill).Select(g => $"{g.Def}->{SiteOutputRules.SkillByName(g.Def)}").ToList();
+            r.Add(("Sites: an unclassified output's skill is guessed from its name", missed.Count == 0, string.Join(", ", missed)));
 
             // Presets are the baseline; Custom pays for its flexibility.
             double preset = SiteArchetypeRegistry.Get(SiteArchetypes.Farmland).CostMultiplier;
@@ -175,7 +192,7 @@ namespace KMHServerAddon.Maintenance
             r.Add(("Sites: Roadworks REJECTS gold despite it being Mineral",
                    !road.AllowsOutput(goldM) && goldM.Family == SiteOutputFamilies.Mineral, goldM.Family));
             r.Add(("Sites: Roadworks always works at Construction",
-                   SiteArchetypeRegistry.ResolveSkill(SiteArchetypes.Roadworks, SiteOutputFamilies.Mineral) == "Construction", ""));
+                   SiteStore.SkillFor(SiteArchetypes.Roadworks, SiteOutputFamilies.Mineral, "Mining") == "Construction", ""));
 
             // Quarry keeps the whole Mineral family - the narrowing is Roadworks-specific, not global.
             SiteArchetypeDef quarry = SiteArchetypeRegistry.Get(SiteArchetypes.Quarry);
@@ -404,10 +421,10 @@ namespace KMHServerAddon.Maintenance
             Features.ItemLabels.ItemLabelCache.Apply(new Dictionary<string, string> { [goldMeat] = "goldilox meat", [unpriced] = "unpriced meat" });
             Features.ItemLabels.ItemLabelCache.ApplyValues(new Dictionary<string, long> { [goldMeat] = 3 });
             List<Features.Sites.Dto.SiteCatalogEntry> offered = SiteStore.BuildOutputCatalogFor("alice", includeBlocked: false).Entries;
-            Features.Sites.Dto.SiteCatalogEntry shown = offered.Find(e => e.DefName == goldMeat);
+            Features.Sites.Dto.SiteCatalogEntry shown = offered.FirstOrDefault(e => e.DefName == goldMeat);
             r.Add(("catalog: the picker names the skill a site of the output would use, not a guess from its name",
                    shown != null && shown.RelevantSkill == "Animals", shown == null ? "not offered" : shown.RelevantSkill));
-            bool unpricedOffered = offered.Exists(e => e.DefName == unpriced);
+            bool unpricedOffered = offered.Any(e => e.DefName == unpriced);
             Features.Sites.Dto.SiteBuildQuote quote = SiteStore.QuoteBuild("alice", unpriced, 10, 0f, SiteArchetypes.Custom, 990001);
             bool cannotBuild = !quote.Ok && (quote.Reason ?? "").Contains("no trusted market value");
             r.Add(("catalog: an output a site cannot be built on (no trusted market value) is not offered",

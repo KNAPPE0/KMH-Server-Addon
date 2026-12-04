@@ -104,29 +104,19 @@ namespace KMHServerAddon.Features.WantBoard
         // Buyers whose want could be hidden from a same-guild viewer - see GuildVisibility.SnapshotShareKey.
         public static HashSet<string> BuyersOfNonPublic()
         {
-            HashSet<string> buyers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            lock (_lock)
-                foreach (WantDto w in _byId.Values)
-                    if (w != null && !string.IsNullOrEmpty(w.BuyerUsername)
-                        && !string.Equals(w.Visibility, Guilds.GuildVisibility.Public, StringComparison.OrdinalIgnoreCase))
-                        buyers.Add(w.BuyerUsername);
-            return buyers;
+            lock (_lock) return Guilds.GuildVisibility.OwnersOfNonPublic(_byId.Values, w => w.BuyerUsername, w => w.Visibility);
         }
 
         public static WantSnapshot BuildSnapshot(string caller)
         {
-            string callerGuild = string.IsNullOrEmpty(caller) ? null : Guilds.GuildStore.CurrentGuildOf(caller);
+            Guilds.GuildVisibility.Reach reach = Guilds.GuildStore.ReachOf(caller, string.IsNullOrEmpty(caller) ? null : BuyersOfNonPublic());
             WantSnapshot s = new WantSnapshot();
             lock (_lock)
             {
                 s.Revision = Util.KmhSnapshotRevision.Next();
                 foreach (WantDto w in _byId.Values)
-                {
-                    bool mine = !string.IsNullOrEmpty(caller) && Eq(w.BuyerUsername, caller);
-                    if (!mine && !Guilds.GuildVisibility.IsVisibleTo(w.BuyerTreasuryKey, w.Visibility, callerGuild, prefetched: true))
-                        continue;
-                    s.Wants.Add(Clone(w));
-                }
+                    if (reach.SeesAs(caller, w.BuyerUsername, w.BuyerTreasuryKey, w.Visibility))
+                        s.Wants.Add(Clone(w));
             }
             return s;
         }
@@ -152,6 +142,8 @@ namespace KMHServerAddon.Features.WantBoard
             if (string.IsNullOrEmpty(buyer))  return (0, "No buyer.");
             if (string.IsNullOrEmpty(itemDef)) return (0, "No item.");
             if (qtyWanted <= 0) return (0, "Quantity must be > 0.");
+            string noGuild = Guilds.GuildVisibility.GuildOnlyRefusal(buyer, visibility);
+            if (noGuild != null) return (0, noGuild);
             if (itemDef.Length > Util.KmhSafe.MaxDefLength || (requiredStuff ?? "").Length > Util.KmhSafe.MaxDefLength)
                 return (0, "That item name is too long.");
             // The name is drawn on every player's board, so it must be an item name and nothing that renders.
@@ -195,7 +187,7 @@ namespace KMHServerAddon.Features.WantBoard
             AtPostPhaseForTest?.Invoke("debited");
 
             long id = 0, now = DateTime.UtcNow.Ticks;
-            bool overCap;
+            bool overCap, saved = false;
             lock (_lock)
             {
                 // The count above ran before escrow released the lock, so a concurrent post could have taken the last slot.
@@ -226,6 +218,10 @@ namespace KMHServerAddon.Features.WantBoard
                         AllowDamaged     = allowDamaged,
                     };
                     _postTx[id] = tx.Id;
+                    // Saved before the lock is let go: a fill landing between the insert and a failed save was paid from
+                    // escrow the rollback then refunded whole, and another save could write a want this one then dropped.
+                    saved = SaveToDisk();
+                    if (!saved) ForgetLocked(id);
                 }
             }
             if (overCap)
@@ -234,9 +230,8 @@ namespace KMHServerAddon.Features.WantBoard
                 return (0, $"You already have the max {cfg.Wants.MaxOpenPerUser} open wants - your escrow was refunded.");
             }
             // The escrow has already left the buyer's treasury; a want the disk never took would strand it there.
-            if (!SaveToDisk())
+            if (!saved)
             {
-                lock (_lock) ForgetLocked(id);
                 RefundPost(tx);
                 return (0, "The server couldn't save that want - your escrow was refunded. Try again shortly.");
             }
@@ -335,14 +330,16 @@ namespace KMHServerAddon.Features.WantBoard
         {
             terms = null;
             long now = DateTime.UtcNow.Ticks;
-            string sellerGuild = Guilds.GuildStore.CurrentGuildOf(seller); // resolve before the lock
+            string poster;
+            lock (_lock) poster = _byId.TryGetValue(wantId, out WantDto peek) ? peek?.BuyerUsername : null;
+            Guilds.GuildVisibility.Reach reach = Guilds.GuildStore.ReachOf(seller, new[] { poster });
             lock (_lock)
             {
                 if (!_byId.TryGetValue(wantId, out WantDto pw)) { r.Reason = "Want not found."; return false; }
                 if (pw.EndsUtcTicks <= now)        { r.Reason = "This want has expired.";            return false; }
                 if (Eq(pw.BuyerUsername, seller))  { r.Reason = "You can't fulfill your own want.";   return false; }
                 // Visibility is enforced on the action too, since a crafted client can target a hidden id.
-                if (!Guilds.GuildVisibility.IsVisibleTo(pw.BuyerTreasuryKey, pw.Visibility, sellerGuild, prefetched: true))
+                if (!reach.Sees(pw.BuyerUsername, pw.BuyerTreasuryKey, pw.Visibility))
                 { r.Reason = "You can't fulfill that want."; return false; }
                 int remaining = pw.QtyWanted - pw.QtyFilled;
                 if (remaining <= 0) { r.Reason = "This want is already filled."; return false; }
@@ -353,6 +350,9 @@ namespace KMHServerAddon.Features.WantBoard
                     AllowTainted = pw.AllowTainted, AllowDamaged = pw.AllowDamaged,
                 };
             }
+            // The buyer's escrow may be minted silver; checked outside the lock so the two locks never nest.
+            if (Moderation.KmhEconomyGuard.IsFrozen(terms.Buyer))
+            { r.Reason = "That want is on hold while server staff review the buyer's account."; terms = null; return false; }
             return true;
         }
 
@@ -469,7 +469,7 @@ namespace KMHServerAddon.Features.WantBoard
         }
 
         // What was taken sits on the primary leg; the buyer's share moves to the counter leg and the rest stays as surplus.
-        private static void SplitLegs(Transactions.KmhTransaction tx, int toBuyer, bool isPayload)
+        internal static void SplitLegs(Transactions.KmhTransaction tx, int toBuyer, bool isPayload)
         {
             tx.CounterItems.Clear(); tx.CounterPayloads.Clear();
             if (!isPayload)
@@ -491,8 +491,8 @@ namespace KMHServerAddon.Features.WantBoard
                 if (toBuyer >= p.StackCount) { tx.CounterPayloads.Add(p); toBuyer -= p.StackCount; }
                 else if (toBuyer > 0 && Items.KmhPayloadEscrow.IsSplittable(p))
                 {
-                    tx.CounterPayloads.Add(Items.KmhPayloadEscrow.Clone(p, toBuyer));
-                    surplus.Add(Items.KmhPayloadEscrow.Clone(p, p.StackCount - toBuyer));
+                    tx.CounterPayloads.Add(Items.KmhItemService.ClonePayload(p, toBuyer));
+                    surplus.Add(Items.KmhItemService.ClonePayload(p, p.StackCount - toBuyer));
                     toBuyer = 0;
                 }
                 else surplus.Add(p);
@@ -508,13 +508,22 @@ namespace KMHServerAddon.Features.WantBoard
             if (tx == null) return false;
             string label = $"want #{tx.TargetId}";
             bool ok = true;
+            // Cleared once landed too: a marker can age out before the boot that retries the row.
             if (tx.CounterItems.Count > 0 || tx.CounterPayloads.Count > 0)
-                ok &= Treasury.TreasuryStore.DepositEscrowOnce(tx.CounterPlayer, tx.CounterMarker, 0, tx.CounterItems,
-                                                               tx.CounterPayloads, $"{label} received");
+            {
+                if (Treasury.TreasuryStore.DepositEscrowOnce(tx.CounterPlayer, tx.CounterMarker, 0, tx.CounterItems,
+                                                            tx.CounterPayloads, $"{label} received"))
+                { tx.CounterItems.Clear(); tx.CounterPayloads.Clear(); }
+                else ok = false;
+            }
             AtFulfillPhaseForTest?.Invoke("goods-delivered");
             if (tx.EscrowItems.Count > 0 || tx.EscrowPayloads.Count > 0)
-                ok &= Treasury.TreasuryStore.DepositEscrowOnce(tx.Player, tx.SurplusMarker, 0, tx.EscrowItems,
-                                                               tx.EscrowPayloads, $"{label} surplus returned");
+            {
+                if (Treasury.TreasuryStore.DepositEscrowOnce(tx.Player, tx.SurplusMarker, 0, tx.EscrowItems,
+                                                            tx.EscrowPayloads, $"{label} surplus returned"))
+                { tx.EscrowItems.Clear(); tx.EscrowPayloads.Clear(); }
+                else ok = false;
+            }
             // The same keys SaleSplit.Settle uses, so the taxes land once whoever gets here first. A leg that landed
             // is cleared, so the row only ever names what it still owes; its marker stops a replay regardless.
             if (tx.HouseTax > 0)
@@ -618,10 +627,13 @@ namespace KMHServerAddon.Features.WantBoard
         // Durable before the refund, or a restart reopens (or the sweeper re-expires) a want whose escrow is already back.
         private static bool TryCloseLocked(long wantId, WantDto w, string note, out string marker)
         {
+            _postTx.TryGetValue(wantId, out string postTx);
             ForgetLocked(wantId);
             marker = RecordRefundLocked(wantId, w.BuyerUsername, w.EscrowRemaining, note);
             if (SaveToDisk()) return true;
+            // Both halves back: without its post row a live want reads as not holding escrow, and boot would refund it.
             _byId[wantId] = w;
+            if (postTx != null) _postTx[wantId] = postTx;
             if (marker != null) _pendingRefunds.Remove(marker);
             return false;
         }
@@ -678,15 +690,13 @@ namespace KMHServerAddon.Features.WantBoard
         internal static int DropPendingRefundsFor(string buyer)
         {
             if (string.IsNullOrEmpty(buyer)) return 0;
-            int dropped = 0;
-            lock (_lock)
-                foreach (PendingRefund p in new List<PendingRefund>(_pendingRefunds.Values))
-                    if (p != null && Eq(p.Buyer, buyer) && _pendingRefunds.Remove(p.Marker)) dropped++;
-            return dropped;
+            lock (_lock) return Util.KmhRetention.RemoveWhere(_pendingRefunds, p => p != null && Eq(p.Buyer, buyer));
         }
 
         internal static int PendingRefundCountForTest { get { lock (_lock) return _pendingRefunds.Count; } }
 
+
+        public static int Count { get { lock (_lock) return _byId.Count; } }
 
         // Every open want regardless of visibility - for `kmh inspect`/`kmh cancel`, never sent to a normal client.
         public static List<WantDto> AllForAdmin()
@@ -700,20 +710,7 @@ namespace KMHServerAddon.Features.WantBoard
         }
 
         // Reuses the expiry refund exactly, so an admin cancel cannot pay out differently from a natural one.
-        public static ExpireOutcome AdminCancel(long wantId)
-        {
-            ExpireOutcome o = new ExpireOutcome();
-            WantDto w;
-            string marker, note = $"want #{wantId} cancelled by admin";
-            lock (_lock)
-            {
-                if (!_byId.TryGetValue(wantId, out w) || !TryCloseLocked(wantId, w, note, out marker)) return o;
-            }
-            o.Done = true; o.Buyer = w.BuyerUsername; o.Refunded = w.EscrowRemaining;
-            if (SettleRefund(marker, w.BuyerUsername, w.EscrowRemaining, note))
-                Diagnostics.ServerLog.Info($"WantBoard: want #{w.Id} cancelled by admin, refunded {w.EscrowRemaining} to {w.BuyerUsername}");
-            return o;
-        }
+        public static ExpireOutcome AdminCancel(long wantId) => CloseAndRefund(wantId, "cancelled by admin");
 
 
         // Unspent escrow only: the filled part already left as payment.
@@ -740,18 +737,20 @@ namespace KMHServerAddon.Features.WantBoard
 
         public sealed class ExpireOutcome { public bool Done; public string Buyer = ""; public long Refunded; }
 
-        public static ExpireOutcome ExpireRefund(long wantId)
+        public static ExpireOutcome ExpireRefund(long wantId) => CloseAndRefund(wantId, "expired");
+
+        private static ExpireOutcome CloseAndRefund(long wantId, string how)
         {
             ExpireOutcome o = new ExpireOutcome();
             WantDto w;
-            string marker, note = $"want #{wantId} expired";
+            string marker, note = $"want #{wantId} {how}";
             lock (_lock)
             {
                 if (!_byId.TryGetValue(wantId, out w) || !TryCloseLocked(wantId, w, note, out marker)) return o;
             }
             o.Done = true; o.Buyer = w.BuyerUsername; o.Refunded = w.EscrowRemaining;
             if (SettleRefund(marker, w.BuyerUsername, w.EscrowRemaining, note))
-                Diagnostics.ServerLog.Info($"WantBoard: want #{w.Id} expired, refunded {w.EscrowRemaining} to {w.BuyerUsername}");
+                Diagnostics.ServerLog.Info($"WantBoard: want #{w.Id} {how}, refunded {w.EscrowRemaining} to {w.BuyerUsername}");
             return o;
         }
 

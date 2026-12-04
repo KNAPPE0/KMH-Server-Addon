@@ -28,7 +28,7 @@ namespace KMHServerAddon.Results
                 if (code != KmhErrorCode.None && KmhErrorText.SafeMessage(code).Contains(code.ToString())) noLeak = false;
             r.Add(("Result: messages don't leak the code name", noLeak, "player text, not enum names"));
 
-            bool spot = KmhErrorText.SafeMessage(KmhErrorCode.InvalidState).Length > 0
+            bool spot = KmhErrorText.SafeMessage(KmhErrorCode.InvalidState).ToLowerInvariant().Contains("maintenance")
                      && KmhErrorText.SafeMessage(KmhErrorCode.PermissionDenied).ToLowerInvariant().Contains("permission");
             r.Add(("Result: key messages present", spot, "maintenance + permission wording"));
 

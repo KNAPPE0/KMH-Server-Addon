@@ -67,8 +67,12 @@ namespace KMHServerAddon.Features.Treasury
 
         internal enum Result { AlreadyOpen, Opened, Free, Waived, InsufficientSilver }
 
-        // Charged from the vault being opened, so it cannot half-apply. An empty vault opens without paying, or a
-        // player's first deposit would be locked behind a fee they have no silver to pay; SettleWaived bills it later.
+        // Two opens racing past the lease check would both pay; explicit opens are rare, so one lock costs nothing.
+        private static readonly object _openLock = new object();
+        internal static Action BeforeChargeForTest;
+
+        // Charged from the vault being opened, so it cannot half-apply. A vault short of the fee opens free, or its
+        // silver and items would be locked behind it; SettleWaived bills it later.
         public static Result Open(string username, long nowTicks, out int charged, out long balance)
         {
             charged = 0;
@@ -78,17 +82,21 @@ namespace KMHServerAddon.Features.Treasury
             int fee = Economy.EconomyConfig.Current.Treasury.AccessFeeSilver;
             if (fee <= 0) return Result.Free;
 
-            // Before the debit, so a retry that arrives inside the window is answered, never billed again.
-            if (Has(username, nowTicks)) return Result.AlreadyOpen;
+            lock (_openLock)
+            {
+                // Before the debit, so a retry that arrives inside the window is answered, never billed again.
+                balance = TreasuryStore.GetPersonalSilver(username);
+                if (Has(username, nowTicks)) return Result.AlreadyOpen;
 
-            if (balance <= 0) { Grant(username, nowTicks, paid: false); return Result.Waived; }
-            if (balance < fee) return Result.InsufficientSilver;
+                if (balance < fee) { Grant(username, nowTicks, paid: false); return Result.Waived; }
 
-            // Debit and owed fee in one commit, so a crash before the pool's save cannot lose it.
-            if (!TreasuryStore.ChargeHouseFee(username, fee, "treasury access fee")) return Result.InsufficientSilver;
-            charged = fee;
-            balance = TreasuryStore.GetPersonalSilver(username);
-            Grant(username, nowTicks);
+                BeforeChargeForTest?.Invoke();
+                // Debit and owed fee in one commit, so a crash before the pool's save cannot lose it.
+                if (!TreasuryStore.ChargeHouseFee(username, fee, "treasury access fee")) return Result.InsufficientSilver;
+                charged = fee;
+                balance = TreasuryStore.GetPersonalSilver(username);
+                Grant(username, nowTicks);
+            }
             ServerLog.Info($"Treasury: {username} opened an access session for {fee}s (fee -> house pool), valid {(int)Lease.TotalMinutes}m.");
             return Result.Opened;
         }

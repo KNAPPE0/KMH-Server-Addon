@@ -121,14 +121,20 @@ namespace KMHServerAddon.AdminCommands
             }
         }
 
-        // Matched on the name, so a credential added later is withheld without anyone remembering to list it.
+        // Matched on the name, so a credential added later is withheld without anyone remembering to list it. The one rule
+        // for 'kmh config' and the in-game editor; unlike log redaction, not bare "auth", which names tuning knobs here.
+        private static readonly string[] SecretNameParts =
+        {
+            "token", "secret", "password", "passwd", "apikey", "api_key", "webhook", "credential",
+            "privatekey", "private_key", "connectionstring", "connection_string", "authorization", "bearer",
+        };
+
         internal static bool IsSecret(string name)
         {
             if (string.IsNullOrEmpty(name)) return false;
-            return name.IndexOf("token", StringComparison.OrdinalIgnoreCase) >= 0
-                || name.IndexOf("secret", StringComparison.OrdinalIgnoreCase) >= 0
-                || name.IndexOf("password", StringComparison.OrdinalIgnoreCase) >= 0
-                || name.IndexOf("apikey", StringComparison.OrdinalIgnoreCase) >= 0;
+            foreach (string part in SecretNameParts)
+                if (name.IndexOf(part, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
         }
 
         internal static string KindOf(Type t)

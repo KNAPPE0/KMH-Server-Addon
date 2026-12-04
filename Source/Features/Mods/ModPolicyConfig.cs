@@ -89,11 +89,7 @@ namespace KMHServerAddon.Features.Mods
             return cfg;
         }
 
-        public static void EnsureGenerated()
-        {
-            if (!System.IO.File.Exists(KmhDataPaths.ModPolicyConfigFile))
-                JsonFileStore.Save(KmhDataPaths.ModPolicyConfigFile, new ModPolicyConfig());
-        }
+        public static void EnsureGenerated() => JsonFileStore.SaveIfMissing(KmhDataPaths.ModPolicyConfigFile, () => new ModPolicyConfig());
 
         // Required wins a contradiction: demanding the mod is the answer that cannot let a mismatched client in.
         public string RoleFor(ModEntry entry, string current)
