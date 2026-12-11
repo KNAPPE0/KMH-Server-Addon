@@ -94,7 +94,7 @@ namespace KMHServerAddon.Features.Discord
             if (i.ReadinessFailed && !m.ReadinessSent)
             {
                 m.ReadinessSent = true;
-                Say("readiness", TimeSpan.FromDays(1), $"🛑 **Colony Nexus is not operational** · {Clip(i.ReadinessReason)}. Player value moves are refused; fix the cause and restart.");
+                Say("readiness", TimeSpan.FromDays(1), $"🛑 **Colony Nexus is not operational** · {Clip(i.ReadinessReason)}. Every player is refused at login; fix the cause and restart.");
             }
 
             foreach ((string source, int count, string last) in i.ErrorBursts ?? new List<(string, int, string)>())

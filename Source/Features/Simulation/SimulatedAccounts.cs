@@ -36,7 +36,13 @@ namespace KMHServerAddon.Features.Simulation
         // Checked at most every few seconds, so the simulator can add an account without a reload.
         private static readonly TimeSpan RecheckEvery = TimeSpan.FromSeconds(5);
 
-        private static void Refresh()
+        private static readonly object _loadLock = new object();
+        internal static Action BeforeLoadForTest;
+
+        // One load at a time: a login that arrives mid-load waits for the new list instead of answering from the old one.
+        private static void Refresh() { lock (_loadLock) Load(); }
+
+        private static void Load()
         {
             DateTime now = DateTime.UtcNow;
             lock (_lock)
@@ -44,6 +50,7 @@ namespace KMHServerAddon.Features.Simulation
                 if (_sourceForTest == null && now - _checkedAt < RecheckEvery) return;
                 _checkedAt = now;
             }
+            System.Threading.Interlocked.Exchange(ref BeforeLoadForTest, null)?.Invoke();
 
             SimulatedAccountsFile file = null;
             DateTime stamp = DateTime.MinValue;
@@ -110,13 +117,10 @@ namespace KMHServerAddon.Features.Simulation
             return rwt;
         }
 
-        public static bool ExcludedFromRankings(string username)
-        {
-            if (!IsSimulated(username)) return false;
-            lock (_lock) return _exclude;
-        }
+        // Never ranked, whatever the file says: their sign-in exemption must not move real standings.
+        public static bool ExcludedFromRankings(string username) => IsSimulated(username);
 
-        public static bool ExcludesFromRankings { get { Refresh(); lock (_lock) return _exclude; } }
+        public static bool ExcludesFromRankings => true;
 
         public static List<string> All()
         {

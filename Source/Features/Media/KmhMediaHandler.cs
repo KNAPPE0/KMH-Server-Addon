@@ -125,6 +125,7 @@ namespace KMHServerAddon.Features.Media
         // Queued at once, a large picture overran the 8 MB outbox cap and got the player dropped.
         internal const long PaceBytes = 1024 * 1024;
         internal const int PaceWaitMs = 20, PaceGiveUpMs = 30_000;
+        internal static System.Func<ServerClient, long> Outbox = KmhRouter.QueuedBytesFor;
         private static readonly Dictionary<string, List<(long At, long Bytes)>> _sent = new Dictionary<string, List<(long, long)>>(StringComparer.OrdinalIgnoreCase);
         private static readonly HashSet<(ServerClient, string)> _streaming = new HashSet<(ServerClient, string)>();
 
@@ -175,7 +176,7 @@ namespace KMHServerAddon.Features.Media
 
                 for (int i = 0; i < chunks; i++)
                 {
-                    if (!await WaitForRoomAsync(() => Transport.KmhApiServer.QueuedBytesFor(client), PaceBytes, PaceGiveUpMs).ConfigureAwait(false))
+                    if (!await WaitForRoomAsync(() => Outbox(client), PaceBytes, PaceGiveUpMs).ConfigureAwait(false))
                     {
                         ServerLog.Verbose($"Media: send of '{e.Id}' abandoned after {i}/{chunks} chunk(s) - the recipient stopped reading.");
                         return;

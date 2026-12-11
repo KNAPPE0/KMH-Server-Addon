@@ -232,6 +232,9 @@ namespace KMHServerAddon.AdminCommands
                 case "leaderboard":    Admin(isAdmin, "leaderboard", reply, () => KmhLeaderboardCommand.Run(args, reply)); break;
                 case "sim":            Admin(isAdmin, "sim", reply, () => Features.Simulation.SimulatedColonies.Command(args, reply)); break;
                 case "joins":          Admin(isAdmin, "joins", reply, () => SubProtocol.Patches.JoinDiagnostics.Command(args, reply)); break;
+#if RWT_RT
+                case "ghosts":         Admin(isAdmin, "ghosts", reply, () => SubProtocol.Patches.KmhRwtGhosts.Command(args, reply)); break;
+#endif
                 case "history":        Admin(isAdmin, "history", reply, () => History(args, reply));      break;
                 case "smoketest":      Admin(isAdmin, "smoketest", reply, () => Maintenance.KmhSmokeTest.Run(reply)); break;
                 case "selftest":       Admin(isAdmin, "selftest",  reply, () => Maintenance.KmhSmokeTest.RunRegression(reply)); break;
@@ -502,16 +505,21 @@ namespace KMHServerAddon.AdminCommands
 
         private static void Restore(string[] args, Action<string> reply)
         {
-            string spec = args != null && args.Length > 1 ? string.Join(" ", args[1..]).Trim() : "";
+            string drop = Persistence.KmhDataRestore.DropUnsettled;
+            string[] words = args != null && args.Length > 1 ? args[1..] : Array.Empty<string>();
+            bool dropUnsettled = Array.Exists(words, w => string.Equals(w, drop, StringComparison.OrdinalIgnoreCase));
+            string spec = string.Join(" ", Array.FindAll(words, w => !string.Equals(w, drop, StringComparison.OrdinalIgnoreCase))).Trim();
             if (spec.Length == 0)
             {
-                reply("Usage: kmh restore <backup-name|latest|before:<iso or yyyyMMdd-HHmmss>>   (names: kmh backups)");
+                reply($"Usage: kmh restore <backup-name|latest|before:<iso or yyyyMMdd-HHmmss>> [{drop}]   (names: kmh backups)");
                 return;
             }
-            if (Persistence.KmhDataRestore.Queue(spec, out string resolved, out string err))
+            if (Persistence.KmhDataRestore.Queue(spec, dropUnsettled, out string resolved, out string err, out int atRisk))
             {
                 reply($"Restore queued: '{resolved}'. RESTART the server to apply - current data is safety-backed-up automatically.");
-                ServerLog.Warn($"kmh restore queued by admin: {resolved}");
+                if (dropUnsettled && atRisk != 0) reply($"With {drop}: {Persistence.KmhDataRestore.AtRiskText(atRisk)}.");
+                if (dropUnsettled) reply("Only those are accepted: if another gift, trade or market payment starts before the restart, the restore is not applied and nobody can join until the server is restarted.");
+                ServerLog.Warn($"kmh restore queued by admin: {resolved}" + (dropUnsettled ? $" ({drop}, {atRisk} transfer(s) at risk)" : ""));
             }
             else reply($"Restore not queued: {err}");
         }
@@ -610,8 +618,23 @@ namespace KMHServerAddon.AdminCommands
                 case "standings":
                     reply($"=== Standings === {Features.PlayerStats.PlayerStatsStore.DiagLine()}");
                     break;
+                case "transfers":
+                {
+                    var open = Features.Transfers.KmhRwtTransfers.Unsettled();
+                    reply($"=== Transfers ({open.Count} unsettled) ===");
+                    for (int i = 0; i < open.Count && i < 50; i++)
+                    {
+                        var t = open[i];
+                        reply($"  {t.Id} {t.Kind} {t.State}: {t.From} -> {t.To}, {t.Things} stack(s), {t.Pawns} pawn(s)" +
+                              (t.Silver > 0 ? $", {Util.SilverFmt.Format(t.Silver)}" : "") +
+                              $", open {FormatDuration(TimeSpan.FromTicks(Math.Max(0, DateTime.UtcNow.Ticks - t.Created)))}");
+                    }
+                    if (open.Count > 50) reply($"  ... and {open.Count - 50} more");
+                    if (open.Count > 0) reply("Each settles as its players next load in and play. v1.4.0 does not read this journal: go back to it only with this list empty.");
+                    break;
+                }
                 default:
-                    reply("Usage: kmh inspect <auctions|wants|quests|world|marketplace|sites|guilds|treasury|standings>");
+                    reply("Usage: kmh inspect <auctions|wants|quests|world|marketplace|sites|guilds|treasury|standings|transfers>");
                     break;
             }
         }

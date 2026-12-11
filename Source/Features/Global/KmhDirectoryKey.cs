@@ -65,7 +65,7 @@ namespace KMHServerAddon.Features.Global
                 GlobalCallResult r = await client.GetAsync("/api/v1/directory/key", ct).ConfigureAwait(false);
                 if (!r.Ok || r.Body == null)
                 {
-                    ServerLog.Verbose($"Global: could not fetch the directory key ({r.ErrorCode}); join tickets stay unverified for now.");
+                    ServerLog.Verbose($"Global: could not fetch the directory key ({r.ErrorCode}); join tickets are refused until it is.");
                     return;
                 }
                 Adopt(r.Body, OriginOf(baseUrl));

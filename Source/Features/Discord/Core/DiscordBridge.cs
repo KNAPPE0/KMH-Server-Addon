@@ -1033,8 +1033,8 @@ namespace KMHServerAddon.Features.Discord
                     return;
                 }
 
-                // A DM is already per-bot, so it needs no mention.
-                if (_config.RequireMentionForCommands && !mentionedMe && !message.Channel.IsDirectMessage) return;
+                // A DM is already per-bot, so it needs no mention; nor does a link code this bot issued, which no other bot holds.
+                if (_config.RequireMentionForCommands && !mentionedMe && !message.Channel.IsDirectMessage && !IsOwnLinkCode(text, prefix)) return;
 
                 // DMs stay open so a player can always link.
                 if (!message.Channel.IsDirectMessage
@@ -1073,6 +1073,13 @@ namespace KMHServerAddon.Features.Discord
 
         internal static bool QueueForTest(Func<Task> run) => QueueCommand(run);
         internal static Task HandleMessageForTest(KmhDiscordMessage message) => HandleMessageAsync(message);
+
+        // Parsed as the command itself is, so only "!kmh-link <code>" with a code still waiting here qualifies.
+        internal static bool IsOwnLinkCode(string text, string prefix)
+        {
+            string[] parts = text.Substring(prefix.Length).Trim().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            return parts.Length == 2 && string.Equals(parts[0], "kmh-link", StringComparison.OrdinalIgnoreCase) && DiscordLinkFlow.IsOutstanding(parts[1]);
+        }
         internal static int WaitingForTest => Volatile.Read(ref _commandsWaiting);
 
         private static bool QueueCommand(Func<Task> run)

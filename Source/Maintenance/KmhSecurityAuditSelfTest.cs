@@ -71,10 +71,12 @@ namespace KMHServerAddon.Maintenance
             return r;
         }
 
+        // An admitted player: every real login is held for sign-in first, and these checks start after that.
         private static ServerClient Client(string user)
         {
             var c = new ServerClient(null, null, createListener: false);
             c.GetData<UserFile>(new UserFile { Username = user });
+            Features.Enforcement.EnforcementAdmission.AdmitUnheldForTest(c);
             return c;
         }
 
@@ -342,6 +344,37 @@ namespace KMHServerAddon.Maintenance
                     Features.Discord.DiscordBridge.SetConfigForTest(had);
                     Features.Discord.DiscordCoordinatorLink.SetChannelsForTest(hadChannels);
                     Features.Discord.DiscordCoordinatorLink.ClearOutboxForTest();
+                }
+            });
+
+            Check("Discord: where commands need a mention, a link code this server issued is taken in its chat channel without one, and nothing else is", () =>
+            {
+                const string User = "selftest_linkcode";
+                var mention = new Features.Discord.DiscordConfig { Enabled = true };
+                mention.Bot.Token = "fixture-not-a-token";
+                mention.Bot.GuildId = Guild.ToString();
+                mention.Bot.RequireMention = true;
+                mention.Channels.Chat = ChatCh.ToString();
+                mention.KmhChat.Channel = ChatCh.ToString();
+                try
+                {
+                    Features.Discord.DiscordBridge.SetConfigForTest(mention);
+                    Features.Discord.DiscordCoordinatorLink.SetChannelsForTest(new Dictionary<string, ulong>());
+                    string code = Features.Discord.DiscordLinkFlow.IssueCodeFor(User);
+                    int other = Answers(() => Features.Discord.DiscordBridge.HandleMessageForTest(Direct("!kmh-link ZZZZZZ", ChatCh, false, false)).Wait());
+                    int help = Answers(() => Features.Discord.DiscordBridge.HandleMessageForTest(Direct("!kmh-help", ChatCh, false, false)).Wait());
+                    int own = Answers(() => Features.Discord.DiscordBridge.HandleMessageForTest(Direct("!kmh-link " + code, ChatCh, false, false)).Wait());
+                    bool waiting = Features.Discord.DiscordLinkFlow.TryTakeConfirmation(User, out _, out _);
+                    bool leaked = Relayed(code);
+                    return (other == 0 && help == 0 && own == 1 && waiting && !leaked,
+                            $"another server's code={other} help={help} (want 0); own code={own} (want 1), awaiting confirmation={waiting}, relayed as chat={leaked}");
+                }
+                finally
+                {
+                    Features.Discord.DiscordBridge.SetConfigForTest(had);
+                    Features.Discord.DiscordCoordinatorLink.SetChannelsForTest(hadChannels);
+                    Features.Discord.DiscordCoordinatorLink.ClearOutboxForTest();
+                    Features.Discord.DiscordLinkFlow.TryTakeConfirmation(User, out _, out _);
                 }
             });
 
@@ -1283,20 +1316,21 @@ namespace KMHServerAddon.Maintenance
         // Switching Config Enforcement on must not hold every player already online until they reconnect.
         private static void EnforcementSwitchOn(Action<string, Func<(bool, string)>> Check, Func<string, string> Fresh)
         {
-            Check("Enforcement: switching it on does not hold players who were already admitted; new logins are held", () =>
+            Check("Enforcement: switching it on or off never holds a player already admitted; a connection not yet admitted is held either way", () =>
             {
                 var cfg = Features.Enforcement.EnforcementConfig.Current;
                 bool had = cfg.Enabled;
                 var online = Client(Fresh("enf"));
-                var arriving = Client(Fresh("enf"));
+                var arriving = new ServerClient(null, null, createListener: false);
+                arriving.GetData<UserFile>(new UserFile { Username = Fresh("enf") });
                 try
                 {
                     cfg.Enabled = false;
-                    bool ran = Features.Enforcement.EnforcementAdmission.HoldPostLoginForTest(online);
+                    bool offOnline = Features.Enforcement.EnforcementAdmission.IsHeld(online), offArriving = Features.Enforcement.EnforcementAdmission.IsHeld(arriving);
                     cfg.Enabled = true;
-                    bool onlineHeld = Features.Enforcement.EnforcementAdmission.IsHeld(online);
-                    bool arrivingHeld = Features.Enforcement.EnforcementAdmission.IsHeld(arriving);
-                    return (ran && !onlineHeld && arrivingHeld, $"loginRan={ran} alreadyOnlineHeld={onlineHeld} newLoginHeld={arrivingHeld}");
+                    bool onOnline = Features.Enforcement.EnforcementAdmission.IsHeld(online), onArriving = Features.Enforcement.EnforcementAdmission.IsHeld(arriving);
+                    return (!offOnline && !onOnline && offArriving && onArriving,
+                            $"admitted held off/on={offOnline}/{onOnline} not yet admitted held off/on={offArriving}/{onArriving}");
                 }
                 finally { cfg.Enabled = had; }
             });
@@ -1377,7 +1411,7 @@ namespace KMHServerAddon.Maintenance
             }
             SubProtocol.KmhEnvelope Env(object data) => SubProtocol.KmhEnvelope.ParseForTest(data);
 
-            Check("Deposit limit: a new account gets the new-player limit, an established one the daily limit, a simulated one none", () =>
+            Check("Deposit limit: a new account gets the new-player limit, an established one the daily limit, a simulated one no exemption", () =>
             {
                 string fresh = Fresh("dlnew"), old = Fresh("dlold"), sim = Fresh("dlsim");
                 var prev = Pin(1000, 100, 10);
@@ -1390,7 +1424,7 @@ namespace KMHServerAddon.Maintenance
                     long lSim;
                     using (Features.Simulation.SimulatedAccounts.UseForTest(new Features.Simulation.SimulatedAccountsFile { Accounts = new List<string> { sim } }))
                         lSim = KmhEconomyGuard.LimitFor(sim, out _);
-                    bool ok = lNew == 100 && nNew && lOld == 1000 && !nOld && lSim == 0;
+                    bool ok = lNew == 100 && nNew && lOld == 1000 && !nOld && lSim == 100;
                     return (ok, $"new={lNew} ({nNew}) established={lOld} ({nOld}) simulated={lSim}");
                 }
                 finally
@@ -3205,10 +3239,11 @@ namespace KMHServerAddon.Maintenance
                     var unshaken = Client(owner);
                     handle.Invoke(null, new object[] { unshaken, "/kmh guild withdraw 100" });
                     long afterUnshaken = TreasuryStore.GetGuildSilver(guild);
-                    Features.Enforcement.EnforcementConfig.Current.Enabled = true;
-                    handle.Invoke(null, new object[] { client, "/kmh guild withdraw 100" });
+                    // The same account on a connection not yet admitted: still held for sign-in.
+                    var waiting = new ServerClient(null, null, createListener: false);
+                    waiting.GetData<UserFile>(new UserFile { Username = owner });
+                    handle.Invoke(null, new object[] { waiting, "/kmh guild withdraw 100" });
                     long afterHeld = TreasuryStore.GetGuildSilver(guild);
-                    Features.Enforcement.EnforcementConfig.Current.Enabled = false;
 
                     handle.Invoke(null, new object[] { client, "/kmh guild withdraw 100" });
                     long afterNormal = TreasuryStore.GetGuildSilver(guild);

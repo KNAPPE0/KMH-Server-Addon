@@ -12,7 +12,7 @@ ARG CN_CREATED=unknown
 ARG CN_PACKAGE_SHA256
 
 LABEL org.opencontainers.image.title="Colony Nexus Server" \
-      org.opencontainers.image.description="RimWorld Together server with the Colony Nexus server addon. Private by default: no public listing, no telemetry, no Colony Nexus Global registration unless you turn it on." \
+      org.opencontainers.image.description="RimWorld Together server with the Colony Nexus server addon. Private by default: no public listing or telemetry unless you turn them on; registers privately with Colony Nexus Global so players can sign in with Steam." \
       org.opencontainers.image.url="https://github.com/KNAPPE0/KMH-Server-Addon" \
       org.opencontainers.image.source="https://github.com/KNAPPE0/KMH-Server-Addon" \
       org.opencontainers.image.documentation="https://github.com/KNAPPE0/KMH-Server-Addon/blob/Production/DOCKER.md" \
@@ -44,7 +44,7 @@ RUN cd /opt/colony-nexus \
  && grep " \*${pkg}\$" SHA256SUMS | sha256sum -c - \
  && grep -q "^PACKAGE_SHA256='$(sha256sum "${pkg}" | cut -d' ' -f1)'\$" colony-nexus-setup.sh \
  && [ "$(sha256sum "${pkg}" | cut -d' ' -f1)" = "${CN_PACKAGE_SHA256}" ] \
- && unzip -q -o -j "${pkg}" PRIVACY.md SECURITY.md LICENSE THIRD-PARTY-NOTICES.txt -d /usr/share/doc/colony-nexus \
+ && unzip -q -o -j "${pkg}" PRIVACY.md SECURITY.md LICENSE REUSE-MANIFEST.md THIRD-PARTY-NOTICES.txt -d /usr/share/doc/colony-nexus \
  && chmod 0644 /usr/share/doc/colony-nexus/* \
  && printf '%s\n' "${CN_VERSION}+${CN_BUILD}" > /opt/colony-nexus/VERSION
 

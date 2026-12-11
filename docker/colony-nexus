@@ -66,7 +66,7 @@ new_answers() {
     public="$(flag "${KMH_PUBLIC_LISTING:-false}" KMH_PUBLIC_LISTING)"
     telemetry="$(flag "${KMH_RWT_TELEMETRY:-false}" KMH_RWT_TELEMETRY)"
     allmods="$(flag "${KMH_ALLOW_ALL_MODS:-true}" KMH_ALLOW_ALL_MODS)"
-    identity="$(flag "${KMH_GLOBAL_IDENTITY:-false}" KMH_GLOBAL_IDENTITY)"
+    identity="$(flag "${KMH_GLOBAL_IDENTITY:-true}" KMH_GLOBAL_IDENTITY)"
     discord="$(flag "${KMH_DISCORD:-false}" KMH_DISCORD)"
     case "${KMH_RIMWORLD:-1.7}" in 1.6|1.7) ;; *) fail "KMH_RIMWORLD must be 1.6 or 1.7." ;; esac
     jq -n \
@@ -180,10 +180,11 @@ wizard() {
 rollback() {
     [ -x "$DATA/KMHServerAddon" ] || fail "No server is set up in $DATA."
     mkdir -p "$RUN_DIR" && chmod 700 "$RUN_DIR"
-    local data a code
+    local data unsettled a code
     data="$(flag "${KMH_ROLLBACK_DATA:-false}" KMH_ROLLBACK_DATA)"
+    unsettled="$(flag "${KMH_ROLLBACK_UNSETTLED:-false}" KMH_ROLLBACK_UNSETTLED)"
     a="$(mktemp "$RUN_DIR/answers.XXXXXX")"; chmod 600 "$a"
-    printf '{"rollback": {"confirm": true, "data": %s}}\n' "$data" > "$a"
+    printf '{"rollback": {"confirm": true, "data": %s, "unsettled": %s}}\n' "$data" "$unsettled" > "$a"
     cd "$DATA"
     set +e; "$DATA/KMHServerAddon" setup rollback --answers "$a" --yes; code=$?; set -e
     rm -f "$a"

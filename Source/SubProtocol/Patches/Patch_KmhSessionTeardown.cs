@@ -17,6 +17,10 @@ namespace KMHServerAddon.SubProtocol.Patches
                 Features.Global.KmhVerifiedPlayers.Forget(client);
                 Features.LinkedAccounts.DiscordIdentity.Forget(client);
                 Features.Global.Federation.FederationHandler.Forget(client);
+#if RWT_RT
+                Patch_PM_Transfers_Journal.OnSessionEnd(client);
+                KmhRwtMarket.OnSessionEnd(client);
+#endif
             }
             catch (System.Exception ex) { ServerLog.Error("Session teardown threw", ex); }
         }

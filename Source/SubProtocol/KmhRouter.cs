@@ -185,19 +185,26 @@ namespace KMHServerAddon.SubProtocol
         public static void HandleInbound(ServerClient client, KmhEnvelope env, bool overChat)
         {
             if (env == null || string.IsNullOrEmpty(env.Kind)) return;
+#if RWT_RT
+            // Before every gate and meter: a dropped mark would undo a market delivery the next save already holds.
+            if (env.Kind == KmhProtocol.Kind.RwtMarketPlacing) { Patches.KmhRwtMarket.OnPlacing(client, env); return; }
+#endif
 
-            if (Features.Enforcement.EnforcementAdmission.IsHeld(client)
+            // A fragment is judged by the message it completes, or a large control message from a held player never arrives.
+            bool fragment = KmhFragments.IsFragment(env.Kind);
+            if (!fragment && (Features.Enforcement.EnforcementAdmission.IsHeld(client)
+                              || Features.Enforcement.EnforcementAdmission.IsRestricted(client))
                 && !Features.Enforcement.EnforcementAdmission.IsControl(env.Kind)) return;
 
             // Enforced on arrival: a modified client ignoring the advertised policy must not run the economy over chat.
-            if (overChat && !ChatMayCarry(env.Kind))
+            if (!fragment && overChat && !ChatMayCarry(env.Kind))
             {
                 ServerLog.Verbose($"Blocked '{env.Kind}' from {client?.GetData<UserFile>()?.Username ?? "?"} - feature traffic over RWT chat is off on this server.");
                 return;
             }
 
             // Counted as one logical message, or a large legitimate transfer would trip the flood cap.
-            if (KmhFragments.IsFragment(env.Kind))
+            if (fragment)
             {
                 if (client == null) return;
                 // Metered per chunk: each finished transfer costs a full hash and parse before its kind is checked.
@@ -347,7 +354,8 @@ namespace KMHServerAddon.SubProtocol
         internal static bool IsTransportControlKind(string kind)
             => Features.Enforcement.EnforcementAdmission.IsControl(kind)
             || kind == KmhProtocol.Kind.Hello || kind == KmhProtocol.Kind.HelloAck
-            || kind == KmhProtocol.Kind.Ping  || kind == KmhProtocol.Kind.Pong;
+            || kind == KmhProtocol.Kind.Ping  || kind == KmhProtocol.Kind.Pong
+            || kind == KmhProtocol.Kind.RwtMarketPlacing;
 
         internal static bool ChatMayCarry(string kind)
             => IsTransportControlKind(kind) || Features.Transport.TransportConfig.Current.AllowChatTransportFallback;
@@ -727,16 +735,39 @@ namespace KMHServerAddon.SubProtocol
             return c != null && SendTo(c, kind, data);
         }
 
-        public static ServerClient ResolveClient(string username)
+        // On the chat fallback the API outbox stays empty, so paced senders also count what waits in RWT's own queue.
+        internal static long QueuedBytesFor(ServerClient client)
+        {
+            long total = Features.Transport.KmhApiServer.QueuedBytesFor(client);
+            try
+            {
+                object listener = client?.Listener;
+                if (listener == null || !(_packetQueue?.GetValue(listener) is System.Collections.IEnumerable queue)) return total;
+                foreach (object item in queue)
+                {
+                    object pkt = item?.GetType().GetProperty("Value")?.GetValue(item);
+                    total += pkt is PKT_Chat chat ? (chat.Message?.Length ?? 0) : 256;
+                }
+            }
+            catch (Exception) { }
+            return total;
+        }
+        private static readonly System.Reflection.PropertyInfo _packetQueue = HarmonyLib.AccessTools.Property(typeof(Listener), "PacketQueue");
+
+        public static ServerClient ResolveClient(string username) => Newest(Network.ServerClients.Keys, username);
+
+        // A replaced or closing session drops what is queued to it, so deliveries go to the newest live one.
+        internal static ServerClient Newest(IEnumerable<ServerClient> clients, string username)
         {
             if (string.IsNullOrEmpty(username)) return null;
-            foreach (ServerClient c in Network.ServerClients.Keys)
+            ServerClient best = null;
+            foreach (ServerClient c in clients)
             {
-                if (c?.IsVerified != true) continue;
-                if (string.Equals(c.GetData<UserFile>()?.Username, username, System.StringComparison.OrdinalIgnoreCase))
-                    return c;
+                if (c?.IsVerified != true || Patches.Patch_ServerNetwork_SkipUnloggedPeers.Leaving(c)) continue;
+                if (!string.Equals(c.GetData<UserFile>()?.Username, username, System.StringComparison.OrdinalIgnoreCase)) continue;
+                if (best == null || Patches.Patch_ServerNetwork_SkipUnloggedPeers.SessionId(c) > Patches.Patch_ServerNetwork_SkipUnloggedPeers.SessionId(best)) best = c;
             }
-            return null;
+            return best;
         }
     }
 }

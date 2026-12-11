@@ -10,6 +10,10 @@ namespace KMHServerAddon.Maintenance
 {
     internal static class KmhRwtLoginGuardSelfTest
     {
+        private static bool SkipRwtPrint() => false;
+        // RWT moved its file types into RTShared.Files.Default after 26.10.15.1.
+        private static Type RwtFile(string name) => HarmonyLib.AccessTools.TypeByName("RTShared.Files.Default." + name) ?? HarmonyLib.AccessTools.TypeByName("RTShared.Files." + name);
+
         private sealed class SyncPacket { public int ToTile { get; set; } }
 
         public static List<(string, bool, string)> Run()
@@ -318,10 +322,19 @@ namespace KMHServerAddon.Maintenance
                 var gone = new IOException("Unable to read data from the transport connection.", new System.Net.Sockets.SocketException(10054));
                 Exception lost = Patch_Listener_DropDiagnostics.FinalizerForTest(gone, null);
                 List<JoinDiagnostics.Event> seen = JoinDiagnostics.Snapshot(2);
-                bool ok = kept == null && clean == null && ReferenceEquals(dropped, locked) && ReferenceEquals(lost, gone)
+                IOException deep = null;
+                try { using (File.Open(Path.Combine(Path.GetTempPath(), "kmh-selftest-" + Guid.NewGuid().ToString("N"), "absent"), FileMode.Open)) { } }
+                catch (IOException ex) { deep = ex; }
+                string named = JoinDiagnostics.ErrorText(deep);
+                string throughRwt;
+                try { RTShared.Misc.Serializer.SerializeFromFile<object>(Path.Combine(Path.GetTempPath(), "kmh-selftest-" + Guid.NewGuid().ToString("N") + ".json")); throughRwt = "no error"; }
+                catch (Exception ex) { throughRwt = JoinDiagnostics.ErrorText(ex); }
+                bool via = named.Contains(" via ", StringComparison.Ordinal) && named.Contains(nameof(KmhRwtLoginGuardSelfTest), StringComparison.Ordinal)
+                           && throughRwt.Contains("via " + nameof(KmhRwtLoginGuardSelfTest), StringComparison.Ordinal);
+                bool ok = kept == null && clean == null && ReferenceEquals(dropped, locked) && ReferenceEquals(lost, gone) && via
                        && seen.Count == 2 && seen[0].What.StartsWith("kept connected", StringComparison.Ordinal) && seen[0].Detail.Contains("tile taken")
                        && seen[1].What.StartsWith("dropped", StringComparison.Ordinal) && seen[1].Detail.Contains("being used by another process");
-                return (ok, $"map object suppressed={kept == null}, packet error rethrown={ReferenceEquals(dropped, locked)}, socket loss rethrown={ReferenceEquals(lost, gone)}; "
+                return (ok, $"map object suppressed={kept == null}, packet error rethrown={ReferenceEquals(dropped, locked)}, socket loss rethrown={ReferenceEquals(lost, gone)}; a framework error names the caller {via} ({named} | {throughRwt}); "
                           + string.Join(" | ", seen.Select(e => e.What + ": " + e.Detail)));
             });
 #else
@@ -365,6 +378,31 @@ namespace KMHServerAddon.Maintenance
                 }
                 finally
                 {
+                    if (had != null) System.IO.File.WriteAllText(path, had);
+                    else if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
+                    SimulatedAccounts.Reload();
+                }
+            });
+
+            Check("Simulated players: a login that arrives while the list reloads waits for it, so a sim is never held as a person", () =>
+            {
+                string path = SimulatedAccounts.FilePath;
+                string had = System.IO.File.Exists(path) ? System.IO.File.ReadAllText(path) : null;
+                bool second = false, answeredMidLoad = false;
+                try
+                {
+                    System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
+                    System.IO.File.WriteAllText(path, "{\"Accounts\":[\"SimRace1\",\"SimRace2\"]}");
+                    SimulatedAccounts.Reload();
+                    var other = new System.Threading.Thread(() => { try { second = SimulatedAccounts.IsSimulated("SimRace2"); } catch { } });
+                    SimulatedAccounts.BeforeLoadForTest = () => { other.Start(); answeredMidLoad = other.Join(500); };
+                    bool first = SimulatedAccounts.IsSimulated("SimRace1");
+                    bool done = other.Join(10000);
+                    return (first && done && second, $"first={first} second={second} secondFinished={done} answeredMidLoad={answeredMidLoad}");
+                }
+                finally
+                {
+                    SimulatedAccounts.BeforeLoadForTest = null;
                     if (had != null) System.IO.File.WriteAllText(path, had);
                     else if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
                     SimulatedAccounts.Reload();
@@ -663,7 +701,983 @@ namespace KMHServerAddon.Maintenance
                 return (ok, $"RWT {version ?? "?"}: keys by hash {RwtHashKeyMigration.RwtKeysByHash}, renamed at boot {renamed}, boot ok {booted}, RWT hash matches {hashOk}, finds guilds by player hash {expectLinks}, links detected {RwtHashKeyMigration.RwtGuildLinksByHash} and set at boot {linked}");
             });
 #endif
+
+            Check("Saves: a player's upload replaces the save in one step, and no temp file is left behind", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "kmh-selftest-saves-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    string save = Path.Combine(dir, "HA.mpsave");
+                    File.WriteAllBytes(save, new byte[] { 1, 2, 3 });
+                    KmhPlayerSaves.WriteAtomically(save, new byte[] { 9, 8 });
+                    bool replaced = File.ReadAllBytes(save).SequenceEqual(new byte[] { 9, 8 });
+                    bool clean = Directory.GetFiles(dir).Length == 1;
+                    bool live = true;
+                    string detail = "";
+#if RWT_RT
+                    // Boot's PatchAll takes only annotated classes; the runner never boots, so the class is applied here.
+                    var h = new HarmonyLib.Harmony("kmh.selftest.atomic-saves");
+                    string s0 = Master.SavesPath;
+                    try
+                    {
+                        MethodBase receive = Patch_PM_Saves_ReceiveSave.Target();
+                        Type pktType = HarmonyLib.AccessTools.TypeByName("RTNetwork.Packets.PKT_Save");
+                        Type common = HarmonyLib.AccessTools.TypeByName("RTShared.Misc.CommonValues");
+                        object fmt = common == null ? null : (HarmonyLib.AccessTools.Field(common, "DefaultSaveFormat")?.GetValue(null) ?? HarmonyLib.AccessTools.Property(common, "DefaultSaveFormat")?.GetValue(null));
+                        if (receive == null || pktType == null || fmt == null) return (false, $"RWT shapes: receive {receive != null}, packet {pktType != null}, format {fmt != null}");
+                        bool atBoot = HarmonyLib.GeneralExtensions.HasHarmonyAttribute(typeof(Patch_PM_Saves_ReceiveSave));
+                        int before = Patch_PM_Saves_ReceiveSave.Replaced;
+                        h.CreateClassProcessor(typeof(Patch_PM_Saves_ReceiveSave)).Patch();
+                        bool swapped = Patch_PM_Saves_ReceiveSave.Replaced > before;
+                        // RWT's console printer is set up by its own boot, which the runner never does.
+                        MethodInfo print = HarmonyLib.AccessTools.Method(HarmonyLib.AccessTools.TypeByName("RTShared.Misc.Printer"), "Message");
+                        if (print != null) h.Patch(print, prefix: new HarmonyLib.HarmonyMethod(typeof(KmhRwtLoginGuardSelfTest).GetMethod(nameof(SkipRwtPrint), BindingFlags.NonPublic | BindingFlags.Static)));
+                        var c = new ServerClient(null, null, createListener: false);
+                        var user = new UserFile { Username = "selftest_upload" };
+                        HarmonyLib.Traverse.Create(user).Property("Hash").SetValue("HSELFTESTUPLOAD");
+                        c.GetData<UserFile>(user);
+                        object pkt = Activator.CreateInstance(pktType);
+                        HarmonyLib.Traverse.Create(pkt).Property("FileBytes").SetValue(new byte[] { 7, 7, 7 });
+                        Master.SavesPath = dir;
+                        DateTime asked = DateTime.UtcNow;
+                        receive.Invoke(null, new object[] { c, pkt });
+                        string written = Patch_PM_Transfers_Journal.SavePath(c);
+                        bool arrived = written != null && File.Exists(written) && File.ReadAllBytes(written).SequenceEqual(new byte[] { 7, 7, 7 });
+                        bool noTemp = !Directory.GetFiles(dir).Any(f => f.EndsWith(".kmh-upload", StringComparison.Ordinal));
+                        bool noted = KmhPlayerSaves.UploadedSince("selftest_upload", asked);
+                        live = atBoot && swapped && arrived && noTemp && noted;
+                        detail = $"; applied at boot={atBoot}, RWT's write swapped={swapped}, upload landed={arrived} as {Path.GetFileName(written ?? "?")}, no temp left={noTemp}, upload noted for the stop={noted}";
+                    }
+                    catch (TargetInvocationException e) { return (false, $"RWT threw {e.InnerException?.GetType().Name}: {e.InnerException?.Message} at {string.Join(" < ", (e.InnerException?.StackTrace ?? "").Split((char)10).Take(3).Select(l => l.Trim()))}"); }
+                    finally { Master.SavesPath = s0; h.UnpatchAll(h.Id); }
+#endif
+                    return (replaced && clean && live, $"replaced={replaced}, only the save left={clean}" + detail);
+                }
+                finally { Directory.Delete(dir, true); }
+            });
+
+            Check("Shutdown: every logged-in player is asked to save, and the stop waits only until each has uploaded or left", () =>
+            {
+                ServerClient Fake(string name)
+                {
+                    var c = new ServerClient(null, null, createListener: false);
+                    if (name != null) c.GetData<UserFile>(new UserFile { Username = name });
+                    return c;
+                }
+                ServerClient saver = Fake("selftest_save_a"), leaver = Fake("selftest_save_b"), scanner = Fake(null);
+                var asked = new List<ServerClient>();
+                try
+                {
+                    foreach (ServerClient c in new[] { saver, leaver, scanner }) Network.ServerClients.TryAdd(c, -1);
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    var result = KmhPlayerSaves.SaveAllBeforeStop(TimeSpan.FromSeconds(10), c =>
+                    {
+                        lock (asked) asked.Add(c);
+                        if (c == saver) KmhPlayerSaves.NoteUpload("selftest_save_a");
+                        else System.Threading.Tasks.Task.Delay(300).ContinueWith(t => Network.ServerClients.TryRemove(leaver, out _));
+                        return true;
+                    });
+                    double took = sw.Elapsed.TotalSeconds;
+                    bool packet = true;
+#if RWT_RT
+                    object pkt = KmhPlayerSaves.ForceSavePacket();
+                    packet = pkt != null && HarmonyLib.AccessTools.Property(pkt.GetType(), "Mode")?.GetValue(pkt)?.ToString() == "ForceSave";
+#endif
+                    bool ok = asked.Count == 2 && !asked.Contains(scanner) && result.Asked == 2 && result.Saved == 1 && took < 5 && packet;
+                    return (ok, $"asked {asked.Count} (unlogged asked={asked.Contains(scanner)}), saved {result.Saved} of {result.Asked}, waited {took:0.0}s of 10; RWT force-save packet built={packet}");
+                }
+                finally { foreach (ServerClient c in new[] { saver, leaver, scanner }) Network.ServerClients.TryRemove(c, out _); }
+            });
+
+            Check("Large packets: RWT's 16 MiB cap is widened below 64 MiB only for a logged-in player whose client reads large packets, and nothing over 1 MiB is read before login", () =>
+            {
+                const int M = 1024 * 1024;
+                bool matrix = Patch_Network_LargePackets.Allows(20 * M, true, true) && Patch_Network_LargePackets.Allows(64 * M - 1, true, true)
+                           && !Patch_Network_LargePackets.Allows(20 * M, false, true) && !Patch_Network_LargePackets.Allows(20 * M, true, false)
+                           && !Patch_Network_LargePackets.Allows(64 * M, true, true) && !Patch_Network_LargePackets.Allows(16 * M - 1, true, true)
+                           && Patch_Network_LargePackets.RefusedBeforeLogin(M + 1, false) && !Patch_Network_LargePackets.RefusedBeforeLogin(M, false)
+                           && !Patch_Network_LargePackets.RefusedBeforeLogin(8 * M, true);
+                bool live = true;
+                string detail = "";
+#if RWT_RT
+                var h = new HarmonyLib.Harmony("kmh.selftest.large-packets");
+                try
+                {
+                    var c = new ServerClient(null, null, createListener: false);
+                    c.GetData<UserFile>(new UserFile { Username = "selftest_large" });
+                    SubProtocol.KmhHandshakeHandler.StoreClientCaps(c, new[] { SubProtocol.KmhClientCapabilities.LargePackets });
+                    bool atBoot = HarmonyLib.GeneralExtensions.HasHarmonyAttribute(typeof(Patch_Network_LargePackets)) && HarmonyLib.GeneralExtensions.HasHarmonyAttribute(typeof(Patch_Listener_LongWrite));
+                    h.CreateClassProcessor(typeof(Patch_Network_LargePackets)).Patch();
+                    h.CreateClassProcessor(typeof(Patch_Listener_LongWrite)).Patch();
+                    MethodBase check = Patch_Network_LargePackets.Target(), write = Patch_Listener_LongWrite.Target();
+                    object answer = check?.Invoke(null, new object[] { c, BitConverter.GetBytes(20 * M) });
+                    object small = check?.Invoke(null, new object[] { c, BitConverter.GetBytes(M) });
+                    var stranger = new ServerClient(null, null, createListener: false);
+                    object early = check?.Invoke(null, new object[] { stranger, BitConverter.GetBytes(2 * M) });
+                    object earlySmall = check?.Invoke(null, new object[] { stranger, BitConverter.GetBytes(64 * 1024) });
+                    bool keepAlive = write != null && HarmonyLib.Harmony.GetPatchInfo(write)?.Postfixes.Any(p => p.PatchMethod.DeclaringType == typeof(Patch_Listener_LongWrite)) == true;
+                    live = answer is true && small is true && early is false && earlySmall is true && atBoot && keepAlive;
+                    detail = $"; RWT's check lets a 20 MiB save through={answer} and a small packet={small}, before login 2 MiB={early} and 64 KiB={earlySmall}, applied at boot={atBoot}, long writes keep the link alive={keepAlive}";
+                }
+                catch (TargetInvocationException e) { return (false, $"RWT threw {e.InnerException?.GetType().Name}: {e.InnerException?.Message}"); }
+                finally { Patch_Network_LargePackets.ReleaseMine(); h.UnpatchAll(h.Id); }
+#endif
+                return (matrix && live, $"rules hold={matrix}" + detail);
+            });
+
+#if RWT_RT
+            Check("Connections: a link silent for 90 s mid-packet ends, and a lookup by name takes the newest live session, not one being replaced", () =>
+            {
+                var h = new HarmonyLib.Harmony("kmh.selftest.dead-links");
+                ServerClient Fake(string name, int id)
+                {
+                    var c = new ServerClient(null, null, createListener: false);
+                    c.GetData<UserFile>(new UserFile { Username = name });
+                    HarmonyLib.Traverse.Create(c).Property("ID").SetValue(id);
+                    return c;
+                }
+                ServerClient older = Fake("selftest_twice", 5), newer = Fake("selftest_twice", 9);
+                try
+                {
+                    using var tcp = new System.Net.Sockets.TcpClient();
+                    Patch_Listener_DeadLinks.Arm(tcp);
+                    bool timeout = tcp.ReceiveTimeout == Patch_Listener_DeadLinks.DeadLinkMs;
+                    bool keepAlive = (int)tcp.Client.GetSocketOption(System.Net.Sockets.SocketOptionLevel.Socket, System.Net.Sockets.SocketOptionName.KeepAlive) != 0;
+                    bool hooked = Patch_Listener_DeadLinks.Target() != null && HarmonyLib.GeneralExtensions.HasHarmonyAttribute(typeof(Patch_Listener_DeadLinks));
+                    h.CreateClassProcessor(typeof(Patch_ServerNetwork_SkipUnloggedPeers)).Patch();
+                    foreach (ServerClient c in new[] { older, newer }) Network.ServerClients.TryAdd(c, -1);
+                    MethodBase list = Patch_ServerNetwork_SkipUnloggedPeers.Target();
+                    object found = HarmonyLib.AccessTools.Method(list.DeclaringType, "GetConnectedClientFromUsername").Invoke(null, new object[] { "selftest_twice" });
+                    bool newest = ReferenceEquals(found, newer);
+                    return (timeout && keepAlive && hooked && newest, $"receive timeout {tcp.ReceiveTimeout} ms, keepalive {keepAlive}, armed on every RWT connection {hooked}, lookup took the newest session {newest}");
+                }
+                catch (TargetInvocationException e) { return (false, $"RWT threw {e.InnerException?.GetType().Name}: {e.InnerException?.Message}"); }
+                finally
+                {
+                    foreach (ServerClient c in new[] { older, newer }) Network.ServerClients.TryRemove(c, out _);
+                    h.UnpatchAll(h.Id);
+                }
+            });
+
+            Check("Joins: the thread pool keeps a worker ready for every player RWT allows plus headroom, so no join waits for .NET to add one", () =>
+            {
+                int players = KmhThreadPool.ConfiguredPlayers();
+                bool rules = KmhThreadPool.WorkersFor(150) == 214 && KmhThreadPool.WorkersFor(0) == KmhThreadPool.Floor && KmhThreadPool.WorkersFor(5000) == KmhThreadPool.Ceiling;
+                MethodInfo reserve = typeof(KmhThreadPool).GetMethod(nameof(KmhThreadPool.Reserve), BindingFlags.NonPublic | BindingFlags.Static);
+                MethodInfo invoke = typeof(MethodBase).GetMethod(nameof(MethodBase.Invoke), new[] { typeof(object), typeof(object[]) });
+                var boot = HarmonyLib.PatchProcessor.GetOriginalInstructions(typeof(Main_).GetMethod(nameof(Main_.RunAndStartServer)));
+                int r = boot.FindIndex(ci => ci.opcode == System.Reflection.Emit.OpCodes.Call && Equals(ci.operand, reserve));
+                int main = boot.FindIndex(ci => (ci.opcode == System.Reflection.Emit.OpCodes.Callvirt || ci.opcode == System.Reflection.Emit.OpCodes.Call) && Equals(ci.operand, invoke));
+                bool beforeMain = r >= 0 && main > r;
+                System.Threading.ThreadPool.GetMinThreads(out int w0, out int io0);
+                KmhThreadPool.Reserve(players);
+                System.Threading.ThreadPool.GetMinThreads(out int workers, out _);
+                bool ready = workers >= KmhThreadPool.WorkersFor(players);
+                if (workers != w0) System.Threading.ThreadPool.SetMinThreads(w0, io0);
+                return (rules && beforeMain && ready, $"rules hold={rules}; reserved before RWT's Main starts={beforeMain}; {workers} ready workers for up to {players} players (needs {KmhThreadPool.WorkersFor(players)})");
+            });
+
+            Check("Colony Nexus deliveries: a lookup by name skips a closing session and takes the newest live one", () =>
+            {
+                ServerClient Fake(int id, bool closing)
+                {
+                    var c = new ServerClient(null, null, createListener: false);
+                    HarmonyLib.Traverse.Create(c).Property("IsVerified").SetValue(true);
+                    c.GetData<UserFile>(new UserFile { Username = "selftest_deliver" });
+                    HarmonyLib.Traverse.Create(c).Property("ID").SetValue(id);
+                    if (closing)
+                    {
+                        object l = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Listener));
+                        HarmonyLib.Traverse.Create(l).Property("IsDisconnecting").SetValue(true);
+                        HarmonyLib.Traverse.Create(c).Property("Listener").SetValue(l);
+                    }
+                    return c;
+                }
+                ServerClient older = Fake(5, false), newer = Fake(9, false), closing = Fake(12, true);
+                bool closingSeen = Patch_ServerNetwork_SkipUnloggedPeers.Leaving(closing);
+                ServerClient a = SubProtocol.KmhRouter.Newest(new[] { older, newer, closing }, "SELFTEST_deliver");
+                ServerClient b = SubProtocol.KmhRouter.Newest(new[] { closing, newer, older }, "selftest_deliver");
+                bool newest = ReferenceEquals(a, newer) && ReferenceEquals(b, newer);
+                return (closingSeen && newest, $"closing session recognised={closingSeen}, newest live session picked in either order={newest}");
+            });
+
+            Check("Map objects: adding on a tile that already has a record, or removing one that is gone, keeps the player connected and changes nothing", () =>
+
+            {
+                Type mgr = Patch_PM_WorldObject_Steps.Manager;
+                Type fileType = RwtFile("FL_WorldObject");
+                Type pktType = HarmonyLib.AccessTools.TypeByName("RTNetwork.Packets.PKT_WorldObject");
+                Type common = HarmonyLib.AccessTools.TypeByName("RTShared.Misc.CommonValues");
+                PropertyInfo dirProp = HarmonyLib.AccessTools.Property(typeof(Master), "WorldObjectsPath");
+                object fmt = common == null ? null : (HarmonyLib.AccessTools.Field(common, "DefaultSaveFormat")?.GetValue(null) ?? HarmonyLib.AccessTools.Property(common, "DefaultSaveFormat")?.GetValue(null));
+                MethodInfo add = mgr == null ? null : HarmonyLib.AccessTools.Method(mgr, "AddWorldObject");
+                MethodInfo remove = mgr == null ? null : HarmonyLib.AccessTools.Method(mgr, "RemoveWorldObject");
+                if (fileType == null || pktType == null || dirProp == null || fmt == null || add == null || remove == null)
+                    return (false, $"RWT shapes: record {fileType != null}, packet {pktType != null}, folder {dirProp != null}, format {fmt != null}, add {add != null}, remove {remove != null}");
+                var c = new ServerClient(null, null, createListener: false);
+                c.GetData<UserFile>(new UserFile { Username = "selftest_wo" });
+                string dir = Path.Combine(Path.GetTempPath(), "kmh-selftest-wo-" + Guid.NewGuid().ToString("N")), d0 = (string)dirProp.GetValue(null);
+                Directory.CreateDirectory(dir);
+                int kept0 = Patch_ResponseShortcut_NoWorldObjectKick.Kept;
+                var h = new HarmonyLib.Harmony("kmh.selftest.world-objects");
+                try
+                {
+                    bool atBoot = HarmonyLib.GeneralExtensions.HasHarmonyAttribute(typeof(Patch_PM_WorldObject_Steps)) && HarmonyLib.GeneralExtensions.HasHarmonyAttribute(typeof(Patch_ResponseShortcut_NoWorldObjectKick));
+                    if (!atBoot) return (false, "the map-object guards are not annotated, so boot would not apply them");
+                    h.CreateClassProcessor(typeof(Patch_PM_WorldObject_Steps)).Patch();
+                    h.CreateClassProcessor(typeof(Patch_ResponseShortcut_NoWorldObjectKick)).Patch();
+                    dirProp.SetValue(null, dir);
+                    object held = Activator.CreateInstance(fileType), gone = Activator.CreateInstance(fileType);
+                    HarmonyLib.Traverse.Create(held).Property("Tile").SetValue(101);
+                    HarmonyLib.Traverse.Create(gone).Property("Tile").SetValue(102);
+                    string heldPath = Path.Combine(dir, "101" + fmt);
+                    File.WriteAllText(heldPath, "{\"Tile\":101,\"Owner\":\"someone\"}");
+                    object pkt = Activator.CreateInstance(pktType);
+                    HarmonyLib.Traverse.Create(pkt).Property("WorldObject").SetValue(gone);
+                    string thrown = null;
+                    try
+                    {
+                        add.Invoke(null, new object[] { c, null, held });
+                        remove.Invoke(null, new object[] { c, pkt });
+                    }
+                    catch (TargetInvocationException e) { thrown = e.InnerException?.GetType().Name; }
+                    bool untouched = File.ReadAllText(heldPath).Contains("someone") && Directory.GetFiles(dir).Length == 1;
+                    int kept = Patch_ResponseShortcut_NoWorldObjectKick.Kept - kept0;
+                    bool cleared = Patch_PM_WorldObject_Steps.Step == null;
+                    return (thrown == null && untouched && kept == 2 && cleared, $"kicked by {thrown ?? "nothing"}, held record untouched {untouched}, kicks turned into notes {kept} of 2, step cleared after {cleared}");
+                }
+                finally { h.UnpatchAll(h.Id); dirProp.SetValue(null, d0); Directory.Delete(dir, true); }
+            });
+
+            Check("Transfers: the manifest digest is byte for byte the client's, so an acknowledgement names the transfer it answers", () =>
+            {
+                string a = Features.Transfers.KmhRwtTransfers.ManifestHash(new[] { "Silver x120", "MealSimple x10 (Zoë)" }, new[] { "Ada" });
+                string empty = Features.Transfers.KmhRwtTransfers.ManifestHash(new string[0], new string[0]);
+                string moved = Features.Transfers.KmhRwtTransfers.ManifestHash(new[] { "Silver x120" }, new[] { "MealSimple x10 (Zoë)", "Ada" });
+                bool ok = a == "97ff9d98d2d325ccac1a145db486301b" && empty == "59a9c6d7704ce9dd1c521fb0a0d56350" && moved == "3bdd0ad04fe649a0a887c12f58fc3f01";
+                return (ok, $"two things one pawn {a}, empty {empty}, a thing moved to pawns {moved}");
+            });
+
+            Check("Transfers: a relayed gift stays owed until it is placed or returned, a closed record no longer matches, and old closed records go after a week", () =>
+            {
+                var T = typeof(Features.Transfers.KmhRwtTransfers);
+                long now = DateTime.UtcNow.Ticks;
+                Features.Transfers.KmhRwtTransfers.ResetForTest();
+                Features.Transfers.KmhRwtTransfers.NowForTest = () => now;
+                try
+                {
+                    var gift = Features.Transfers.KmhRwtTransfers.Open("gift", "selftest_a", "selftest_b", "h1", 2, 0, new byte[] { 1, 2, 3 }, Features.Transfers.KmhRwtTransfers.Relayed);
+                    bool owed = Features.Transfers.KmhRwtTransfers.IsOwedGift(gift) && Features.Transfers.KmhRwtTransfers.Take(x => x.To == "selftest_b").Count == 1;
+                    var placed = Features.Transfers.KmhRwtTransfers.Move(x => x.Hash == "h1", Features.Transfers.KmhRwtTransfers.Placed, true);
+                    bool closed = placed != null && placed.Payload == null && Features.Transfers.KmhRwtTransfers.Take(x => x.Hash == "h1").Count == 0
+                                  && Features.Transfers.KmhRwtTransfers.Move(x => x.Hash == "h1", Features.Transfers.KmhRwtTransfers.Returned, true) == null;
+                    now += TimeSpan.FromDays(8).Ticks;
+                    Features.Transfers.KmhRwtTransfers.Open("trade", "selftest_a", "selftest_b", "h2", 1, 0, null, Features.Transfers.KmhRwtTransfers.Asked);
+                    bool pruned = Features.Transfers.KmhRwtTransfers.Count(x => x.Hash == "h1") == 0 && Features.Transfers.KmhRwtTransfers.Count(x => x.Hash == "h2") == 1;
+                    return (owed && closed && pruned, $"owed while relayed {owed}, closed once placed {closed}, week-old closed record pruned {pruned}");
+                }
+                finally { Features.Transfers.KmhRwtTransfers.NowForTest = null; Features.Transfers.KmhRwtTransfers.ResetForTest(); }
+            });
+
+            Check("Transfers: `kmh inspect transfers` lists every unsettled record, market ones included, and no settled one", () =>
+            {
+                Features.Transfers.KmhRwtTransfers.ResetForTest();
+                try
+                {
+                    Features.Transfers.KmhRwtTransfers.Open("gift", "selftest_a", "selftest_b", "i1", 2, 1, new byte[] { 1 }, Features.Transfers.KmhRwtTransfers.Relayed);
+                    Features.Transfers.KmhRwtTransfers.Open(Features.Transfers.KmhRwtTransfers.MarketPay, "selftest_c", "selftest_d", "i2", 1, 0, null,
+                                                            Features.Transfers.KmhRwtTransfers.AwaitingSave, silver: 300);
+                    Features.Transfers.KmhRwtTransfers.Open("gift", "selftest_a", "selftest_e", "i3", 1, 0, null, Features.Transfers.KmhRwtTransfers.Placed);
+                    var lines = new List<string>();
+                    AdminCommands.KmhServerCommands.Dispatch(new[] { "inspect", "transfers" }, true, "selftest", lines.Add);
+                    string said = string.Join(" | ", lines);
+                    // Setup reads the same file with the server stopped.
+                    int onDisk = Features.Transfers.KmhRwtTransfers.UnsettledIn(Path.GetDirectoryName(Persistence.KmhDataPaths.Folder));
+                    bool ok = said.Contains("(2 unsettled)") && said.Contains("gift relayed: selftest_a -> selftest_b, 2 stack(s), 1 pawn(s)")
+                              && said.Contains("market-pay awaiting-save: selftest_c -> selftest_d") && !said.Contains("selftest_e") && onDisk == 2;
+                    return (ok, $"{said} | setup reads {onDisk} from the folder");
+                }
+                finally { Features.Transfers.KmhRwtTransfers.ResetForTest(); }
+            });
+
+            Check("Transfers: undoing an update to a version before 1.4.0.1, or to no Colony Nexus, and installing one before 1.4.0.1 over it, stop while the journal holds an unsettled record unless told to; undoing one to 1.4.0.1, or an unfinished update, does not", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "kmh-selftest-rollback-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                try
+                {
+                    string journal = Path.Combine(dir, Persistence.KmhDataPaths.FolderName, "Transfers", "Rwt.json");
+                    Directory.CreateDirectory(Path.GetDirectoryName(journal));
+                    File.WriteAllText(journal, "{\"next\":3,\"transfers\":[{\"id\":\"t:1\",\"kind\":\"gift\",\"state\":\"relayed\"},{\"id\":\"t:2\",\"kind\":\"gift\",\"state\":\"placed\"}]}");
+                    string replaced = Path.Combine(dir, "KMH-Data-Backups", ".setup", "update-selftest-replaced");
+                    Directory.CreateDirectory(replaced);
+                    File.WriteAllText(Path.Combine(replaced, "probe.txt"), "old");
+                    string Undo(string from, bool complete, string answers)
+                    {
+                        var m = new Newtonsoft.Json.Linq.JObject { ["from"] = from, ["to"] = "1.4.0.1+rel-302", ["complete"] = complete,
+                                                                    ["replaced_dir"] = "KMH-Data-Backups/.setup/update-selftest-replaced",
+                                                                    ["data_backup"] = "KMH-Data-Backups/.setup/none.zip" };
+                        File.WriteAllText(Path.Combine(dir, Setup.SetupBackup.MarkerName), m.ToString());
+                        try { using (var io = new Setup.SetupIo(Newtonsoft.Json.Linq.JObject.Parse(answers), true)) return "exit " + Setup.SetupBackup.Rollback(dir, io, new Dictionary<string, string>()); }
+                        catch (Setup.SetupAbort a) { return "stopped: " + a.Message; }
+                    }
+                    string held = Undo("1.4.0+rel-293", true, "{\"rollback\":{\"confirm\":true}}");
+                    string told = Undo("1.4.0+rel-293", true, "{\"rollback\":{\"confirm\":false,\"unsettled\":true}}");
+                    string same = Undo("1.4.0.1+rel-302", true, "{\"rollback\":{\"confirm\":false}}");
+                    string unfinished = Undo("1.4.0+rel-293", false, "{\"rollback\":{\"confirm\":false}}");
+                    string bare = Undo("none", true, "{\"rollback\":{\"confirm\":true}}");
+                    string Install(string version, string answers)
+                    {
+                        try { using (var io = new Setup.SetupIo(Newtonsoft.Json.Linq.JObject.Parse(answers), true)) Setup.SetupBackup.StopIfUnsettled(dir, io, version, "update", "install it"); return "went on"; }
+                        catch (Setup.SetupAbort a) { return "stopped: " + a.Message; }
+                    }
+                    string older = Install("1.4.0+rel-293", "{}"), olderTold = Install("1.4.0+rel-293", "{\"update\":{\"unsettled\":true}}"), newer = Install("1.4.0.1+rel-303", "{}");
+                    bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.Setup.SetupBackup", "Update").Contains("StopIfUnsettled");
+                    bool ok = Features.Transfers.KmhRwtTransfers.UnsettledIn(dir) == 1 && held.StartsWith("stopped: Transfers are still unsettled", StringComparison.Ordinal)
+                              && File.Exists(Path.Combine(replaced, "probe.txt")) && told == "exit 0" && same == "exit 0" && unfinished == "exit 0"
+                              && bare.StartsWith("stopped: Transfers are still unsettled", StringComparison.Ordinal)
+                              && older.StartsWith("stopped: Transfers are still unsettled. To install it anyway", StringComparison.Ordinal)
+                              && olderTold == "went on" && newer == "went on" && wired;
+                    return (ok, $"to 1.4.0: {held}; told to: {told}; to 1.4.0.1: {same}; unfinished: {unfinished}; to none: {bare}; install 1.4.0: {older}; told to: {olderTold}; install 1.4.0.1: {newer}; update wired: {wired}");
+                }
+                finally { try { Directory.Delete(dir, true); } catch (Exception) { } }
+            });
+
+            Check("Transfers: a KMH-Data restore counts what is in flight now and what the backup still owes; it is not queued, nor applied at the next start, unless told drop-unsettled, which accepts only what was in flight when queued, and a start that refuses one admits nobody", () =>
+            {
+                string name = "20000101-000000-selftest-restore-" + Guid.NewGuid().ToString("N").Substring(0, 6);
+                string backup = Path.Combine(Persistence.KmhDataPaths.BackupRoot, name);
+                string journal = Path.Combine(backup, Path.GetRelativePath(Persistence.KmhDataPaths.Folder, Persistence.KmhDataPaths.RwtTransfersFile));
+                string marker = Persistence.KmhDataPaths.RestoreRequestFile;
+                string had = File.Exists(marker) ? File.ReadAllText(marker) : null;
+                KmhReadyState was = KmhReadiness.State;
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(journal));
+                    var none = new HashSet<string>(StringComparer.Ordinal);
+                    int empty = Persistence.KmhDataRestore.TransfersAtRisk(backup, none);
+                    File.WriteAllText(journal, "{\"next\":3,\"transfers\":[{\"id\":\"t:1\",\"kind\":\"gift\",\"state\":\"relayed\"},{\"id\":\"t:2\",\"kind\":\"gift\",\"state\":\"placed\"}]}");
+                    int owedThen = Persistence.KmhDataRestore.TransfersAtRisk(backup, none);
+                    int stillOwed = Persistence.KmhDataRestore.TransfersAtRisk(backup, new HashSet<string>(new[] { "t:1" }, StringComparer.Ordinal));
+                    int bothSides = Persistence.KmhDataRestore.TransfersAtRisk(backup, new HashSet<string>(new[] { "t:9" }, StringComparer.Ordinal));
+                    bool refused = !Persistence.KmhDataRestore.Queue(name, false, out _, out string why, out int risk) && risk >= 1 && why.Contains("drop-unsettled") && !File.Exists(marker);
+                    bool told = Persistence.KmhDataRestore.Queue(name, true, out _, out _, out _)
+                                && Persistence.KmhDataRestore.ReadMarker(marker).Take(2).SequenceEqual(new[] { name, "drop-unsettled" })
+                                && Persistence.KmhDataRestore.AcceptedIn(Persistence.KmhDataRestore.ReadMarker(marker)) is HashSet<string> took && took.Contains("t:1") && !took.Contains("t:2")
+                                && Persistence.KmhDataBackup.IsPinned(name);
+                    File.WriteAllText(marker, name);
+                    Persistence.KmhDataRestore.ApplyPendingRestore();
+                    bool bootRefused = KmhReadiness.State == KmhReadyState.Failed && KmhReadiness.Reason.Contains("was not applied") && !File.Exists(marker);
+                    KmhReadiness.ResetForTest(was);
+                    // Accepted: t:1 and whatever the live journal holds now; t:3 then appears unsettled, as one begun after queuing.
+                    var live = Features.Transfers.KmhRwtTransfers.UnsettledIdsIn(Persistence.KmhDataPaths.RwtTransfersFile) ?? new HashSet<string>();
+                    File.WriteAllText(marker, name + "\ndrop-unsettled\naccepted:" + string.Join(",", live.Append("t:1")));
+                    File.WriteAllText(journal, "{\"next\":4,\"transfers\":[{\"id\":\"t:1\",\"kind\":\"gift\",\"state\":\"relayed\"},{\"id\":\"t:3\",\"kind\":\"gift\",\"state\":\"relayed\"}]}");
+                    Persistence.KmhDataRestore.ApplyPendingRestore();
+                    bool lateRefused = KmhReadiness.State == KmhReadyState.Failed && KmhReadiness.Reason.Contains("1 gift(s), trade(s) or market payment(s) began after it was queued") && !File.Exists(marker);
+                    HashSet<string> S(params string[] ids) => new HashSet<string>(ids, StringComparer.Ordinal);
+                    string R(HashSet<string> risk, bool drop, HashSet<string> acc) => Persistence.KmhDataRestore.Refusal(risk, drop, acc);
+                    bool rules = R(S(), false, null) == null && R(S("a"), false, null) != null && R(null, false, null) != null
+                                 && R(S("a", "b"), true, null) == null && R(S("a"), true, S("a", "b")) == null && R(S("a", "c"), true, S("a")) != null
+                                 && R(null, true, S("*")) == null && R(S("z"), true, S("*")) == null && R(null, true, S("a")) != null;
+                    bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.Persistence.KmhDataRestore", "ApplyPendingRestore").Contains("Refusal");
+                    File.WriteAllText(journal, "{");
+                    int unreadable = Persistence.KmhDataRestore.TransfersAtRisk(backup, none);
+                    bool ok = empty == 0 && owedThen == 1 && stillOwed == 1 && bothSides == 2 && unreadable == -1 && refused && told && bootRefused && lateRefused && rules && wired;
+                    return (ok, $"empty {empty}, owed then {owedThen}, still owed {stillOwed}, both sides {bothSides}, unreadable {unreadable}; queue refused {refused}, told with what it accepted {told}; boot refused {bootRefused}, one begun after queuing refused {lateRefused}, rules {rules}, wired {wired}");
+                }
+                finally
+                {
+                    KmhReadiness.ResetForTest(was);
+                    try { if (had == null) File.Delete(marker); else File.WriteAllText(marker, had); } catch (Exception) { }
+                    try { Directory.Delete(backup, true); } catch (Exception) { }
+                }
+            });
+
+            Check("Transfers: a current client's gift waits for that session's next save; a session that ends or a server that stops before that save delivers nothing, and after it delivers anyway; a receiver gone by the save sends it back", () =>
+            {
+                var J = typeof(Features.Transfers.KmhRwtTransfers);
+                var sent = new List<(string to, int step)>();
+                int ids = 900000 + new Random().Next(1000) * 10;
+                ServerClient Fake(string name)
+                {
+                    var c = new ServerClient(null, null, createListener: false);
+                    c.GetData<UserFile>(new UserFile { Username = name });
+                    HarmonyLib.AccessTools.Property(typeof(ServerClient), "ID").SetValue(c, ids++);
+                    return c;
+                }
+                string an = "selftest_hold_a_" + Guid.NewGuid().ToString("N").Substring(0, 6), bn = "selftest_hold_b_" + Guid.NewGuid().ToString("N").Substring(0, 6);
+                ServerClient a = Fake(an), a2 = Fake(an), b = Fake(bn);
+                string saveAfter = Path.Combine(Path.GetTempPath(), "kmh-selftest-save-" + Guid.NewGuid().ToString("N") + ".json"), saveBefore = saveAfter + ".old";
+                Features.Transfers.KmhRwtTransfers.ResetForTest();
+                try
+                {
+                    typeof(Patch_PM_Transfers_Journal).GetMethod("Prepare", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, null);
+                    SubProtocol.KmhHandshakeHandler.StoreClientCaps(a, new[] { SubProtocol.KmhClientCapabilities.RwtTransfers });
+                    foreach (ServerClient c in new[] { a, b }) Network.ServerClients.TryAdd(c, -1);
+                    Patch_PM_Transfers_Journal.SentForTest = (to, step) => sent.Add((to.GetData<UserFile>()?.Username, step));
+                    byte[] payload = Patch_PM_Transfers_Journal.PacketBytesForTest(Features.Transfers.KmhRwtTransfers.Gift, Features.Transfers.KmhRwtTransfers.Request, new List<string> { "selftest-thing" });
+                    int sa = Patch_ServerNetwork_SkipUnloggedPeers.SessionId(a);
+                    string W = Features.Transfers.KmhRwtTransfers.AwaitingSave;
+                    var r1 = Features.Transfers.KmhRwtTransfers.Open("gift", an, bn, "h1", 1, 0, payload, W, sa);
+                    Patch_PM_Transfers_Journal.OnSenderSaved(a2);
+                    bool otherSession = Features.Transfers.KmhRwtTransfers.Count(x => x.Id == r1.Id && x.State == W) == 1 && sent.Count == 0;
+                    Patch_PM_Transfers_Journal.OnSenderSaved(a);
+                    bool released = Features.Transfers.KmhRwtTransfers.Count(x => x.Id == r1.Id && x.State == Features.Transfers.KmhRwtTransfers.Relayed && x.To == bn) == 1
+                                    && sent.Count == 1 && sent[0] == (bn, Features.Transfers.KmhRwtTransfers.Request);
+                    var r2 = Features.Transfers.KmhRwtTransfers.Open("gift", an, bn, "h2", 1, 0, payload, W, sa);
+                    Patch_PM_Transfers_Journal.OnSessionEnd(a);
+                    bool dropped = Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.Id == r2.Id && x.State == Features.Transfers.KmhRwtTransfers.SenderUnsaved && x.Payload == null) && sent.Count == 1;
+                    File.WriteAllText(saveAfter, "after"); File.WriteAllText(saveBefore, "before");
+                    var r5 = Features.Transfers.KmhRwtTransfers.Open("gift", an, bn, "h5", 1, 0, payload, W, sa, saveAfter);
+                    var r6 = Features.Transfers.KmhRwtTransfers.Open("gift", an, bn, "h6", 1, 0, payload, W, sa, saveBefore);
+                    File.SetLastWriteTimeUtc(saveAfter, DateTime.UtcNow.AddSeconds(5)); File.SetLastWriteTimeUtc(saveBefore, DateTime.UtcNow.AddMinutes(-5));
+                    Patch_PM_Transfers_Journal.OnSessionEnd(a);
+                    bool savedThenLeft = Features.Transfers.KmhRwtTransfers.Count(x => x.Id == r5.Id && x.State == Features.Transfers.KmhRwtTransfers.Relayed && x.To == bn) == 1
+                                         && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == r6.Id && x.State == Features.Transfers.KmhRwtTransfers.SenderUnsaved) == 1
+                                         && sent.Count == 2 && sent[1] == (bn, Features.Transfers.KmhRwtTransfers.Request);
+                    Network.ServerClients.TryRemove(b, out _);
+                    var r3 = Features.Transfers.KmhRwtTransfers.Open("gift", an, bn, "h3", 1, 0, payload, W, sa);
+                    Patch_PM_Transfers_Journal.OnSenderSaved(a);
+                    bool back = Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.Id == r3.Id && x.State == Features.Transfers.KmhRwtTransfers.Relayed && x.To == an && x.ToSender)
+                                && sent.Count == 3 && sent[2] == (an, Features.Transfers.KmhRwtTransfers.Request);
+                    var r4 = Features.Transfers.KmhRwtTransfers.Open("gift", an, bn, "h4", 1, 0, payload, W, 987654);
+                    var r7 = Features.Transfers.KmhRwtTransfers.Open("gift", an, bn, "h7", 1, 0, payload, W, 987654, saveAfter);
+                    var expired = Features.Transfers.KmhRwtTransfers.ExpireHeldForSave();
+                    bool restart = expired == (1, 1) && Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.Id == r4.Id && x.State == Features.Transfers.KmhRwtTransfers.SenderUnsaved)
+                                   && Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.Id == r7.Id && x.State == Features.Transfers.KmhRwtTransfers.Undelivered && x.Payload != null);
+                    string s0 = Master.SavesPath, st0 = Master.SettlementsPath;
+                    string settlements = Path.Combine(Path.GetTempPath(), "kmh-selftest-settlements-" + Guid.NewGuid().ToString("N"));
+                    bool path, relayed;
+                    string mine;
+                    try
+                    {
+                        Master.SavesPath = Path.GetTempPath();
+                        a.GetData<UserFile>().Hash = "selftesthash";
+                        bool byName = Patch_PM_Transfers_Journal.SaveKey == "get_Username";
+                        mine = Path.Combine(Path.GetTempPath(), (byName ? an : "selftesthash") + RwtPackets.Ext);
+                        path = Patch_PM_Transfers_Journal.SavePath(a) == mine && (byName || Patch_PM_Transfers_Journal.SavePath(b) == null);
+                        Network.ServerClients.TryAdd(b, -1);
+                        Directory.CreateDirectory(settlements);
+                        Master.SettlementsPath = settlements;
+                        object home = Activator.CreateInstance(RwtFile("FL_Settlement"));
+                        HarmonyLib.Traverse.Create(home).Property("Tile").SetValue(4242);
+                        HarmonyLib.Traverse.Create(home).Property("Username").SetValue(bn);
+                        File.WriteAllText(Path.Combine(settlements, "4242.json"), Newtonsoft.Json.JsonConvert.SerializeObject(home));
+                        object gift = Patch_PM_Transfers_Journal.Decode(payload);
+                        HarmonyLib.AccessTools.Property(gift.GetType(), "ToTile").SetValue(gift, 4242);
+                        typeof(Patch_PM_Transfers_Journal).GetMethod("Relay", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { a, gift, payload });
+                        relayed = Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.State == W && x.From == an && x.To == bn && x.SenderSave == mine)
+                                  && sent.Last() == (an, Features.Transfers.KmhRwtTransfers.Accept);
+                    }
+                    finally
+                    {
+                        Master.SavesPath = s0; Master.SettlementsPath = st0;
+                        try { Directory.Delete(settlements, true); } catch (Exception) { }
+                    }
+                    bool holds = Patch_PM_Transfers_Journal.HoldsForSave(Features.Transfers.KmhRwtTransfers.Gift, a) && Patch_PM_Transfers_Journal.HoldsForSave(Features.Transfers.KmhRwtTransfers.Pod, a)
+                                 && !Patch_PM_Transfers_Journal.HoldsForSave(Features.Transfers.KmhRwtTransfers.Trade, a) && !Patch_PM_Transfers_Journal.HoldsForSave(Features.Transfers.KmhRwtTransfers.Gift, b);
+                    bool ok = Patch_PM_Transfers_Journal.Applied && holds && path && relayed && otherSession && released && dropped && savedThenLeft && back && restart;
+                    return (ok, $"applied {Patch_PM_Transfers_Journal.Applied}; held only for a gift from a current client {holds}; sender's save file named {path}, recorded by the relay {relayed}; another session's save kept it {otherSession}; own save released it {released}; ended unsaved delivered nothing {dropped}; "
+                              + $"ended after a save written since the hold delivered it {savedThenLeft}; receiver gone sent it back {back}; restart (unsaved, saved) {expired}; sent {string.Join(",", sent.Select(s => s.to?.Substring(0, 14) + ":" + s.step))}");
+                }
+                finally
+                {
+                    Patch_PM_Transfers_Journal.SentForTest = null;
+                    foreach (string f in new[] { saveAfter, saveBefore }) try { File.Delete(f); } catch (Exception) { }
+                    foreach (ServerClient c in new[] { a, a2, b }) Network.ServerClients.TryRemove(c, out _);
+                    Features.Transfers.KmhRwtTransfers.ResetForTest();
+                }
+            });
+
+            Check("Market: a current client's payment or purchase settles at the first save after its mark; a session that ends first owes the payment back and returns the listing unpaid; an offline seller is paid through the ledger, never their file", () =>
+            {
+                Type[] hooks = { typeof(Patch_PM_Market_Payment), typeof(Patch_PM_Market_Buy), typeof(Patch_PM_Market_Payout), typeof(Patch_PM_Login_MarketPayout) };
+                if (!hooks.All(t => HarmonyLib.GeneralExtensions.HasHarmonyAttribute(t))) return (false, "a market hook is not applied at boot");
+                var h = new HarmonyLib.Harmony("kmh.selftest.market");
+                foreach (Type t in hooks) h.CreateClassProcessor(t).Patch();
+                // Harmony runs every owner's transpilers in turn, so a second copy reads the first one's output.
+                var pass = (Func<IEnumerable<HarmonyLib.CodeInstruction>, IEnumerable<HarmonyLib.CodeInstruction>>)Delegate.CreateDelegate(
+                    typeof(Func<IEnumerable<HarmonyLib.CodeInstruction>, IEnumerable<HarmonyLib.CodeInstruction>>), typeof(Patch_PM_Market_Payout).GetMethod("Transpiler", BindingFlags.NonPublic | BindingFlags.Static));
+                _ = pass(pass(HarmonyLib.PatchProcessor.GetOriginalInstructions(Patch_PM_Market_Payout.Target())).ToList()).ToList();
+                bool rerunKeeps = Patch_PM_Market_Payout.Hooked;
+                _ = pass(HarmonyLib.PatchProcessor.GetOriginalInstructions(Patch_PM_Market_Payout.Target())).ToList();
+                foreach (string level in new[] { "Message", "Warning", "Error" })
+                {
+                    MethodInfo print = HarmonyLib.AccessTools.Method(HarmonyLib.AccessTools.TypeByName("RTShared.Misc.Printer"), level);
+                    if (print != null) h.Patch(print, prefix: new HarmonyLib.HarmonyMethod(typeof(KmhRwtLoginGuardSelfTest).GetMethod(nameof(SkipRwtPrint), BindingFlags.NonPublic | BindingFlags.Static)));
+                }
+                if (!KmhRwtMarket.Applied) { h.UnpatchAll(h.Id); return (false, $"market hooks: payment {Patch_PM_Market_Payment.Hooked}, buy {Patch_PM_Market_Buy.Hooked}, offline payout redirected {Patch_PM_Market_Payout.Redirected}, login {Patch_PM_Login_MarketPayout.Hooked}"); }
+                const string W = "awaiting-save";
+                var T = typeof(Features.Transfers.KmhRwtTransfers);
+                int ids = 800000 + new Random().Next(1000) * 10;
+                string tag = Guid.NewGuid().ToString("N").Substring(0, 6);
+                string dir = Path.Combine(Path.GetTempPath(), "kmh-selftest-market-" + tag), users = Path.Combine(dir, "users"), saves = Path.Combine(dir, "saves");
+                ServerClient Fake(string name, string hash, bool marks = true)
+                {
+                    var c = new ServerClient(null, null, createListener: false);
+                    c.GetData<UserFile>(new UserFile { Username = name, Hash = hash });
+                    HarmonyLib.AccessTools.Property(typeof(ServerClient), "ID").SetValue(c, ids++);
+                    if (marks) SubProtocol.KmhHandshakeHandler.StoreClientCaps(c, new[] { SubProtocol.KmhClientCapabilities.RwtMarket });
+                    return c;
+                }
+                SubProtocol.KmhEnvelope Mark(object data) => SubProtocol.KmhEnvelope.TryParse(new SubProtocol.KmhEnvelope(SubProtocol.KmhProtocol.Kind.RwtMarketPlacing, data).Serialize());
+                string pn = "selftest_mkt_p_" + tag, bn = "selftest_mkt_b_" + tag, ph = "hp" + tag, sh = "hs" + tag;
+                ServerClient p = Fake(pn, ph), buyer = Fake(bn, "hb" + tag);
+                Type entryType = Patch_PM_Market_Payout.EntryType, marketType = HarmonyLib.AccessTools.Property(typeof(Master), "MarketFile")?.PropertyType;
+                if (entryType == null || marketType == null) return (false, "RWT's market types were not found");
+                object Entry(string id, int cost)
+                {
+                    object e = Activator.CreateInstance(entryType);
+                    HarmonyLib.Traverse.Create(e).Property("Identifier").SetValue(id);
+                    // RWT before 26.11 names the seller, later ones hash them.
+                    if (HarmonyLib.AccessTools.Property(entryType, "OwnerHash") is PropertyInfo byHash) byHash.SetValue(e, sh);
+                    else HarmonyLib.AccessTools.Property(entryType, "Owner")?.SetValue(e, "selftest_mkt_s_" + tag);
+                    HarmonyLib.Traverse.Create(e).Property("ThingCost").SetValue(cost);
+                    return e;
+                }
+                int Owed(string hash) => Features.Transfers.KmhRwtTransfers.Snapshot().Where(x => x.Kind == "market-owed" && x.Hash == hash && x.State == "owed").Sum(x => x.Silver);
+                string u0 = Master.UsersPath, s0 = Master.SavesPath;
+                object m0 = HarmonyLib.AccessTools.Property(typeof(Master), "MarketFile").GetValue(null);
+                PropertyInfo actions = HarmonyLib.AccessTools.Property(typeof(Master), "ActionConfigs"), marketPath = HarmonyLib.AccessTools.Property(marketType, "SavePath");
+                object mp0 = marketPath?.GetValue(null);
+                object a0 = actions?.GetValue(null);
+                Features.Transfers.KmhRwtTransfers.ResetForTest();
+                try
+                {
+                    // RWT's boot loads its action config; the runner never boots, so RWT's defaults stand in.
+                    if (actions != null && a0 == null)
+                    {
+                        object ac = Activator.CreateInstance(actions.PropertyType);
+                        var marketAction = HarmonyLib.Traverse.Create(ac).Property("MarketAction");
+                        if (marketAction.GetValue() == null) marketAction.SetValue(Activator.CreateInstance(marketAction.GetValueType()));
+                        actions.SetValue(null, ac);
+                    }
+                    Directory.CreateDirectory(users); Directory.CreateDirectory(saves);
+                    Master.UsersPath = users; Master.SavesPath = saves;
+                    File.WriteAllText(Path.Combine(users, sh + ".json"), Newtonsoft.Json.JsonConvert.SerializeObject(new UserFile { Username = "selftest_mkt_s_" + tag, Hash = sh, PendingMarketPayment = 7 }));
+                    object market = Activator.CreateInstance(marketType);
+                    bool perListing = HarmonyLib.AccessTools.Property(entryType, "OwnerHash") != null;
+                    string listings = Path.Combine(dir, "market");
+                    if (perListing) Directory.CreateDirectory(listings);
+                    marketPath?.SetValue(null, listings);
+                    HarmonyLib.AccessTools.Property(marketType, "Entries")?.SetValue(market, Activator.CreateInstance(typeof(List<>).MakeGenericType(entryType)));
+                    HarmonyLib.AccessTools.Property(typeof(Master), "MarketFile").SetValue(null, market);
+
+                    // The live save and disconnect hooks, so the gift journal sees each market record first, as it does live.
+                    MethodInfo savedHook = typeof(Patch_PM_Saves_ReceiveSave).GetMethod("Postfix", BindingFlags.NonPublic | BindingFlags.Static);
+                    MethodInfo endHook = typeof(Patch_KmhSessionTeardown).GetMethod("Postfix", BindingFlags.NonPublic | BindingFlags.Static);
+                    void Saved(ServerClient c) => savedHook.Invoke(null, new object[] { c });
+                    void Ended(ServerClient c) => endHook.Invoke(null, new object[] { c });
+                    typeof(Patch_PM_Transfers_Journal).GetMethod("Prepare", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, null);
+                    bool holds = KmhRwtMarket.Holds(p) && !KmhRwtMarket.Holds(Fake("selftest_mkt_x_" + tag, "hx" + tag, marks: false));
+                    KmhRwtMarket.OpenPayment(p, 500);
+                    // Through the router, from a session that never finished the Colony Nexus handshake: no gate may drop the mark.
+                    SubProtocol.KmhRouter.HandleInbound(p, Mark(new { k = "pay" }), overChat: true);
+                    Saved(p);
+                    bool paySettled = Features.Transfers.KmhRwtTransfers.Count(x => x.Kind == "market-pay" && x.To == pn && x.State == "completed") == 1 && Owed(ph) == 0;
+
+                    KmhRwtMarket.OpenPayment(p, 300);
+                    Saved(p);
+                    Ended(p);
+                    bool payBack = Owed(ph) == 300 && Features.Transfers.KmhRwtTransfers.Count(x => x.Kind == "market-pay" && x.State == "restored" && x.Silver == 300) == 1;
+
+                    KmhRwtMarket.OpenPayment(p, 200);
+                    KmhRwtMarket.OnPlacing(p, Mark(new { k = "pay" }));
+                    string mySave = Patch_PM_Transfers_Journal.SavePath(p);
+                    File.WriteAllText(mySave, "save"); File.SetLastWriteTimeUtc(mySave, DateTime.UtcNow.AddSeconds(5));
+                    Ended(p);
+                    bool savedThenLeft = Owed(ph) == 300 && Features.Transfers.KmhRwtTransfers.Count(x => x.Kind == "market-pay" && x.Silver == 200 && x.State == "completed") == 1;
+
+                    // Through the login hook, which RWT also runs for a login still held for sign-in: that one collects nothing.
+                    ServerClient back = Fake(pn, ph);
+                    MethodInfo atLogin = typeof(Patch_PM_Login_MarketPayout).GetMethod("Postfix", BindingFlags.NonPublic | BindingFlags.Static);
+                    atLogin.Invoke(null, new object[] { back });
+                    bool heldKept = KmhRwtMarket.Pending(back.GetData<UserFile>()) == 0 && Owed(ph) == 300;
+                    Features.Enforcement.EnforcementAdmission.AdmitUnheldForTest(back);
+                    atLogin.Invoke(null, new object[] { back });
+                    bool collected = heldKept && KmhRwtMarket.Pending(back.GetData<UserFile>()) == 300 && Owed(ph) == 0;
+
+                    object mult = HarmonyLib.Traverse.Create(RwtPackets.Action("MarketAction")).Property("PriceMultiplier").GetValue();
+                    int expect = (int)(1000 / (1 + Convert.ToSingle(mult) * 2));
+                    Patch_PM_Market_Payout.Pay(Entry("L1" + tag, 1000));
+                    int fileAfter = KmhRwtMarket.Pending(Newtonsoft.Json.JsonConvert.DeserializeObject<UserFile>(File.ReadAllText(Path.Combine(users, sh + ".json"))));
+                    bool ledger = Owed(sh) == expect && expect > 0 && fileAfter == 7;
+
+                    KmhRwtMarket.Buyer = buyer;
+                    try { Patch_PM_Market_Payout.Pay(Entry("L2" + tag, 1000)); } finally { KmhRwtMarket.Buyer = null; }
+                    bool deferred = Owed(sh) == expect && Features.Transfers.KmhRwtTransfers.Count(x => x.Kind == "market-sale" && x.Hash == "L2" + tag && x.State == W) == 1;
+                    KmhRwtMarket.OnPlacing(buyer, Mark(new { k = "buy", id = "L2" + tag }));
+                    Saved(buyer);
+                    bool sold = Owed(sh) == 2 * expect && Features.Transfers.KmhRwtTransfers.Count(x => x.Kind == "market-sale" && x.Hash == "L2" + tag && x.State == "completed") == 1;
+
+                    KmhRwtMarket.Buyer = buyer;
+                    try { Patch_PM_Market_Payout.Pay(Entry("L5" + tag, 1000)); } finally { KmhRwtMarket.Buyer = null; }
+                    Saved(buyer);
+                    bool unmarkedKept = Features.Transfers.KmhRwtTransfers.Count(x => x.Kind == "market-sale" && x.Hash == "L5" + tag && x.State == W) == 1;
+
+                    KmhRwtMarket.Buyer = buyer;
+                    try { Patch_PM_Market_Payout.Pay(Entry("L3" + tag, 1000)); } finally { KmhRwtMarket.Buyer = null; }
+                    Ended(buyer);
+                    var listed = (HarmonyLib.Traverse.Create(market).Property("Entries").GetValue() as System.Collections.IEnumerable)?.Cast<object>()
+                                 .Select(e => HarmonyLib.Traverse.Create(e).Property("Identifier").GetValue() as string).ToList() ?? new List<string>();
+                    bool relisted = listed.Contains("L3" + tag) && listed.Contains("L5" + tag) && Owed(sh) == 2 * expect && (!perListing || File.Exists(Path.Combine(listings, "L3" + tag + ".json")));
+
+                    KmhRwtMarket.Buyer = buyer;
+                    try { Patch_PM_Market_Payout.Pay(Entry("L4" + tag, 1000)); } finally { KmhRwtMarket.Buyer = null; }
+                    marketPath?.SetValue(null, Path.Combine(dir, "missing", "market"));
+                    Ended(buyer);
+                    marketPath?.SetValue(null, listings);
+                    bool inMemory = Patch_PM_Market_Lock.Entries().Any(e => HarmonyLib.Traverse.Create(e).Property("Identifier").GetValue() as string == "L4" + tag);
+                    bool keptOpen = !inMemory && Features.Transfers.KmhRwtTransfers.Count(x => x.Kind == "market-sale" && x.Hash == "L4" + tag && x.State == W) == 1;
+                    var namePass = (Func<IEnumerable<HarmonyLib.CodeInstruction>, IEnumerable<HarmonyLib.CodeInstruction>>)Delegate.CreateDelegate(
+                        typeof(Func<IEnumerable<HarmonyLib.CodeInstruction>, IEnumerable<HarmonyLib.CodeInstruction>>), typeof(Patch_PM_Market_UniqueId).GetMethod("Transpiler", BindingFlags.NonPublic | BindingFlags.Static));
+                    MethodInfo unique = typeof(Patch_PM_Market_UniqueId).GetMethod(nameof(Patch_PM_Market_UniqueId.UniqueId), BindingFlags.NonPublic | BindingFlags.Static);
+                    var onAdd = namePass(namePass(HarmonyLib.PatchProcessor.GetOriginalInstructions(Patch_PM_Market_UniqueId.Target())).ToList()).ToList();
+                    bool named = Patch_PM_Market_UniqueId.Hooked && onAdd.Count(ci => ci.operand as MethodInfo == unique) == 1;
+                    string stamp = "1700000000000", taken = Patch_PM_Market_UniqueId.Hash(stamp, true);
+                    var entries = HarmonyLib.Traverse.Create(market).Property("Entries").GetValue() as System.Collections.IList;
+                    object twin = Entry(taken, 100);
+                    entries.Add(twin);
+                    string next = Patch_PM_Market_UniqueId.UniqueId(stamp, true);
+                    entries.Remove(twin);
+                    bool distinct = named && !string.IsNullOrEmpty(next) && next != taken && Patch_PM_Market_UniqueId.UniqueId(stamp, true) == taken;
+                    bool ok = Patch_PM_Market_Payout.Hooked && rerunKeeps && holds && paySettled && payBack && savedThenLeft && collected && ledger && deferred && sold && unmarkedKept && relisted && keptOpen && distinct;
+                    return (ok, $"offline payout redirected={Patch_PM_Market_Payout.Hooked}, still after a second pass={rerunKeeps}; held only for a client that marks={holds}; payment settled by the save after its mark={paySettled}; owed back when the session ended first={payBack}; settled by a save written before the end={savedThenLeft}; "
+                              + $"kept owed while the login was held={heldKept}, paid out once admitted={collected};offline seller owed {Owed(sh)} via the ledger, file left at {fileAfter}={ledger}; "
+                              + $"sale held for the buyer's save={deferred}, then paid={sold}; an unmarked sale outlives the buyer's save={unmarkedKept}; listings back unpaid when the buyer left={relisted}; a listing RWT could not save stays owed to the market={keptOpen}; a listing made in a taken millisecond gets its own name={distinct} (RWT's naming replaced={named})");
+                }
+                finally
+                {
+                    KmhRwtMarket.Buyer = null;
+                    h.UnpatchAll(h.Id);
+                    if (actions != null && a0 == null) actions.SetValue(null, null);
+                    marketPath?.SetValue(null, mp0);
+                    Master.UsersPath = u0; Master.SavesPath = s0;
+                    HarmonyLib.AccessTools.Property(typeof(Master), "MarketFile").SetValue(null, m0);
+                    Features.Transfers.KmhRwtTransfers.ResetForTest();
+                    try { Directory.Delete(dir, true); } catch (Exception) { }
+                }
+            });
+
+            Check("Large packets: a negative length is refused before RWT allocates, and large reads share one budget that a finished read gives back", () =>
+            {
+                const int M = 1024 * 1024;
+                var h = new HarmonyLib.Harmony("kmh.selftest.packet-budget");
+                try
+                {
+                    h.CreateClassProcessor(typeof(Patch_Network_LargePackets)).Patch();
+                    h.CreateClassProcessor(typeof(Patch_Listener_ReadBudget)).Patch();
+                    var c = new ServerClient(null, null, createListener: false);
+                    c.GetData<UserFile>(new UserFile { Username = "selftest_budget" });
+                    SubProtocol.KmhHandshakeHandler.StoreClientCaps(c, new[] { SubProtocol.KmhClientCapabilities.LargePackets });
+                    object negative = Patch_Network_LargePackets.Target().Invoke(null, new object[] { c, BitConverter.GetBytes(-5) });
+                    object big = Patch_Network_LargePackets.Target().Invoke(null, new object[] { c, BitConverter.GetBytes(20 * M) });
+                    long taken = Patch_Network_LargePackets.InFlight;
+                    typeof(Patch_Listener_ReadBudget).GetMethod("Finalizer", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, null);
+                    bool given = Patch_Network_LargePackets.InFlight == 0 && Patch_Listener_ReadBudget.Active();
+                    bool first = Patch_Network_LargePackets.TryReserve(60L * M, 50);
+                    bool[] other = new bool[2];
+                    var t = new System.Threading.Thread(() =>
+                    {
+                        other[0] = Patch_Network_LargePackets.TryReserve(80L * M, 50);
+                        other[1] = Patch_Network_LargePackets.TryReserve(60L * M, 50);
+                        Patch_Network_LargePackets.ReleaseMine();
+                    });
+                    t.Start();
+                    t.Join();
+                    long held = Patch_Network_LargePackets.InFlight;
+                    Patch_Network_LargePackets.ReleaseMine();
+                    long after = Patch_Network_LargePackets.InFlight;
+                    bool lone = Patch_Network_LargePackets.TryReserve(Patch_Network_LargePackets.Budget + M, 50);
+                    Patch_Network_LargePackets.ReleaseMine();
+                    bool ok = negative is false && big is true && taken == 20L * M && given && first && !other[0] && other[1] && held == 60L * M && after == 0 && lone && Patch_Network_LargePackets.InFlight == 0;
+                    return (ok, $"negative length passed {negative}; a 20 MiB read took {taken / M} MiB and its end gave it back {given}; 60 MiB {first}, then 80 MiB more waited out {!other[0]}, 60 MiB more fit {other[1]}, held after the other thread finished {held / M} MiB, after release {after}, one read over the budget alone {lone}");
+                }
+                catch (TargetInvocationException e) { return (false, $"threw {e.InnerException?.GetType().Name}: {e.InnerException?.Message}"); }
+                finally { Patch_Network_LargePackets.ReleaseMine(); h.UnpatchAll(h.Id); }
+            });
+
+            Check("Map objects: a record's owner is the player who sent it, and a reset player's quest-site records are moved aside, not deleted, leaving settlements and other players' records", () =>
+            {
+                PropertyInfo dirProp = HarmonyLib.AccessTools.Property(typeof(Master), "WorldObjectsPath");
+                string dir = Path.Combine(Path.GetTempPath(), "kmh-selftest-ghosts-" + Guid.NewGuid().ToString("N")), d0 = (string)dirProp.GetValue(null);
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    dirProp.SetValue(null, dir);
+                    string ext = RwtPackets.Ext;
+                    File.WriteAllText(Path.Combine(dir, "11" + ext), "{\"Type\":1,\"Tile\":11,\"Owner\":\"selftest_gone\"}");
+                    File.WriteAllText(Path.Combine(dir, "12" + ext), "{\"Type\":1,\"Tile\":12,\"Owner\":\"selftest_stays\"}");
+                    File.WriteAllText(Path.Combine(dir, "13" + ext), "{\"Type\":0,\"Tile\":13,\"Owner\":\"selftest_gone\"}");
+                    int listed = KmhRwtGhosts.Sites(dir).Count;
+                    typeof(Patch_PM_Saves_ResetDropsSiteRecords).GetMethod("Postfix", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { "selftest_gone" });
+                    bool moved = !File.Exists(Path.Combine(dir, "11" + ext)) && Directory.GetFiles(Path.Combine(dir, KmhRwtGhosts.RemovedFolder), "11" + ext, SearchOption.AllDirectories).Length == 1;
+                    bool kept = File.Exists(Path.Combine(dir, "12" + ext)) && File.Exists(Path.Combine(dir, "13" + ext));
+                    Type fileType = RwtFile("FL_WorldObject");
+                    object rec = Activator.CreateInstance(fileType);
+                    HarmonyLib.Traverse.Create(rec).Property("Owner").SetValue("selftest_someone_else");
+                    var c = new ServerClient(null, null, createListener: false);
+                    c.GetData<UserFile>(new UserFile { Username = "selftest_sender" });
+                    typeof(Patch_PM_WorldObject_StampOwner).GetMethod("Prefix", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { c, rec });
+                    string owner = HarmonyLib.Traverse.Create(rec).Property("Owner").GetValue() as string;
+                    return (listed == 2 && moved && kept && owner == "selftest_sender", $"quest-site records listed {listed} of 2, reset player's moved aside {moved}, others kept {kept}, owner stamped '{owner}'");
+                }
+                finally { dirProp.SetValue(null, d0); Directory.Delete(dir, true); }
+            });
+
+            Check("Connections: \"X has left\" is not posted while X has a live session again, and is posted otherwise", () =>
+            {
+                var c = new ServerClient(null, null, createListener: false);
+                c.GetData<UserFile>(new UserFile { Username = "selftest_rejoined" });
+                MethodInfo pre = typeof(Patch_PM_Chat_LeftAfterRejoin).GetMethod("Prefix", BindingFlags.NonPublic | BindingFlags.Static);
+                bool Posts(string text) => (bool)pre.Invoke(null, new object[] { new object[] { text } });
+                try
+                {
+                    Network.ServerClients.TryAdd(c, -1);
+                    bool back = !Posts("selftest_rejoined" + Patch_PM_Chat_LeftAfterRejoin.LeftSuffix);
+                    bool gone = Posts("selftest_away" + Patch_PM_Chat_LeftAfterRejoin.LeftSuffix);
+                    bool other = Posts("Server restarts in 5 minutes");
+                    bool parse = Patch_PM_Chat_LeftAfterRejoin.LeftName("A b has left the server!") == "A b" && Patch_PM_Chat_LeftAfterRejoin.LeftName(" has left the server!") == null;
+                    bool hooked = Patch_ServerNetwork_DropFromReplaced.Target() != null && HarmonyLib.GeneralExtensions.HasHarmonyAttribute(typeof(Patch_ServerNetwork_DropFromReplaced));
+                    return (back && gone && other && parse && hooked, $"held back while back {back}, posted when gone {gone}, other notices {other}, name read {parse}, packets from closing sessions dropped on RWT's dispatch {hooked}");
+                }
+                finally { Network.ServerClients.TryRemove(c, out _); }
+            });
+
+            Check("World lists: road, river and map-object edits wait for logins' reads of those lists and logins for them, logins run together and get copies, the rest of a login holds nothing, released even when RWT throws", () =>
+            {
+                List<MethodBase> writes = Patch_RwtWorldLists_Lock.Targets().ToList(), reads = Patch_RwtWorldLists_Read.Targets().ToList();
+                const BindingFlags S = BindingFlags.NonPublic | BindingFlags.Static;
+                Type w = typeof(Patch_RwtWorldLists_Lock), r = typeof(Patch_RwtWorldLists_Read);
+                MethodInfo wPre = w.GetMethod("Prefix", S), wFin = w.GetMethod("Finalizer", S);
+                MethodInfo rPre = r.GetMethod("Prefix", S), rPost = r.GetMethod("Postfix", S), rFin = r.GetMethod("Finalizer", S);
+                var gate = Patch_RwtWorldLists_Lock.Gate;
+                bool Other(Func<bool> enter, Action exit) => System.Threading.Tasks.Task.Run(() => { if (!enter()) return false; exit(); return true; }).Result;
+                bool names = writes.Count == 3 && writes.All(m => m.Name == "Receive")
+                             && reads.Select(m => m.Name).OrderBy(n => n).SequenceEqual(new[] { "GetAllRivers", "GetAllRoads", "GetAllWorldObjects" });
+                if (!names) return (false, $"writes {string.Join(", ", writes.Select(m => m.DeclaringType?.Name + "." + m.Name))}; reads {string.Join(", ", reads.Select(m => m.DeclaringType?.Name + "." + m.Name))}");
+                var h = new HarmonyLib.Harmony("kmh.selftest.world-lists");
+                MethodBase send = HarmonyLib.AccessTools.Method(HarmonyLib.AccessTools.TypeByName("RTServer.Managers.GlobalDataManager"), "SendServerGlobalData");
+                bool Has(MethodBase m, Func<HarmonyLib.Patches, IEnumerable<HarmonyLib.Patch>> kind, Type by)
+                    => HarmonyLib.Harmony.GetPatchInfo(m) is HarmonyLib.Patches pi && kind(pi).Any(p => p.owner == h.Id && p.PatchMethod.DeclaringType == by);
+                bool hooked, sendFree;
+                try
+                {
+                    // Bound as at boot, so a renamed RWT method or a patch Harmony cannot apply fails here.
+                    bool atBoot = HarmonyLib.GeneralExtensions.HasHarmonyAttribute(r) && HarmonyLib.GeneralExtensions.HasHarmonyAttribute(w);
+                    h.CreateClassProcessor(r).Patch();
+                    h.CreateClassProcessor(w).Patch();
+                    hooked = atBoot && reads.All(m => Has(m, pi => pi.Prefixes, r) && Has(m, pi => pi.Postfixes, r) && Has(m, pi => pi.Finalizers, r))
+                             && writes.All(m => Has(m, pi => pi.Prefixes, w) && Has(m, pi => pi.Finalizers, w));
+                    sendFree = send != null && !Has(send, pi => pi.Prefixes, r) && !Has(send, pi => pi.Prefixes, w);
+                }
+                catch (Exception e) { return (false, $"Harmony could not apply the world-list patches: {e.GetType().Name}: {e.Message}"); }
+                finally { h.UnpatchAll(h.Id); }
+                try
+                {
+                    object[] login = { false };
+                    rPre.Invoke(null, login);
+                    bool reading = gate.IsReadLockHeld;
+                    bool secondLogin = Other(() => gate.TryEnterReadLock(0), gate.ExitReadLock);
+                    bool editIn = Other(() => gate.TryEnterWriteLock(0), gate.ExitWriteLock);
+                    var live = new List<int> { 1, 2 };
+                    object[] got = { login[0], live };
+                    rPost.Invoke(null, got);
+                    live.Add(3);
+                    bool copied = got[1] is List<int> c && !ReferenceEquals(c, live) && c.Count == 2;
+                    object passed = rFin.Invoke(null, new object[] { login[0], new InvalidOperationException("selftest") });
+                    bool released = !gate.IsReadLockHeld;
+                    object[] edit = { false };
+                    wPre.Invoke(null, edit);
+                    bool writing = gate.IsWriteLockHeld;
+                    bool loginIn = Other(() => gate.TryEnterReadLock(0), gate.ExitReadLock);
+                    wFin.Invoke(null, new object[] { edit[0], null });
+                    bool editReleased = !gate.IsWriteLockHeld;
+                    bool ok = hooked && sendFree && reading && secondLogin && !editIn && copied && released && passed is InvalidOperationException
+                              && writing && !loginIn && editReleased;
+                    return (ok, $"hooked {hooked}, login send itself unlocked {sendFree}; login reads {reading}, a second login in at once {secondLogin}, an edit in during a login {editIn}, list copied {copied}, released after a throw {released}, throw passed on {passed is InvalidOperationException}; edit exclusive {writing}, a login in during an edit {loginIn}, released {editReleased}");
+                }
+                // A broken release fails this check only; left held, it would hang every later one on the lock.
+                finally { while (gate.IsReadLockHeld) gate.ExitReadLock(); while (gate.IsWriteLockHeld) gate.ExitWriteLock(); }
+            });
+
+            Check("RWT files: a rewrite replaces the file in one step and leaves no temporary copy, writing that copy beside the real Assets folder or, if that cannot be written, beside the file", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "kmh-selftest-atomic-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                string assets0 = Master.AssetsPath;
+                KmhRwtFiles.ResetForTest();
+                try
+                {
+                    string f = Path.Combine(dir, "a.json");
+                    File.WriteAllText(f, "old");
+                    KmhRwtFiles.WriteText(f, "new");
+                    string tmp = Path.Combine(dir, ".kmh-tmp");
+                    bool plain = File.ReadAllText(f) == "new" && (!Directory.Exists(tmp) || Directory.GetFiles(tmp).Length == 0);
+
+                    string data = Path.Combine(dir, "srv"), app = Path.Combine(dir, "app");
+                    Directory.CreateDirectory(Path.Combine(data, "Assets", "Users"));
+                    Directory.CreateDirectory(app);
+                    string linked = Path.Combine(app, "Assets"), how = "symlink";
+                    try { Directory.CreateSymbolicLink(linked, Path.Combine(data, "Assets")); }
+                    catch (Exception) when (OperatingSystem.IsWindows())
+                    {
+                        how = "junction";
+                        using (var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{linked}\" \"{Path.Combine(data, "Assets")}\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true }))
+                            p.WaitForExit(10000);
+                    }
+                    bool linkMade = Directory.Exists(Path.Combine(linked, "Users"));
+                    Master.AssetsPath = linkMade ? linked : Path.Combine(data, "Assets");
+                    string u = Path.Combine(Master.AssetsPath, "Users", "u.json");
+                    File.WriteAllText(u, "old");
+                    KmhRwtFiles.WriteText(u, "new");
+                    string beside = Path.Combine(data, ".kmh-tmp");
+                    bool usedBeside = Directory.Exists(beside) && Directory.GetFiles(beside).Length == 0 && !Directory.Exists(Path.Combine(app, ".kmh-tmp"));
+                    bool real = usedBeside && File.ReadAllText(u) == "new" && KmhRwtFiles.TempDir(Path.GetDirectoryName(u)) == beside;
+
+                    string data2 = Path.Combine(dir, "ro");
+                    Directory.CreateDirectory(Path.Combine(data2, "Assets", "Users"));
+                    File.WriteAllText(Path.Combine(data2, ".kmh-tmp"), "a file where the folder would go");
+                    Master.AssetsPath = Path.Combine(data2, "Assets");
+                    string u2 = Path.Combine(data2, "Assets", "Users", "u.json");
+                    File.WriteAllText(u2, "old");
+                    string fallback;
+                    try { KmhRwtFiles.WriteText(u2, "new"); fallback = Directory.Exists(Path.Combine(data2, "Assets", "Users", ".kmh-tmp")) ? File.ReadAllText(u2) : "wrong folder"; }
+                    catch (Exception ex) { fallback = ex.GetType().Name; }
+
+                    bool ok = plain && real && fallback == "new";
+                    return (ok, $"plain rewrite {plain}; under Assets ({(linkMade ? how : "no link could be made")}) copy beside the real Assets {real}; that folder not writable: {fallback}");
+                }
+                finally
+                {
+                    Master.AssetsPath = assets0;
+                    KmhRwtFiles.ResetForTest();
+                    try { string j = Path.Combine(dir, "app", "Assets"); if (Directory.Exists(j)) Directory.Delete(j); } catch (Exception) { }
+                    Directory.Delete(dir, true);
+                }
+            });
+
+            Check("Connections: a handshake that arrives before RWT has set the connection's listener waits for it instead of dropping the login, and one that finds it set does not wait", () =>
+            {
+                MethodBase target = Patch_PM_Handshake_WaitForListener.Target();
+                bool atBoot = HarmonyLib.GeneralExtensions.HasHarmonyAttribute(typeof(Patch_PM_Handshake_WaitForListener));
+                PropertyInfo prop = typeof(ServerClient).GetProperty("Listener", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                object listener = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(prop.PropertyType);
+                var early = new ServerClient(null, null, createListener: false);
+                int w0 = Patch_PM_Handshake_WaitForListener.Waited;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var set = System.Threading.Tasks.Task.Run(() => { System.Threading.Thread.Sleep(150); prop.SetValue(early, listener); });
+                Patch_PM_Handshake_WaitForListener.Prefix(new object[] { early, null });
+                long waitedMs = sw.ElapsedMilliseconds;
+                set.Wait();
+                bool waited = early.Listener != null && waitedMs >= 100 && waitedMs < Patch_PM_Handshake_WaitForListener.MaxWaitMs && Patch_PM_Handshake_WaitForListener.Waited == w0 + 1;
+                var ready = new ServerClient(null, null, createListener: false);
+                prop.SetValue(ready, listener);
+                sw.Restart();
+                Patch_PM_Handshake_WaitForListener.Prefix(new object[] { ready, null });
+                bool noWait = sw.ElapsedMilliseconds < 50 && Patch_PM_Handshake_WaitForListener.Waited == w0 + 1;
+                bool ok = target != null && atBoot && waited && noWait;
+                return (ok, $"RWT's handshake check found {target != null}, applied at boot {atBoot}; early handshake waited {waitedMs} ms and went on with the listener {waited}; listener already set, no wait {noWait}");
+            });
+
+            Check("RWT files: a rewrite waits for another thread that has the file open, rather than failing that player's packet", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "kmh-selftest-atomic-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    string Held(string name, Action<string> write)
+                    {
+                        string f = Path.Combine(dir, name);
+                        File.WriteAllText(f, "old");
+                        var reader = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.Read);
+                        var release = System.Threading.Tasks.Task.Run(() => { System.Threading.Thread.Sleep(150); reader.Dispose(); });
+                        string error = null;
+                        try { write(f); } catch (Exception ex) { error = ex.GetType().Name; }
+                        release.Wait();
+                        return error ?? File.ReadAllText(f);
+                    }
+                    string Stuck(string name, Action<string> write)
+                    {
+                        string f = Path.Combine(dir, name);
+                        File.WriteAllText(f, "old");
+                        using (new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.Read))
+                            try { write(f); return "written"; } catch (Exception ex) { return "failed:" + File.ReadAllText(f) + ":" + ex.GetType().Name; }
+                    }
+                    string user = Held("user.json", f => KmhRwtFiles.WriteText(f, "new"));
+                    string save = Held("save.mpk", f => KmhPlayerSaves.WriteAtomically(f, System.Text.Encoding.UTF8.GetBytes("new")));
+                    string userStuck = Stuck("user2.json", f => KmhRwtFiles.WriteText(f, "new"));
+                    string saveStuck = Stuck("save2.mpk", f => KmhPlayerSaves.WriteAtomically(f, System.Text.Encoding.UTF8.GetBytes("new")));
+                    bool leftovers = Directory.GetFiles(dir, "*", SearchOption.AllDirectories).Length != 4;
+                    bool ok = user == "new" && save == "new" && userStuck.StartsWith("failed:old:", StringComparison.Ordinal) && saveStuck.StartsWith("failed:old:", StringComparison.Ordinal) && !leftovers;
+                    return (ok, $"user file '{user}', player save '{save}'; held throughout: user file {userStuck}, player save {saveStuck}; temp files left {leftovers}");
+                }
+                finally { Directory.Delete(dir, true); }
+            });
+
+            Check("RWT files: a read that meets another thread's swap is read again rather than dropping the player, and only RWT methods that change nothing before their last read are retried", () =>
+            {
+                List<MethodInfo> readers = KmhRwtReads.Readers();
+                bool login = new[] { "GetAllUserFiles", "GetUserFileFromName", "SendSaveToClient", "GetAllSettlements", "SendWorld", "LoadOrCreateUserFile" }.All(n => readers.Any(m => m.Name == n));
+                bool noWriters = !readers.Any(m => m.Name == "CreateArchive" || m.Name.StartsWith("Save", StringComparison.Ordinal));
+                bool prepared = new[] { typeof(Patch_RwtReads_SwapRetry), typeof(Patch_RwtReads_SwapRetryVoid) }
+                    .All(p => p.GetMethod("Prepare", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, null) is true);
+                string dir = Path.Combine(Path.GetTempPath(), "kmh-selftest-swap-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                var h = new HarmonyLib.Harmony("kmh.selftest.swap-retry");
+                try
+                {
+                    string f = Path.Combine(dir, "user.json");
+                    File.WriteAllText(f, "ok");
+                    h.Patch(typeof(KmhRwtLoginGuardSelfTest).GetMethod(nameof(ReadForSwapTest), BindingFlags.NonPublic | BindingFlags.Static),
+                            finalizer: new HarmonyLib.HarmonyMethod(typeof(Patch_RwtReads_SwapRetry).GetMethod("Finalizer", BindingFlags.NonPublic | BindingFlags.Static)));
+                    int before = KmhRwtReads.Retried;
+                    var held = new FileStream(f, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    var free = System.Threading.Tasks.Task.Run(() => { System.Threading.Thread.Sleep(120); held.Dispose(); });
+                    string got;
+                    try { got = ReadForSwapTest(f); } catch (Exception ex) { got = ex.GetType().Name; }
+                    free.Wait();
+                    int retried = KmhRwtReads.Retried - before;
+                    before = KmhRwtReads.Retried;
+                    string missing;
+                    try { missing = ReadForSwapTest(Path.Combine(dir, "absent")); } catch (Exception ex) { missing = ex.GetType().Name; }
+                    bool notSwap = missing == nameof(FileNotFoundException) && KmhRwtReads.Retried == before;
+                    string stuck;
+                    using (new FileStream(f, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                        try { stuck = ReadForSwapTest(f); } catch (IOException ex) { stuck = KmhRwtReads.IsSwap(ex) ? "gave up" : ex.GetType().Name; }
+                    MethodBase M(string n) => typeof(KmhRwtLoginGuardSelfTest).GetMethod(n, BindingFlags.NonPublic | BindingFlags.Static);
+                    KmhRwtReads.CodeForTest = typeof(KmhRwtLoginGuardSelfTest).Assembly;
+                    bool judged;
+                    try
+                    {
+                        judged = KmhRwtReads.RereadSafe(M(nameof(ReadForSwapTest))) && KmhRwtReads.RereadSafe(M(nameof(SwapReadThenNote)))
+                                 && !KmhRwtReads.RereadSafe(M(nameof(SwapNoteThenRead))) && !KmhRwtReads.RereadSafe(M(nameof(SwapWriteThenRead)))
+                                 && !KmhRwtReads.RereadSafe(M(nameof(SwapCallWriterThenRead))) && KmhRwtReads.RereadSafe(M(nameof(SwapCallPureThenRead)));
+                    }
+                    finally { KmhRwtReads.CodeForTest = null; }
+                    bool ok = login && noWriters && prepared && judged && got == "ok" && retried > 0 && notSwap && stuck == "gave up";
+                    return (ok, $"{readers.Count} RWT readers, login ones found {login}, none that write {noWriters}, patches ready {prepared}; read-only, read-then-change kept and change-then-read, write, writer call left alone {judged}; "
+                              + $"held 120 ms read '{got}' after {retried} retries; a missing file not retried {notSwap}; held throughout {stuck}; readers {string.Join(" ", readers.Select(m => m.DeclaringType?.Name + "." + m.Name))}");
+                }
+                finally { h.UnpatchAll(h.Id); Directory.Delete(dir, true); }
+            });
+#endif
             return r;
         }
+
+#if RWT_RT
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static string ReadForSwapTest(string path) => File.ReadAllText(path);
+
+        private static int _swapProbe;
+        private static string SwapReadThenNote(string path) { string s = File.ReadAllText(path); _swapProbe++; return s; }
+        private static string SwapNoteThenRead(string path) { _swapProbe++; return File.ReadAllText(path); }
+        private static string SwapWriteThenRead(string path) { File.WriteAllText(path, "x"); return File.ReadAllText(path); }
+        private static void SwapWriter(string path) => File.AppendAllText(path, "x");
+        private static int SwapPure(string path) => path.Length;
+        private static string SwapCallWriterThenRead(string path) { SwapWriter(path); return File.ReadAllText(path); }
+        private static string SwapCallPureThenRead(string path) => SwapPure(path) > 0 ? File.ReadAllText(path) : "";
+#endif
     }
 }

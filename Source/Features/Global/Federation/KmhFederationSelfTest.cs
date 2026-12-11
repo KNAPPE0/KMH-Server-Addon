@@ -373,6 +373,7 @@ namespace KMHServerAddon.Features.Global.Federation
                     Beat();
                     var c = new ServerClient(null, null, createListener: false);
                     c.GetData<UserFile>(new UserFile { Username = b.Owner });
+                    Features.Enforcement.EnforcementAdmission.AdmitUnheldForTest(c);
                     KmhHandshakeHandler.MarkCompatible(c);
                     KmhVerifiedPlayers.Record(c, "officer-global-id", b.Owner);
                     var enforcement = Features.Enforcement.EnforcementConfig.Current;
@@ -667,6 +668,7 @@ namespace KMHServerAddon.Features.Global.Federation
                 var c = new ServerClient(null, null, createListener: false);
                 string user = "kmh-st-router-" + Salt;
                 c.GetData<UserFile>(new UserFile { Username = user });
+                Features.Enforcement.EnforcementAdmission.AdmitUnheldForTest(c);
                 KmhHandshakeHandler.MarkCompatible(c);
                 // The offline runner boots without the handler table; the gate is what is under test, not the boot.
                 if (!KmhRouter.IsRegistered(KmhProtocol.Kind.FederationRequest)) FederationHandler.Register();
@@ -808,7 +810,7 @@ namespace KMHServerAddon.Features.Global.Federation
 
         private static void Backend(List<(string, bool, string)> r)
         {
-            Check(r, "backend identity: allowed only for an un-set-up server with Federation on and no opt-out", () =>
+            Check(r, "backend identity: allowed for an un-set-up server without opt-out, Federation on or off, since players sign in through it", () =>
             {
                 GlobalConfig hadCfg = GlobalConfig.ApplyForTest(new GlobalConfig { Enabled = false, BackendIdentity = true });
                 GlobalSetupState hadState = GlobalSetupState.ApplyForTest(new GlobalSetupState());
@@ -829,7 +831,7 @@ namespace KMHServerAddon.Features.Global.Federation
                     f.GuildFederation = true;
                     GlobalSetupState.Current_.Current = SetupStage.Registered;
                     bool owned = KmhGlobalBackend.Allowed;
-                    bool ok = fresh && !optedOut && !ownerOn && !fedOff && !owned;
+                    bool ok = fresh && !optedOut && !ownerOn && fedOff && !owned;
                     return (ok, $"fresh={fresh} opted-out={optedOut} owner-enabled={ownerOn} federation-off={fedOff} owner-registered={owned}");
                 }
                 finally { f.GuildFederation = hadFed; GlobalConfig.ApplyForTest(hadCfg); GlobalSetupState.ApplyForTest(hadState); }

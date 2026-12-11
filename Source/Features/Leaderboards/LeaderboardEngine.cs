@@ -105,10 +105,13 @@ namespace KMHServerAddon.Features.Leaderboards
         }
 
         // Boards, Colonist Records and the season archive also hide simulated accounts while unranked; player records do not.
+        // A person ranks only once Global has confirmed the account here; the rows are kept, only not shown.
         internal static Func<string, bool> HiddenNow()
         {
             Func<string, bool> banned = BannedNow();
-            return name => banned(name) || Simulation.SimulatedAccounts.ExcludedFromRankings(name);
+            // One row per Global account: its most recently verified name. Unverified and simulated names never rank.
+            Func<string, bool> primary = Global.KmhKnownIdentities.PrimaryNames();
+            return name => banned(name) || Simulation.SimulatedAccounts.IsSimulated(name) || !primary(name);
         }
 
         // The game's record tables follow the boards. The stores keep a banned player's rows; only what is sent drops them.
@@ -142,7 +145,7 @@ namespace KMHServerAddon.Features.Leaderboards
             if (c.Scope == LeaderboardScope.Guild)
             {
                 foreach (Features.Guilds.GuildStore.GuildSummary g in inputs.GuildRows)
-                    if (!(inputs.HideSimulatedGuilds && g.AllSimulated)) raw.Add(new LeaderboardRowDto { Name = g.Name ?? "", Value = c.Key == LeaderboardCatalog.GuildMembers ? g.MemberCount : g.TreasurySilver });
+                    if (g.RankedMembers > 0) raw.Add(new LeaderboardRowDto { Name = g.Name ?? "", Value = c.Key == LeaderboardCatalog.GuildMembers ? g.RankedMembers : g.TreasurySilver });
             }
             else
             {

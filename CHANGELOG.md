@@ -3,6 +3,164 @@
 All notable changes to the KMH: Colony Nexus Server Addon. Versions follow the KMH build number shared with the
 KMH: Colony Nexus client.
 
+## v1.4.0.1
+
+Mandatory Steam sign-in, player counts that show real players, and RimWorld Together synchronization fixes for v1.4.0
+(build rel-307, the same build as the v1.4.0.1 client). The wire protocol stays at v3, but the server now admits only
+players signed in with Steam on the v1.4.0.1 client; an older client is asked to update. **A server that is not
+registered with Colony Nexus Global admits nobody:** read *Steam sign-in* below before you update. Existing configs and
+stores are unchanged; there is one new store (`KMH-Data/Transfers/Rwt.json`). The quest-site, gravship, transfer and
+world-sync fixes need the v1.4.0.1 client as well.
+
+### Steam sign-in
+
+- **Every player must be signed in with Steam.** The server holds each login until the player's sign-in for this server
+  is confirmed through Colony Nexus Global, and refuses it with a message to the player when none arrives. There is no
+  setting to turn this off and no transition period: it applies from the moment the server runs this release.
+  The one exemption is the server owner's own simulated accounts (`KMH-Data/Simulation/accounts.json`, for the
+  population tool): they join that server without Steam, are marked as simulated, and are never counted, ranked or
+  linked to a Colony Nexus account.
+- **A server whose Colony Nexus did not start admits nobody.** On a RimWorld Together build Colony Nexus does not
+  support, or one where it cannot hook RWT's login refusal, the server refuses to start and says why. A start that
+  fails later (an unreadable store, a migration that cannot finish, a restore it would not apply, RWT's account-name
+  check that cannot be hooked) keeps the console for repair and refuses every player at login, with the reason in the
+  log, until the cause is fixed and the server restarted. Before, players could still join and play, with only Colony
+  Nexus's own value moves refused. Simulated accounts are refused at login when RWT cannot be made to treat them as
+  offline, since what is sent to them would be lost.
+- **Registration is needed for anyone to join.** A listed server is already registered. Any other server registers
+  privately, never listed, with `kmh global private` on its console. The setup program, the Windows installer and the
+  Docker image (`KMH_GLOBAL_IDENTITY=true`) now register privately by default; `setup update` and the boot log warn on a
+  server that is not registered, and `kmh help` lists `kmh global private`.
+- **If Global cannot be reached**, players who recently signed in on this server can still join. Those sessions never
+  count as verified players.
+- **Player counts and rankings show real players.** The server reports its live signed-in sessions to Global, signed,
+  and passes on each session's check (game time and played time, never the save). A private server's numbers are never
+  shown. [PRIVACY.md](PRIVACY.md) section 4 lists what is sent; section 8 is for server owners.
+- **One session per Steam account:** signing in on a second connection replaces the first.
+- **A login that had not signed in closed the account's game in play.** RimWorld Together closes an account's other
+  connections at every login, before Colony Nexus holds it for sign-in, so anyone with the account's RimWorld Together
+  password could disconnect its signed-in player, again and again. The other connection now closes only when the new
+  login is admitted; a login that is refused or never signs in closes nothing.
+- **Nothing a game sends acts in the world until it is signed in.** While a login waits for its sign-in, RimWorld
+  Together would still run a settlement, save, transfer or map edit sent under that account, `/kmh` commands ran as it
+  (an admin's included), and its chat went to Discord. The server now drops all of them, keeping only what finishes the
+  login and Colony Nexus's own sign-in messages, and logs it. A server whose RWT build hides where it reads packets
+  refuses to start.
+- **A sign-in must be for this session.** A join ticket without a session binding (from clients before v1.4.0) is
+  refused once the server has given the session its own, so a ticket taken from another game cannot sign in as it.
+- Leaderboard rows need a signed-in player.
+
+### Transfers
+
+- **A gift or trade partner who left stranded the other player's things.** RimWorld Together routes a transfer and
+  keeps nothing, while the sender's things are already gone. The server now keeps a journal of every transfer:
+  - a trade whose receiver leaves goes back to the sender; a counter-offer whose sender leaves goes back to its owner;
+  - a gift that was never confirmed is offered again when the receiver next loads in (v1.4.0.1 clients).
+- **A sender's game that crashed right after a gift gave both players the things.** RimWorld Together removes the
+  things from the sender but only the next save records it. A gift from a v1.4.0.1 client is now delivered once that
+  sender's save arrives (the client saves right away). A sender who leaves first delivers nothing, and their save
+  still has the things. If the session ends or the server stops between that save being written and the gift moving
+  on, the save file's time decides: written after the gift, the gift is delivered (or kept for the receiver's next
+  load).
+- A transfer to a tile with no colony returns the things instead of disconnecting the sender; the trade cooldown
+  applies to new requests only; nothing is sent to a session that is closing.
+- **Market silver and purchases could be lost or doubled by a crash.** RimWorld Together cleared a collected payment
+  and paid the seller of a bought listing before the buyer's game had saved either. For v1.4.0.1 clients both now
+  stand only once a save after the delivery arrives: a player who leaves first is owed the payment again at their next
+  login, and a bought listing goes back on the market with its seller unpaid. A seller who is offline is paid through a
+  ledger at their next login instead of into their file, which a login at that moment overwrote.
+- **Going back to v1.4.0 would drop what the journal still owes.** v1.4.0 does not read it. `kmh inspect transfers`
+  lists every gift, trade and market payment not yet settled, and `setup rollback` (Undo the last update, and
+  `colony-nexus rollback` in Docker) stops while any is, unless told to go ahead and lose them. So does installing an
+  older package with `setup update`, and `kmh restore`, which would put the journal back while colonies stay as they
+  are (`drop-unsettled` accepts that for those in flight when it is queued; one that starts before the restart stops
+  the restore). SETUP.txt, "Updating to 1.4.0.1", has the steps both ways.
+- **Two market listings could share one name.** RimWorld Together names a listing by the millisecond it was added, so
+  two added in the same millisecond got the same name (and on 26.11 the same file): a buyer could get the other
+  seller's item, and a restart kept only one of them. A listing whose name is taken now gets its own.
+
+### Files and logins
+
+- **Players logging in at the same time were dropped on Windows.** Replacing a player's file while another login read
+  it failed in either direction. Writes now retry, and RimWorld Together's own file reads are run again when they meet a
+  file being replaced (only reads that change nothing first).
+- **RimWorld Together rewrote user, colony, site, map-object and market files in place**, so a login or a stop
+  mid-write read a cut-off file. They are now written to a temporary file and swapped in. The temporary files go in a
+  `.kmh-tmp` folder beside `Assets` (where `Assets` really is, so a Linux install whose app folder is read-only works).
+- **Market:** two buyers could take one listing and the seller's payment update was lost; only the owner (or an admin)
+  can remove a listing; the listing limit counts per owner.
+- **A login could be dropped at its first packet.** RimWorld Together starts reading a new connection before it has
+  stored that connection's reader, so under load the handshake found none and the login was dropped (seen once in 150
+  simultaneous logins on Linux). The handshake now waits for it, at most 2 s.
+- **Many players logging in at the same moment queued for seconds.** RimWorld Together keeps one .NET
+  thread-pool worker busy for every connection, and past the pool's ready minimum .NET adds a worker only about once
+  per second, so in a burst each join waited for one. The server now keeps `MaxPlayers` + 64 workers ready (128-2048); nothing
+  about admission or the login itself changes.
+- A login no longer reads the road and river lists while another player edits them. Logins still build their world
+  data side by side, as in 1.4.0, so a burst of players joining a server with many accounts is not served one at a time.
+  An edit waits only while a login lists the map objects and copies the roads and rivers, not for the rest of the
+  login.
+- Packets from a session that RimWorld Together is already closing (a late save from a replaced session) are ignored,
+  and "X has left the server!" is not sent when X is already back.
+- A second reset no longer deletes the first reset's archive (5 kept per player).
+- Large packets: a negative length is refused before anything is allocated, reads of 16-64 MiB share a 128 MiB
+  budget, and a connection that has not logged in may send at most 1 MiB in one packet.
+
+### World objects
+
+- Map-object packets are no longer dropped silently within 250 ms of each other; each player has a budget instead.
+- Only the owner can remove a quest-site record; records carry the sender's name; a reset player's quest-site records
+  are moved aside, not deleted. `kmh ghosts` lists them, and `kmh ghosts purge <player|all> confirm` moves them to
+  `WorldObjects/removed/`.
+- Site workers: steps no longer hit the site cooldown, and only the site's owner can change them.
+- Map uploads are written atomically, and a removed colony's map no longer loads for the next colony on that tile.
+
+### Diagnostics
+
+- A dropped connection names the first RimWorld Together or Colony Nexus method involved, not only the .NET one.
+
+### Colony Nexus messages over the RimWorld Together connection
+
+- Profile and media pushes now wait for what is still queued on that connection, not only on the dedicated port, so
+  a server on the fallback no longer floods a slow link.
+- A large message from a player who is still being checked arrives in pieces again; the whole message is judged
+  instead of each piece.
+- A message addressed by player name goes to their newest live session, not to one that is closing.
+
+### Fixed
+
+- **`!kmh-link` got no answer where the Discord bot needs a mention for commands.** The bot dropped every message in
+  its channels that did not mention it before reading it, so a link code typed as the game shows it was ignored
+  without a reply. `!kmh-link <code>` with a code this server issued that is still waiting is now taken without a
+  mention; every other command still needs one.
+- **A sign-in sent again during a session reset the play the session had shown.** The v1.4.0.1 client now sends a
+  fresh sign-in when its player links Discord in game, so the server can offer that link at once instead of at the
+  next join; the session keeps its played time.
+- **Market sales waiting to collect were paid at a login still held for sign-in.** RimWorld Together's login hook
+  ran even while Colony Nexus held the login, and moved the silver to the account's pending payment before anyone
+  had signed in. The payout now waits until the login is admitted.
+- **PRIVACY.md did not say who sees a Discord link made with a code**: everyone on that server sees the Discord name
+  beside the player's, and the server's Discord bot answers `!kmh-whois` for anyone. Unchanged behaviour, now stated.
+- **A stop or restart lost each online player's play since their last upload.** Before it stops, the server now asks
+  every logged-in player for RimWorld Together's own save and waits up to 20 s for the uploads. The launcher's stop
+  window grew by the same 20 s.
+- **A save upload overwrote the old save in place.** A full disk or a stop mid-write left a cut-off save. Uploads are
+  now written to a temporary file, flushed to disk and swapped in.
+- **Saves over 16 MiB were refused** with a silent disconnect.
+  - Logged-in players on the v1.4.0.1 mod can upload up to 64 MiB.
+  - A save that takes more than a minute to send no longer drops the player. RimWorld Together closed a link that
+    had received nothing for 60 s, and neither side reads while it sends: the server now resets that clock after a
+    long send, and the v1.4.0.1 client after a long upload.
+- **A connection lost mid-packet held a player slot forever**, because there was no timeout and no TCP keepalive.
+  - Keepalive is now on, and a link silent for 90 s inside a packet is closed.
+  - Gifts and payouts go to the player's newest session.
+- **Some stale world-object records disconnected the player.** Adding a map object on a tile that already has one,
+  or removing one the server no longer has, used to kick them. Both come from stale records (dropped packets,
+  restored saves), not cheating. The player now stays connected, and the join diagnostics record it.
+- **Simulated accounts that logged in together could be taken for people.** While one login was reading the
+  simulated-accounts list, other logins at the same moment checked the old list. With sign-in now required, such an
+  account was held and then refused. Logins now wait for the list being read.
+
 ## v1.4.0
 
 A feature, performance and reliability update for v1.3.1 (build rel-293, the same build as the v1.4.0 client). Every v1.3.1 client still connects: the

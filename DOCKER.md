@@ -5,7 +5,7 @@
 The image `ghcr.io/knappe0/kmh-server-addon` runs a RimWorld Together server with the Colony Nexus server addon. It is built from the same verified Linux release package as the zips on the release page.
 
 - **Platform:** Linux hosts with a 64-bit Intel or AMD processor (x86-64), the only ones this image is built and tested for. RimWorld Together also publishes ARM servers, but there is no ARM image yet.
-- **Private by default:** no public listing, no telemetry, and no Colony Nexus Global registration until you turn them on. [PRIVACY.md](PRIVACY.md) says what each one shares.
+- **Private by default:** no public listing and no telemetry until you turn them on. The server registers privately with Colony Nexus Global, never listed, because players sign in with Steam through it. [PRIVACY.md](PRIVACY.md) says what each one shares.
 - **RimWorld Together is not inside the image.** Its licence does not allow that. At first start, setup downloads the official RimWorld Together server from its GitHub release and checks it against a pinned checksum. To start without internet, see "Offline first start".
 
 ## Quick start
@@ -89,12 +89,14 @@ docker compose up -d
 At start the container sees that the image is newer than the server in `/data`. Setup then backs the server up and updates it; the world and your settings are kept.
 
 - To update only when you choose, set `KMH_AUTO_UPDATE=false`.
-- To stay on one exact build, use a tag like `1.4.0-rel293`.
+- From this release on, players must sign in with Steam, and the server checks each join with Colony Nexus Global. A server that never registered admits nobody after the update: run `docker exec colony-nexus colony-nexus console kmh global private` once (privately, never listed), then `kmh global status` to check.
+- To stay on one exact build, use a tag like `1.4.0.1-rel307`.
 
 | Tag | Follows |
 |---|---|
-| `1.4.0-rel293` | One build, never changes |
-| `1.4.0` | Fixes to 1.4.0 |
+| `1.4.0.1-rel307` | One build, never changes |
+| `1.4.0.1` | This version, never changes |
+| `1.4.0` | Fixes to 1.4.0 (now 1.4.0.1) |
 | `1.4` | 1.4.x releases |
 | `latest` | Every stable release |
 
@@ -112,10 +114,11 @@ docker compose up -d
 
 **Undo the last update:**
 
-1. Stop the server: `docker compose stop`.
-2. Put the program files back: `docker compose run --rm colony-nexus rollback`. Add `-e KMH_ROLLBACK_DATA=true` to put the world back as it was before the update too.
-3. Set `KMH_IMAGE_TAG` in `.env` to the tag you ran before.
-4. Start it again: `docker compose up -d`.
+1. Going back from 1.4.0.1 to an older release: first run `docker exec colony-nexus colony-nexus console kmh inspect transfers`. Older releases do not read that journal of gifts, trades and market payments, so roll back only once it lists nothing unsettled. The rollback stops while anything is, unless you add `-e KMH_ROLLBACK_UNSETTLED=true`.
+2. Stop the server: `docker compose stop`.
+3. Put the program files back: `docker compose run --rm colony-nexus rollback`. Add `-e KMH_ROLLBACK_DATA=true` to put the world back as it was before the update too.
+4. Set `KMH_IMAGE_TAG` in `.env` to the tag you ran before.
+5. Start it again: `docker compose up -d`.
 
 **A setup backup:** `docker compose run --rm colony-nexus setup restore` lists the backups and puts one back. The current state is set aside first, never deleted.
 
@@ -194,11 +197,13 @@ Download RimWorld Together's `Server-linux-x64.zip` for your version elsewhere. 
 - The container runs as an ordinary user (10001). It needs no privileged mode, no extra capabilities and no Docker socket. The compose file also drops all capabilities and blocks privilege escalation.
 - Nothing in the image holds a password, key or token. A password or bot token you set reaches the server through the environment or a secret file. Setup's answers file holds it only for the duration of setup, readable only by the container user.
 - [SECURITY.md](SECURITY.md) says how to report a security problem.
-- The image includes the licence, the third-party notices, the privacy policy and this guide in `/usr/share/doc/colony-nexus`.
+- The image includes the licence, the reuse manifest, the third-party notices, the privacy policy and this guide in `/usr/share/doc/colony-nexus`.
 
 ## Licence
 
 Colony Nexus is proprietary, under the [KMH Project Proprietary License](LICENSE). Its Section 8 lets you copy an official image, unmodified, into a container registry or cache that you run privately, and run it from there, to host servers for yourself, your household or your own organisation. You may give it tags of your own.
+
+Section 10 of the licence lets anyone reuse the RimWorld Together fixes listed in `REUSE-MANIFEST.md` in non-commercial projects, with credit to KNAPPE0 & Esa — World Splice Studios. It covers source code from the v1.4.0.1 release only and does not change what you may do with the image.
 
 You may not change the image, offer it to the public or to anyone outside your household or organisation, or use it commercially, unless KNAPPE0 gives you written permission. Third-party software in the image keeps its own licence, listed in `THIRD-PARTY-NOTICES.txt`. RimWorld Together is never part of the image.
 

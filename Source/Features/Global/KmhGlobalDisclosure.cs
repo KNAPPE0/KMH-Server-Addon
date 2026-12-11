@@ -134,15 +134,15 @@ namespace KMHServerAddon.Features.Global
             reply("Colony Nexus Connected Worlds - what this server sends, and when.");
             reply("");
             reply(backend    ? (registered
-                                ? $"  STATUS: private identity {KmhServerIdentity.Id} at {cfg.BaseUrl}, for Guild Federation only. Not listed."
-                                : "  STATUS: Guild Federation is registering a private identity. Not listed.")
+                                ? $"  STATUS: private identity {KmhServerIdentity.Id} at {cfg.BaseUrl}, for sign-in and Guild Federation. Not listed."
+                                : "  STATUS: registering a private identity for sign-in. Not listed.")
                 : !on        ? "  STATUS: off. Nothing is sent to any directory."
                 : !registered ? "  STATUS: enabled but not registered. Nothing is sent until you finish 'kmh global setup'."
                               : $"  STATUS: registered with {cfg.BaseUrl} as {KmhServerIdentity.Id}.");
             reply("");
             if (backend)
             {
-                reply("  The private identity for Guild Federation is turned on, so this server registers with Colony Nexus");
+                reply("  The private identity is turned on, so this server registers with Colony Nexus");
                 reply("  Global although nobody set Global up. Nothing below is sent until it has completed registration, and");
                 reply("  it is never listed: no listing details or mod list - only the heartbeat below and the Guild");
                 reply("  Federation requests at the end. 'kmh global disable' stops all of it.");
@@ -156,6 +156,8 @@ namespace KMHServerAddon.Features.Global
             reply("");
 
             Section(reply, $"Every {cfg?.HeartbeatSeconds ?? 60}s while running (heartbeat)", typeof(HeartbeatBody));
+            reply("    'sessions' are random tags from signed-in players' join tickets; 'saves' are each one's game time and");
+            reply("    played time, read from that player's save. Never the save itself, and never a name.");
             if (!backend)
             {
                 Section(reply, "When your listing details change (metadata)", typeof(MetadataBody));

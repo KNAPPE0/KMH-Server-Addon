@@ -15,11 +15,7 @@ namespace KMHServerAddon.Features.Identity
         internal static bool Install(Harmony harmony)
         {
             MethodInfo exists = ExistsCheck();
-            if (exists == null)
-            {
-                ServerLog.Warn("Accounts: RWT's account check was not found - a look-alike of an existing account name is not refused.");
-                return false;
-            }
+            if (exists == null) return false;
             harmony.Patch(exists, postfix: new HarmonyMethod(typeof(AccountNameGuard), nameof(AfterExistsCheck)));
             return true;
         }

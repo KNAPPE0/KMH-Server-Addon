@@ -456,7 +456,7 @@ namespace KMHServerAddon.Features.Quests
             // Not unwound: the goods are the poster's now, and the quest completes on the next retry, sweep or boot.
             if (!done) return false;
 
-            PlayerStats.PlayerStatsStore.RecordContractCompleted(claimerUsername, kind);
+            if (PlayerStats.PlayerStatsStore.CountsBetween(claimerUsername, poster)) PlayerStats.PlayerStatsStore.RecordContractCompleted(claimerUsername, kind);
             Reputation.ReputationStore.RecordCompleted(claimerUsername);
             posterAffected = poster;
             Extensibility.KmhEventBus.Instance.RaiseQuestSubmitted(new KMH.Sdk.Server.Events.QuestSubmittedEvent { QuestId = questId, ClaimerUsername = claimerUsername, AutoCompleted = true });
@@ -530,7 +530,7 @@ namespace KMHServerAddon.Features.Quests
             try { ok = CompleteDelivery(questId, claimer); }
             finally { lock (_lock) _submitting.Remove(questId); }
             if (!ok) return false;
-            PlayerStats.PlayerStatsStore.RecordContractCompleted(claimer, QuestEntry.KindDeliverItem);
+            if (PlayerStats.PlayerStatsStore.CountsBetween(claimer, poster)) PlayerStats.PlayerStatsStore.RecordContractCompleted(claimer, QuestEntry.KindDeliverItem);
             Reputation.ReputationStore.RecordCompleted(claimer);
             Diagnostics.ServerLog.Warn($"Quests: completed delivery #{questId} for {claimer} - its goods reached {poster} before an interruption.");
             return true;
@@ -877,7 +877,7 @@ namespace KMHServerAddon.Features.Quests
 
             if (!string.IsNullOrEmpty(claimer))
             {
-                PlayerStats.PlayerStatsStore.RecordContractCompleted(claimer, kind);
+                if (PlayerStats.PlayerStatsStore.CountsBetween(claimer, callerUsername)) PlayerStats.PlayerStatsStore.RecordContractCompleted(claimer, kind);
                 Reputation.ReputationStore.RecordCompleted(claimer);
             }
             claimerAffected = claimer;
@@ -990,7 +990,7 @@ namespace KMHServerAddon.Features.Quests
             _owed.Settle(owed);
 
             // As every other completion path: the streak and per-kind boards count it too.
-            PlayerStats.PlayerStatsStore.RecordContractCompleted(claimerUsername, kind);
+            if (PlayerStats.PlayerStatsStore.CountsBetween(claimerUsername, poster)) PlayerStats.PlayerStatsStore.RecordContractCompleted(claimerUsername, kind);
             Reputation.ReputationStore.RecordCompleted(claimerUsername);
             posterAffected = poster;
             Extensibility.KmhEventBus.Instance.RaiseQuestSubmitted(new KMH.Sdk.Server.Events.QuestSubmittedEvent { QuestId = questId, ClaimerUsername = claimerUsername, AutoCompleted = true });
@@ -1118,7 +1118,7 @@ namespace KMHServerAddon.Features.Quests
                 _owed.Settle(owed);
                 if (!string.IsNullOrEmpty(claimer))
                 {
-                    PlayerStats.PlayerStatsStore.RecordContractCompleted(claimer, kind);
+                    if (PlayerStats.PlayerStatsStore.CountsBetween(claimer, posterUsername)) PlayerStats.PlayerStatsStore.RecordContractCompleted(claimer, kind);
                     Reputation.ReputationStore.RecordCompleted(claimer);
                 }
                 Global.Federation.FederationService.RecordQuestCompletion(claimer, posterUsername);

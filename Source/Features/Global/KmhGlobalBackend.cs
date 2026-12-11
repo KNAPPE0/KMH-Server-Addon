@@ -21,8 +21,8 @@ namespace KMHServerAddon.Features.Global
                 if (AllowedForTest.HasValue) return AllowedForTest.Value;
                 GlobalConfig cfg = GlobalConfig.Current;
                 FeaturesConfig f = FeaturesConfig.Current;
-                if (cfg == null || f == null || cfg.Enabled || !cfg.BackendIdentity) return false;
-                if (!f.GuildFederation || !f.Guilds) return false;
+                // Players sign in through Global, so a private identity no longer depends on Guild Federation.
+                if (cfg == null || cfg.Enabled || !cfg.BackendIdentity) return false;
                 return !GlobalSetupState.Current_.IsOwnerRegistered;
             }
         }
@@ -73,7 +73,7 @@ namespace KMHServerAddon.Features.Global
                               + "it registers again after a restart.");
             else
                 ServerLog.Success($"Global: this server has a private Colony Nexus Global identity ({KmhServerIdentity.Id}) "
-                                + "for Guild Federation. It is not listed in the browser.");
+                                + "for sign-in and Guild Federation. It is not listed anywhere.");
             return true;
         }
 
@@ -92,7 +92,7 @@ namespace KMHServerAddon.Features.Global
                       : code == "KMH-SRV-323" ? "Colony Nexus Global is not issuing private identities right now; retried later"
                       : $"{what} ({code})";
             ServerLog.Verbose($"Global: private identity {what} ({(r.Unreachable ? "unreachable" : code)}).");
-            if (Settled) ServerLog.Warn($"Global: no private identity for Guild Federation - {LastError}.");
+            if (Settled) ServerLog.Warn($"Global: no private identity, so players cannot sign in here - {LastError}.");
             return false;
         }
 

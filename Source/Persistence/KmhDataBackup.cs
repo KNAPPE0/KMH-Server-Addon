@@ -193,7 +193,7 @@ namespace KMHServerAddon.Persistence
             try
             {
                 return File.Exists(KmhDataPaths.RestoreRequestFile)
-                    && string.Equals(Path.GetFileName(File.ReadAllText(KmhDataPaths.RestoreRequestFile).Trim()), backupName, StringComparison.OrdinalIgnoreCase);
+                    && string.Equals(Path.GetFileName(KmhDataRestore.ReadMarker(KmhDataPaths.RestoreRequestFile).FirstOrDefault() ?? ""), backupName, StringComparison.OrdinalIgnoreCase);
             }
             catch (Exception) { return false; }
         }

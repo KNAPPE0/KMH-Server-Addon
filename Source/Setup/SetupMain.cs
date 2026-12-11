@@ -101,7 +101,8 @@ namespace KMHServerAddon.Setup
             Console.WriteLine("  --no-start-check     new: skip the first start (configs are then written by your first real start)");
             Console.WriteLine("  --force              go ahead although this server's ports are in use (only if another program holds them)");
             Console.WriteLine("  install              what the download scripts run: a new server in an empty folder, else an update");
-            Console.WriteLine("Guild Federation (contact with Colony Nexus Global) and RimWorld Together's public listing stay off unless you answer yes.");
+            Console.WriteLine("Players sign in with Steam through Colony Nexus Global: setup registers the server there privately, never listed, unless you answer no.");
+            Console.WriteLine("RimWorld Together's public listing and telemetry stay off unless you answer yes.");
             Console.WriteLine($"Setup keeps its {SetupBackup.KeepAutomatic} newest automatic backups, the newest full one and every 'setup backup' in KMH-Data-Backups/.setup (SETUP.txt has the rule).");
         }
 
@@ -378,10 +379,10 @@ namespace KMHServerAddon.Setup
                 modes.Insert(0, (c.Economy, $"keep {c.Economy} (set in KMH-Data/Config/Economy.json)"));
             c.Economy = io.Choice("features.economy", "How should the treasury (silver and items stored outside the colony) work?", modes.ToArray(), c.Economy);
             io.Say();
-            io.Info("Guild Federation lets guilds work across Colony Nexus servers. For it, this server registers a private identity with");
-            io.Info("Colony Nexus Global (global.knappe0.games) at its first start and keeps a heartbeat. The server is not listed anywhere.");
-            io.Info(c.GlobalIdentity ? "It is on for this server now; Enter keeps it on." : "It stays off unless you answer yes.");
-            c.GlobalIdentity = io.YesNo("features.global_identity", "Allow Guild Federation (contacts Colony Nexus Global)?", c.GlobalIdentity);
+            io.Info("Players sign in with Steam through Colony Nexus Global, so nobody can join until this server is registered there.");
+            io.Info("Registering is private: at its first start the server registers with Colony Nexus Global (global.knappe0.games) and");
+            io.Info("keeps a heartbeat, but is never listed ('kmh global setup' lists it later if you want). It also enables Guild Federation.");
+            c.GlobalIdentity = io.YesNo("features.global_identity", "Register this server with Colony Nexus Global (needed for anyone to join)?", true);
 
             io.Say();
             io.Info("Discord is optional: Colony Nexus can post server events and chat to your Discord with a bot you create.");

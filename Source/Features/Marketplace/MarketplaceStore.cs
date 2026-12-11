@@ -901,9 +901,12 @@ namespace KMHServerAddon.Features.Marketplace
                 _lifetimeSilverTraded    += cost;
             }
 
-            PlayerStats.PlayerStatsStore.AddSalesEarned(listing.SellerUsername, sellerNet);
-            PlayerStats.PlayerStatsStore.RecordSale(listing.SellerUsername, qtyToSell, cost);
-            PlayerStats.PlayerStatsStore.RecordPurchase(buyerUsername, qtyToSell, cost);
+            if (PlayerStats.PlayerStatsStore.CountsBetween(listing.SellerUsername, buyerUsername))
+            {
+                PlayerStats.PlayerStatsStore.AddSalesEarned(listing.SellerUsername, sellerNet);
+                PlayerStats.PlayerStatsStore.RecordSale(listing.SellerUsername, qtyToSell, cost);
+                PlayerStats.PlayerStatsStore.RecordPurchase(buyerUsername, qtyToSell, cost);
+            }
             // Not saved here: every leg above wrote itself, and the display-only counters ride this store's next save.
             Extensibility.KmhEventBus.Instance.RaiseMarketplaceBuy(new KMH.Sdk.Server.Events.MarketplaceBuyEvent { ListingId = listingId, BuyerUsername = buyerUsername, SellerUsername = sellerUsername, ItemDefName = listing.ItemDefName, QtyBought = qtyToSell, TotalSilverPaid = cost, Visibility = Guilds.GuildVisibility.Normalize(listing.Visibility) });
             boughtQty  = qtyToSell;

@@ -39,6 +39,7 @@ Another program, often another server, already listens on that port. Stop the ot
 
 - If an update stops part-way, setup puts the previous program files back by itself; the world, players and settings are not touched.
 - **Undo the last update...** puts back the files the last update replaced, and can also put back the world as it was before the update.
+- Undoing 1.4.0.1 stops while a gift, trade or market payment is still unsettled, because older versions cannot deliver it. Type `kmh inspect transfers` in the server console to see them; each settles as its players next play.
 - **Restore a backup...** puts the whole server back as it was in a setup backup. The current state is set aside first, never deleted.
 
 ## Where things are

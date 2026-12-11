@@ -16,14 +16,14 @@ namespace KMHServerAddon.Features.PlayerStats
             KmhRouter.RegisterHandler(KmhProtocol.Kind.PlayerActive,        OnActive);
         }
 
-        // A claim about a window the server measured itself, so the store decides how much of it the clock allows.
+        // A claim, credited only up to the played seconds the game itself wrote into this verified session's saves.
         private static void OnActive(ServerClient client, KmhEnvelope env)
         {
             string username = client?.GetData<UserFile>()?.Username;
             if (string.IsNullOrEmpty(username)) return;
 
             PlayerStatsStore.EnsurePlayer(username);
-            int claimed = env?.GetInt("seconds", 0) ?? 0;
+            int claimed = KmhGameplayEvidence.Credit(client, env?.GetInt("seconds", 0) ?? 0);
             PlayerStatsStore.AddActiveSeconds(username, claimed, out long credited);
             PlayerStatsStore.RollSession(username, ending: false, owner: client);
             if (credited > 0) ServerLog.Verbose($"{username}: +{credited}s active.");
@@ -159,7 +159,7 @@ namespace KMHServerAddon.Features.PlayerStats
                 if (!limited) _lastReportUtcTicks[username] = now;
             }
             if (limited && !firstOnLink) return;
-            if (!limited) PlayerStatsStore.ApplyColonyReport(username, report);
+            if (!limited && Evidenced(client, report)) PlayerStatsStore.ApplyColonyReport(username, report);
 
             // A new save clears the vault, or starting resources can be farmed by depositing and resetting.
             // Not while frozen: a claimed new save would wipe the account staff are looking at.
@@ -170,6 +170,18 @@ namespace KMHServerAddon.Features.PlayerStats
             // Marked after the reset decision, so neither this nor a handshake replays into a new save first.
             if (firstOnLink && Features.Delivery.DeliveryHandler.MarkSaveKnown(client)) Features.Delivery.DeliveryHandler.ReplayOwed(client);
             // No broadcast: it would amplify one client's report timer into a full snapshot pushed to everyone.
+        }
+
+        // These numbers rank, so they come only from a verified session whose game the server has seen save, and the
+        // colony is never older than that save's own clock.
+        internal static bool Evidenced(ServerClient client, Dto.ColonyReport report)
+        {
+            if (report == null || Global.KmhVerifiedPlayers.IdFor(client).Length == 0) return false;
+            long ticks = KmhGameplayEvidence.GameTicks(client);
+            if (ticks < 0) return false;
+            long maxDays = ticks / 60000 + 1;
+            if (report.ColonyAgeDays > maxDays) report.ColonyAgeDays = (int)Math.Min(int.MaxValue, maxDays);
+            return true;
         }
 
         private static void AutoResetEconomy(ServerClient client, string username, string saveId)

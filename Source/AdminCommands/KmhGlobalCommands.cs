@@ -30,6 +30,7 @@ namespace KMHServerAddon.AdminCommands
                 case "setup":      Setup(args.Length > 2 ? args[2] : "", reply);          break;
                 case "defer":      Defer(reply);                                          break;
                 case "disable":    Disable(reply);                                        break;
+                case "private":    Private(reply);                                        break;
                 case "visibility": Visibility(args.Length > 2 ? args[2] : "", reply);      break;
                 case "unlink":     Unlink(args.Length > 2 ? args[2] : "", reply);          break;
                 case "rotate":     IdentityChange(IdentityChangeKind.Rotate, args.Length > 2 ? args[2] : "", reply);  break;
@@ -43,7 +44,7 @@ namespace KMHServerAddon.AdminCommands
         }
 
         internal const string UsageForTest =
-            "Usage: kmh global status | setup [new] | defer | disable | unlink confirm | visibility <Public|Unlisted|Private>"
+            "Usage: kmh global status | setup [new] | private | defer | disable | unlink confirm | visibility <Public|Unlisted|Private>"
             + " | rotate [confirm|cancel] | recover [confirm|cancel] | rebind <code>|cancel";
 
         private static void Status(Action<string> reply)
@@ -54,12 +55,12 @@ namespace KMHServerAddon.AdminCommands
             reply($"Colony Nexus Global: {(cfg.Enabled ? "enabled" : "not enabled")} - setup stage {state.Current}");
             if (!cfg.Enabled)
                 reply(state.BackendRegistered && KmhGlobalBackend.Allowed
-                    ? "  Identity     private, for Guild Federation only - not listed, no owner yet ('kmh global setup' links one)"
+                    ? "  Identity     private, for sign-in and Guild Federation - not listed, no owner yet ('kmh global setup' links one)"
                     : KmhGlobalBackend.Allowed
-                        ? "  Identity     none yet - a private one is registered for Guild Federation"
+                        ? "  Identity     none yet - a private one is being registered"
                           + (string.IsNullOrEmpty(KmhGlobalBackend.LastError) ? "" : $" (last try: {KmhGlobalBackend.LastError})")
-                        : "  Identity     none - Guild Federation cannot reach Colony Nexus Global"
-                          + (cfg.BackendIdentity ? "" : " (the private identity is off: 'KMHServerAddon setup configure' or BackendIdentity=true in Config/Global.json turns it on)"));
+                        : "  Identity     none - players cannot sign in, so nobody can join. 'kmh global private' registers an "
+                          + "unlisted identity; 'kmh global setup' lists the server publicly");
             reply($"  Endpoint     {cfg.BaseUrl}");
             reply($"  Server id    {(string.IsNullOrEmpty(KmhServerIdentity.Id) ? "(none yet)" : KmhServerIdentity.Id)}");
             reply($"  Signing key  {(KmhServerKey.Exists ? KmhGlobalSigning.ShortFingerprint(KmhServerKey.Fingerprint) : "(not created yet)")}");
@@ -310,8 +311,34 @@ namespace KMHServerAddon.AdminCommands
                 ? "Forgotten. This server holds no Colony Nexus Global identity."
                 : $"Forgotten the Colony Nexus Global registration of {serverId}. This server no longer heartbeats.");
             reply("  The server id and signing key are kept; 'kmh global setup' links this same identity again.");
-            if (cfg.BackendIdentity && Features.FeaturesConfig.Current.GuildFederation)
-                reply("  The private identity for Guild Federation is still on and registers again at the next start; 'kmh global disable' stops it.");
+            if (cfg.BackendIdentity)
+                reply("  The private identity is still on and registers again at the next start; 'kmh global disable' stops it.");
+        }
+
+        // One step for an owner who wants sign-in without a listing: a private identity, never listed, no account to link.
+        private static void Private(Action<string> reply)
+        {
+            GlobalConfig cfg = GlobalConfig.Current;
+            if (cfg.Enabled || GlobalSetupState.Current_.IsOwnerRegistered)
+            {
+                reply("This server is registered with an owner; 'kmh global visibility Private' takes it out of the browser.");
+                return;
+            }
+            if (string.IsNullOrEmpty(KmhServerIdentity.Id))
+            {
+                reply("This server has no instance id yet. Start it once so KMH-Data is created, then try again.");
+                return;
+            }
+            if (!cfg.BackendIdentity) { cfg.BackendIdentity = true; cfg.Save(); }
+            if (GlobalSetupState.Current_.BackendRegistered)
+            {
+                reply($"Already registered privately as {cfg.RegisteredServerId}. Players can sign in; the server is not listed.");
+                return;
+            }
+            KmhGlobalService.Stop();
+            KmhGlobalService.Start();
+            reply("Registering a private Colony Nexus Global identity in the background. The server is never listed; players "
+                + "can sign in once 'kmh global status' shows the identity. 'kmh setup info' shows what is sent.");
         }
 
         // Keeps the Global registration for re-enabling, but stops Federation too: "disable" means send Global nothing.
@@ -327,8 +354,9 @@ namespace KMHServerAddon.AdminCommands
             // A pending key change kept talking to Global, and a finished rebind switched the private identity back on.
             string pending = KmhIdentityChange.HoldForDisable();
             reply((written
-                ? "Colony Nexus Global disabled. This server stops heartbeating, drops out of the browser shortly, and "
-                + "Guild Federation pauses here. 'kmh global setup' turns it back on."
+                ? "Colony Nexus Global disabled. This server stops heartbeating, drops out of the browser shortly, "
+                + "Guild Federation pauses, and players can no longer sign in, so nobody can join. 'kmh global private' or "
+                + "'kmh global setup' turns it back on."
                 : "Colony Nexus Global stopped, but KMH-Data could not be written - it re-enables itself on the next restart.")
                 + (pending == null ? "" : " " + pending));
         }

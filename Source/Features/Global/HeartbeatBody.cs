@@ -26,12 +26,26 @@ namespace KMHServerAddon.Features.Global
         [JsonProperty("metadata_revision")] public long   MetadataRevision { get; set; }
         // Server-reported and signed, never owner-typed, so the browser never offers a join RWT would refuse.
         [JsonProperty("requires_password")] public bool   RequiresPassword { get; set; }
+        // Sent and signed only after Global's reply names them, so an older Global never gets bytes it cannot verify.
+        [JsonProperty("simulated", NullValueHandling = NullValueHandling.Ignore)] public int? Simulated { get; set; }
+        [JsonProperty("sessions", NullValueHandling = NullValueHandling.Ignore)]  public List<string> Sessions { get; set; }
+        // Per session, the save clock this server last read for it: "tag:ticks:played tenths:age seconds:b|u".
+        [JsonProperty("saves", NullValueHandling = NullValueHandling.Ignore)]     public List<string> Saves { get; set; }
         [JsonProperty("signature")]         public string Signature { get; set; } = "";
 
         public string CapabilityHash() => KmhCanonicalPayload.HashSet(Capabilities);
 
         // Field order is the contract: adding one here but not in Global's Canonical() signs bytes nobody verifies.
-        public byte[] Canonical() => KmhCanonicalPayload.For(KmhSigningDomains.Heartbeat)
+        public byte[] Canonical()
+        {
+            KmhCanonicalPayload p = Current();
+            if (Simulated is int s) p.Add(s);
+            if (Sessions != null) p.Add(KmhCanonicalPayload.HashSet(Sessions));
+            if (Saves != null) p.Add(KmhCanonicalPayload.HashSet(Saves));
+            return p.Build();
+        }
+
+        private KmhCanonicalPayload Current() => KmhCanonicalPayload.For(KmhSigningDomains.Heartbeat)
             .Add(ServerId)
             .Add(Generation)
             .Add(Sequence)
@@ -49,8 +63,7 @@ namespace KMHServerAddon.Features.Global
             .Add(ManifestRevision)
             .Add(ManifestHash)
             .Add(MetadataRevision)
-            .Add(RequiresPassword ? "1" : "0")
-            .Build();
+            .Add(RequiresPassword ? "1" : "0");
     }
 
     internal sealed class RegisterBody

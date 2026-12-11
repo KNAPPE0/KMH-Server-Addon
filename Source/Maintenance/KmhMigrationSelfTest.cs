@@ -675,6 +675,8 @@ namespace KMHServerAddon.Maintenance
                 System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(marker));
                 System.IO.File.WriteAllText(marker, "20260101-a");
                 queuedKept = !Persistence.KmhDataBackup.PruneCandidates(names, 1).Contains("20260101-a");
+                System.IO.File.WriteAllText(marker, "20260101-a\n" + Persistence.KmhDataRestore.DropUnsettled);
+                queuedKept &= !Persistence.KmhDataBackup.PruneCandidates(names, 1).Contains("20260101-a");
             }
             finally
             {
@@ -783,6 +785,12 @@ namespace KMHServerAddon.Maintenance
                         && fromPatch.Contains("treasury-store export-legacy") && !fromPatch.Contains("REGENERATED") && !fromPatch.Contains("New in v1.3.1.1") && patch.Contains("New in v1.3.1.1");
             r.Add(("Banner: an update from v1.3.1.1 names this release, keeps the configs, names the way back and skips notes already shown", current,
                    current ? "consistent" : fromPatch));
+
+            // A hotfix on 1.4.0 moves nothing: its notes alone, without 1.4.0's or the treasury's way back.
+            string fromRelease = string.Join(" | ", KmhWhatsNewBanner.LinesFor("1.4.0.0"));
+            bool hotfixOnly = fromRelease.Contains("New in v" + KmhVersion.Display) && fromRelease.Contains("unchanged")
+                           && !fromRelease.Contains("New in v1.4.0:") && !fromRelease.Contains("treasury-store export-legacy") && !fromRelease.Contains("REGENERATED");
+            r.Add(("Banner: an update from v1.4.0 shows only this hotfix's notes", hotfixOnly, hotfixOnly ? "consistent" : fromRelease));
 
             // The treasury moves on every update to 1.4.0, so the way back is named whatever the configs did.
             bool oldTreasury = fromOld.Contains("one file per vault") && fromOld.Contains("treasury-store export-legacy");

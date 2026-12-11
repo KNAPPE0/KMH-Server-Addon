@@ -76,6 +76,7 @@ namespace KMHServerAddon.Maintenance
             yield return ("FederatedGuilds", Features.Global.Guilds.FederatedGuildStore.SaveToDisk);
             yield return ("FederationOutbox", Features.Global.Federation.FederationOutbox.SaveToDisk);
             yield return ("Delivery",       Features.Delivery.DeliveryStore.SaveToDisk);
+            yield return ("RwtTransfers",   Features.Transfers.KmhRwtTransfers.SaveToDisk);
             yield return ("EconomyReset",   Features.Economy.EconomyResetStore.SaveToDisk);
             yield return ("Policies",       Policy.KmhPolicyStore.SaveToDisk);
             yield return ("ItemLabels",     Features.ItemLabels.ItemLabelCache.SaveToDisk);

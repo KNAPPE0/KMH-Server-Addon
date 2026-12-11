@@ -101,6 +101,21 @@ namespace KMHServerAddon
         public static ServerClient TargetClientOf(Listener listener)
             => listener == null || !TargetClientResolved ? null : _targetClient(listener);
 
+        private static System.Func<Listener, System.Net.Sockets.TcpClient> _connection;
+
+        // The socket's own far end, or null: what a client says about its address is checked against this.
+        public static System.Net.IPAddress RemoteAddressOf(ServerClient client)
+        {
+            try
+            {
+                Listener l = client?.Listener;
+                if (l == null || (_connection ??= InstanceGetter<Listener, System.Net.Sockets.TcpClient>("Connection")) == null) return null;
+                System.Net.IPAddress ip = (_connection(l)?.Client?.RemoteEndPoint as System.Net.IPEndPoint)?.Address;
+                return ip != null && ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip;
+            }
+            catch (System.Exception) { return null; }
+        }
+
         // A property or field of any access, declared on TOwner or a base; null when there is none of a usable type.
         internal static System.Func<TOwner, TValue> InstanceGetter<TOwner, TValue>(string name)
         {

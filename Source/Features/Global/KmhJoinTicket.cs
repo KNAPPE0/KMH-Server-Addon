@@ -140,6 +140,8 @@ namespace KMHServerAddon.Features.Global
                 || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
                        System.Text.Encoding.UTF8.GetBytes(t.SessionNonce), System.Text.Encoding.UTF8.GetBytes(sessionNonce))))
                 return TicketResult.WrongSession;
+            // A session that was sent a nonce takes only a ticket bound to it; an unbound v1 one could come from another game.
+            if (t.Version != KmhJoinTicket.Version2 && !string.IsNullOrEmpty(sessionNonce)) return TicketResult.WrongSession;
 
             // Last, so a forged ticket cannot burn a nonce a real one would have used.
             lock (_lock)

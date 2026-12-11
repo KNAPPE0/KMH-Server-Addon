@@ -45,6 +45,8 @@ path there.**
 
 Update the **Colony Nexus Server Addon** and **KMH: Colony Nexus** together so both sides match.
 Mixed v1.3.1.x and v1.4.0 versions work in either direction while everyone updates.
+From this release on, players must sign in with Steam: a server running it admits only players signed in on the
+same release, and asks an older client to update.
 
 ## What your players get
 
@@ -78,10 +80,9 @@ Mixed v1.3.1.x and v1.4.0 versions work in either direction while everyone updat
   gates guild-only visibility.
 - **Guild Federation** - guilds on different servers join one
   federation kept by Colony Nexus Global, with renown, weekly objectives and
-  small local bonuses (3% at most, `Config/Federation.json`). A server nobody
-  set Global up on can federate through a private identity that is never listed;
-  it stays off until the owner turns it on (setup asks). No silver, items or
-  resources move between servers.
+  small local bonuses (3% at most, `Config/Federation.json`). It uses the
+  private, never-listed identity every server registers so that its players can
+  sign in with Steam. No silver, items or resources move between servers.
 - **Sites** - players build production sites on world tiles, staff them
   together for worker XP, and route the output where they choose.
 - **Server Standings** - a full in-game progression hub: player, guild,
@@ -248,9 +249,14 @@ move. *Updating to 1.4.0*, *Treasury storage* and *Going back to v1.3.1.1 or
 v1.3.1.2* in [SETUP.txt](SETUP.txt) have the steps, and [CHANGELOG.md](CHANGELOG.md)
 lists every change.
 
+**Updating to this release:** players now sign in with Steam through Colony Nexus Global, so a server that
+was never registered admits nobody until you run `kmh global private` (private, never listed) or `kmh global
+setup` (listed). Its boot log says so, and *Players sign in with Steam* in [SETUP.txt](SETUP.txt) explains it.
+
 ## Privacy and security
 
-A new server sends nothing to the Colony Nexus developers. [PRIVACY.md](PRIVACY.md) lists what each
+A new server registers privately with Colony Nexus Global, which its players need to sign in with Steam; it
+is never listed unless you choose to be. [PRIVACY.md](PRIVACY.md) lists what each
 part of Colony Nexus keeps and shares, with whom, for how long, and how to turn it off; its section 8 is
 for server owners, who decide what their own server keeps. On the server console, `kmh setup info` shows
 field by field what your server sends to Colony Nexus Global. [SECURITY.md](SECURITY.md) says how to
@@ -264,6 +270,10 @@ forking or redistributing it needs written permission. Extensions that use the
 public SDK are allowed under any licence (LICENSE section 7). Official container
 images may be copied, unmodified, into a registry or cache you run privately to
 host servers for yourself, your household or your own organisation (section 8).
-See [LICENSE](LICENSE).
+
+The RimWorld Together fixes listed in [REUSE-MANIFEST.md](REUSE-MANIFEST.md) may
+be reused, changed and shared in non-commercial projects, crediting KNAPPE0 &
+Esa — World Splice Studios (section 10). That covers only the listed code, only
+as released in v1.4.0.1. See [LICENSE](LICENSE).
 
 Developed by KNAPPE0 & Esa — World Splice Studios.

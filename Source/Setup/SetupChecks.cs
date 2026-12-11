@@ -79,6 +79,10 @@ namespace KMHServerAddon.Setup
             return c;
         }
 
+        // Players can sign in through the server's private identity or its public listing on Global.
+        public static bool SignInReady(string dir)
+            => ReadChoices(dir).GlobalIdentity || (bool?)SafeRead(SetupServer.KmhConfigPath(dir, "Global"))?["Enabled"] == true;
+
         private static JObject SafeRead(string path) { try { return SetupServer.ReadJson(path); } catch { return null; } }
 
         // Which release the server executable came from, by its own bytes: the record setup wrote when it installed it,

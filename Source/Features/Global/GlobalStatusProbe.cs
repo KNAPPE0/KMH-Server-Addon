@@ -26,6 +26,10 @@ namespace KMHServerAddon.Features.Global
 
         internal static int Players(IEnumerable<string> verifiedNames) => verifiedNames?.Count(n => n != "?") ?? 0;
 
+        // A subset of Players: the owner's listed sessions, which Global shows apart and never ranks.
+        internal static int Simulated(IEnumerable<string> verifiedNames)
+            => verifiedNames?.Count(n => n != "?" && Simulation.SimulatedAccounts.IsSimulated(n)) ?? 0;
+
         // 0 until RWT loads its configs, and the browser reads 0 as "no cap", so the listing waits for the first beat.
         public static int MaxPlayers()
         {

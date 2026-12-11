@@ -154,8 +154,10 @@ namespace KMHServerAddon.Features.Enforcement
         {
             EnforcementProfile.Profile profile = EnforcementProfile.Current;
             if (client == null || profile.Zip.Length == 0) return;
-            _ = PushProfileAsync(client, profile, () => Features.Transport.KmhApiServer.QueuedBytesFor(client), Features.Media.KmhMediaHandler.PaceGiveUpMs);
+            _ = PushProfileAsync(client, profile, () => Outbox(client), Features.Media.KmhMediaHandler.PaceGiveUpMs);
         }
+
+        internal static Func<ServerClient, long> Outbox = KmhRouter.QueuedBytesFor;
 
         // Paced against the outbox like media: queued at once, a profile past the 8 MB cap dropped its player on every try.
         internal static async System.Threading.Tasks.Task<bool> PushProfileAsync(ServerClient client, EnforcementProfile.Profile profile,

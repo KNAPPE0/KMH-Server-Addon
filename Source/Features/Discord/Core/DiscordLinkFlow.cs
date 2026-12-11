@@ -56,6 +56,17 @@ namespace KMHServerAddon.Features.Discord
             }
         }
 
+        // Read without using it up, so a bot can tell its own code from one another server's bot issued.
+        public static bool IsOutstanding(string code)
+        {
+            if (string.IsNullOrWhiteSpace(code)) return false;
+            lock (_lock)
+            {
+                ReapStaleLocked();
+                return _byCode.ContainsKey(code);
+            }
+        }
+
         // A code seen by someone else must not link their Discord, so a used code only asks the player to confirm in game.
         // The prompt names the unique @username and id: a display name is anyone's to copy.
         public static bool Redeem(string code, string display, string discordUsername, ulong discordId, out string username)

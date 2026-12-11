@@ -36,7 +36,7 @@ namespace ColonyNexusSetup
         private readonly CheckBox _localOnly = new CheckBox { Text = "This computer only (for testing; other players cannot join)", AutoSize = true };
         private readonly CheckBox _public = new CheckBox { Text = "List in RimWorld Together's public server browser (also turns on its telemetry)", AutoSize = true };
         private readonly CheckBox _telemetry = new CheckBox { Text = "Send RimWorld Together's anonymous server telemetry", AutoSize = true };
-        private readonly CheckBox _federation = new CheckBox { Text = "Guild Federation: guilds across Colony Nexus servers (contacts Colony Nexus Global)", AutoSize = true };
+        private readonly CheckBox _federation = new CheckBox { Text = "Register with Colony Nexus Global, unlisted (players sign in there; needed for anyone to join)", AutoSize = true, Checked = true };
         private readonly CheckBox _discord = new CheckBox { Text = "Connect a Discord bot (optional)", AutoSize = true };
         private readonly TextBox _token = new TextBox { UseSystemPasswordChar = true }, _guild = new TextBox(), _chat = new TextBox(), _news = new TextBox(), _admin = new TextBox();
         private readonly CheckBox _media = new CheckBox { Text = "Install the chat video tools (downloads yt-dlp and ffmpeg from their publishers)", AutoSize = true };

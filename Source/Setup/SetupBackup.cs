@@ -15,7 +15,7 @@ namespace KMHServerAddon.Setup
         // A dot-folder: the server reads every other folder in KMH-Data-Backups as one of its own backups.
         public static string BackupDir(string dir) => Path.Combine(dir, "KMH-Data-Backups", ".setup");
 
-        private const string MarkerName = ".colony-nexus-setup-rollback.json";
+        internal const string MarkerName = ".colony-nexus-setup-rollback.json";
         private static readonly string[] ConfigRoots = { "Configs", "KMH-Data/Config" };
 
         // Backups this run wrote or restored from and folders it moved data into: never pruned by this run.
@@ -436,16 +436,20 @@ namespace KMHServerAddon.Setup
                     _ => $"This server runs Colony Nexus {installed}.",
                 });
                 if (CompareVersions(version, installed) < 0
-                    && !io.YesNo("update.downgrade", $"{version} is OLDER than {installed}: its start refuses newer data. To undo an update use 'setup rollback'. Install it anyway?", false))
+                    && !io.YesNo("update.downgrade", $"{version} is OLDER than {installed}: it may refuse to start on data a newer version wrote. To undo an update use 'setup rollback'. Install it anyway?", false))
                 { io.Say("Nothing was changed."); return 0; }
+                StopIfUnsettled(dir, io, version, "update", "install it");
                 // Colony Nexus has never written its settings here: its first start would register with Global by default.
                 ServerChoices consent = null;
                 if (!File.Exists(SetupServer.KmhConfigPath(dir, "Global")))
                 {
-                    io.Info("Guild Federation lets guilds work across Colony Nexus servers. For it, this server registers a private identity with");
-                    io.Info("Colony Nexus Global (global.knappe0.games) at its first start and keeps a heartbeat. It stays off unless you say yes.");
-                    consent = new ServerChoices { GlobalIdentity = io.YesNo("features.global_identity", "Allow Guild Federation (contacts Colony Nexus Global)?", false) };
+                    io.Info("Players sign in with Steam through Colony Nexus Global, so nobody can join until this server is registered there.");
+                    io.Info("Registering is private: the server registers with Colony Nexus Global (global.knappe0.games) at its first start and");
+                    io.Info("keeps a heartbeat, but is never listed. It also enables Guild Federation.");
+                    consent = new ServerChoices { GlobalIdentity = io.YesNo("features.global_identity", "Register this server with Colony Nexus Global (needed for anyone to join)?", true) };
                 }
+                else if (!SetupChecks.SignInReady(dir))
+                    io.Warn("Players now sign in with Steam through Colony Nexus Global, and this server is not registered there: after the update nobody can join until 'kmh global private' is run in its console (private, never listed).");
                 io.Info("Before anything changes, setup saves the world, players and settings in one backup.");
                 if (!io.YesNo("update.confirm", $"Install Colony Nexus {version} here?", true)) { io.Say("Nothing was changed."); return 0; }
                 SetupMain.WriteJournal(dir, "update", "backup");
@@ -553,6 +557,26 @@ namespace KMHServerAddon.Setup
 
         public static string InstalledVersion(string dir) => SetupPackage.InstalledVersion(dir);
 
+        // 1.4.0.1 and later read the transfer journal; anything else, a version that cannot be read included, does not.
+        internal static bool ReadsTransferJournal(string version)
+            => Version.TryParse((version ?? "").Split('+', '-', ' ')[0], out Version v) && v >= new Version(1, 4, 0, 1);
+
+        // Going to a version that does not read the journal leaves what is unsettled there with nobody to deliver it.
+        internal static void StopIfUnsettled(string dir, SetupIo io, string target, string action, string verb, string also = null)
+        {
+            if (ReadsTransferJournal(target)) return;
+            int open = Features.Transfers.KmhRwtTransfers.UnsettledIn(dir);
+            if (open == 0) return;
+            string to = string.IsNullOrEmpty(target) || target == "none" ? "RimWorld Together without Colony Nexus" : $"Colony Nexus {target}";
+            io.Warn(open > 0 ? $"{open} gift(s), trade(s) or market payment(s) in this server's transfer journal are not settled yet."
+                             : "This server's transfer journal (KMH-Data/Transfers/Rwt.json) could not be read.");
+            io.Info($"{to} does not read that journal, so while it runs they are lost: their senders no longer hold them and");
+            io.Info($"their receivers never get them. Start the server, let their players load in and play, and {verb} once");
+            io.Info("'kmh inspect transfers' lists none." + (also == null ? "" : " " + also));
+            if (!io.YesNo(action + ".unsettled", $"{char.ToUpperInvariant(verb[0])}{verb.Substring(1)} anyway and lose them?", false))
+                throw new SetupAbort($"Transfers are still unsettled. To {verb} anyway, run 'KMHServerAddon setup {action}' in a terminal and answer yes.");
+        }
+
         public static int Rollback(string dir, SetupIo io, Dictionary<string, string> opts)
         {
             JObject m = ReadMarker(dir) ?? throw new SetupAbort("No update made by setup can be rolled back in this folder.");
@@ -563,6 +587,8 @@ namespace KMHServerAddon.Setup
             if (!Directory.Exists(replaced) && !(m["added_files"] is JArray { Count: > 0 }))
                 throw new SetupAbort($"The program files saved by that update ({m["replaced_dir"]}) are missing; rollback cannot continue.");
             if ((bool?)m["complete"] == false) io.Warn("That update did not finish; rolling back puts back the files it had replaced so far.");
+            else StopIfUnsettled(dir, io, (string)m["from"], "rollback", "roll back",
+                "Restoring the data from before the update, if you choose it below, takes back all play since, these included.");
             io.Info("1. the program files go back to the ones the update replaced;");
             io.Info("2. optionally, the world, players and settings go back to the backup taken before the update -");
             io.Info("   needed when the new version already changed the data's format; play since the update is then lost.");

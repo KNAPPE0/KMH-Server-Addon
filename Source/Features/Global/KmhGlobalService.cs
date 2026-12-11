@@ -28,6 +28,10 @@ namespace KMHServerAddon.Features.Global
         // Private owner-less identity: heartbeats only, never a listing.
         public static bool BackendMode { get; private set; }
 
+        internal const string NotRegisteredWarning =
+            "Global: this server is not registered with Colony Nexus Global, so players cannot sign in and no player can join. "
+            + "Run 'kmh global private' to register it unlisted, or 'kmh global setup' to list it publicly.";
+
         public static void Start()
         {
             GlobalConfig cfg = GlobalConfig.Current;
@@ -40,8 +44,7 @@ namespace KMHServerAddon.Features.Global
                 KmhGlobalRegistrar.Reset();
                 if (!KmhGlobalBackend.Allowed)
                 {
-                    ServerLog.Info("Global: not enabled - this server will not appear in the Colony Nexus browser. "
-                                 + "Run 'kmh global setup' to join it.");
+                    ServerLog.Warn(NotRegisteredWarning);
                     return;
                 }
                 StartBackend(cfg);
@@ -114,7 +117,7 @@ namespace KMHServerAddon.Features.Global
 
             if (!setup.BackendRegistered)
             {
-                ServerLog.Info("Global: Guild Federation needs a Colony Nexus Global identity - registering one privately. "
+                ServerLog.Info("Global: players sign in through Colony Nexus Global - registering a private identity. "
                              + "This server is not listed; 'kmh setup info' shows what is sent, 'kmh global disable' stops it.");
                 KmhGlobalBackend.StartRegistration();
                 return;
@@ -584,11 +587,13 @@ namespace KMHServerAddon.Features.Global
             {
                 KmhGlobalRegistrar.NoteSuccess();
                 Persist(cfg, body.Sequence);
+                KmhGlobalRegistrar.NoteSigns(result.Body?["signs"]);
                 // A request rides the response; answering it is this server's decision, not Global's.
                 KmhDiagnosticsResponder.OnHeartbeatResponse((string)result.Body?["diagnostics_request"]);
                 KmhNetworkBans.OnHeartbeatResponse(result.Body?["banned_accounts"]);
                 NoteFederationRevisions(result.Body);
                 KmhModerationNotice.OnHeartbeatResponse(result.Body?["moderation"]);
+                KmhGlobalRegistrar.DropSuperseded(result.Body?["superseded"]);
 
                 int consoleWait = await KmhOperatorConsole.OnHeartbeatResponseAsync(
                     client,

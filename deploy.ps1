@@ -275,6 +275,9 @@ Copy-Item $notices $Deploy -Force
 $license = Join-Path $PSScriptRoot "LICENSE"
 if (-not (Test-Path $license)) { throw "LICENSE is missing - THIRD-PARTY-NOTICES.txt and README point at it." }
 Copy-Item $license $Deploy -Force
+$manifest = Join-Path $PSScriptRoot "REUSE-MANIFEST.md"
+if (-not (Test-Path $manifest)) { throw "REUSE-MANIFEST.md is missing - LICENSE section 10 points at it." }
+Copy-Item $manifest $Deploy -Force
 foreach ($doc in "PRIVACY.md", "SECURITY.md") {
     $src = Join-Path $PSScriptRoot $doc
     if (-not (Test-Path $src)) { throw "$doc is missing - README and the setup program point at it." }

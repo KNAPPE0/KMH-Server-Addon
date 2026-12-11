@@ -44,7 +44,19 @@ namespace KMHServerAddon.SubProtocol
             Features.Enforcement.EnforcementAdmission.Capability,
         };
 
+        // The client acknowledges RWT gifts to this server's transfer journal only when the journal is running.
+        public const string RwtTransfers = "rwt_transfers";
+
+        // Market payments and purchases are held until the save after the client's mark.
+        public const string RwtMarket = "rwt_market";
+
         public static string Manifest
-            => Features.LinkedAccounts.DiscordIdentity.ServerUsesDiscord ? string.Join(",", _all) + "," + DiscordLinks : string.Join(",", _all);
+            => string.Join(",", _all)
+               + (Features.LinkedAccounts.DiscordIdentity.ServerUsesDiscord ? "," + DiscordLinks : "")
+#if RWT_RT
+               + (Patches.Patch_PM_Transfers_Journal.Applied ? "," + RwtTransfers : "")
+               + (Patches.KmhRwtMarket.Applied ? "," + RwtMarket : "")
+#endif
+               ;
     }
 }

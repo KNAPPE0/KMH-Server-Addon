@@ -541,9 +541,15 @@ namespace KMHServerAddon.Features.Quests
                 return (ok, $"VerifyComplete records the contract={calls.Contains("RecordContractCompleted")} bumps the bare counter={calls.Contains("BumpQuestsCompleted")}");
             });
 
-            Check("Quest stats: a hunt the poster approves on review counts on the Hunts board", () =>
+            Check("Quest stats: a hunt the poster approves on review counts on the Hunts board between two verified accounts", () =>
                 Verified(1000, 0, (poster, claimer, id) =>
                 {
+                    long at = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                    foreach (string who in new[] { poster, claimer })
+                    {
+                        Global.KmhKnownIdentities.Learn(who, "selftest-global-" + who, at);
+                        Global.KmhKnownIdentities.NotePlayed(who, at);
+                    }
                     int Hunts() => PlayerStats.PlayerStatsStore.BuildSnapshot().Entries
                         .Find(e => string.Equals(e.Username, claimer, StringComparison.OrdinalIgnoreCase))?.ContractsHunt ?? 0;
                     try

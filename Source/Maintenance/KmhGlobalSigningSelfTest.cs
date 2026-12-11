@@ -11,6 +11,10 @@ namespace KMHServerAddon.Maintenance
     internal static class KmhGlobalSigningSelfTest
     {
         private const string ExpectedHeartbeatVector = "304bd81bfa1697de8fc4d9bee4e3c72969d4a87b94eab8d9412f3dc9448eec46";
+        // The same beat declaring sims, then also listing session tags: Global pins both.
+        private const string ExpectedHeartbeatSimulatedVector = "01f1cbacdcf8638d5bdef0b95b5f6f04e6e1feed6d57b456ba33acef460971d5";
+        private const string ExpectedHeartbeatSessionsVector = "328e6f7edac6b331ad93321909adf62930a70672803f88a0b66b3c610ce04226";
+        private const string ExpectedHeartbeatSavesVector = "5fd8b44b90293ace225a12cffd8037e4575c4bc7b438f293b4f1ff08db00d250";
         // The domain check only compares domain strings, so a list added on one side only is caught by these bytes.
         private const string ExpectedModProfileVector = "b7e9d9afe9c151d108e6db7124a293e126f351603398cc7cf8fec3c83488ceba";
         // A Federation report batch carries a list of records, which the domain and field-chain checks cannot see into.
@@ -110,6 +114,135 @@ namespace KMHServerAddon.Maintenance
                 return (actual == ExpectedHeartbeatVector, actual == ExpectedHeartbeatVector
                     ? "byte-identical to the Global implementation"
                     : $"DRIFT - this server produces {actual}, Global expects {ExpectedHeartbeatVector}");
+            });
+
+            Check("Global: a heartbeat's sims and session tags sign as Colony Nexus Global's pinned vectors", () =>
+            {
+                HeartbeatBody v = Vector();
+                v.Simulated = 2;
+                string sims = Hex(SHA256.HashData(v.Canonical()));
+                v.Sessions = new List<string> { "a1a1a1a1a1a1a1a1", "00112233445566ff" };
+                string tags = Hex(SHA256.HashData(v.Canonical()));
+                v.Saves = new List<string> { "a1a1a1a1a1a1a1a1:180000:12345:42:u", "00112233445566ff:0:0:7:b" };
+                string saves = Hex(SHA256.HashData(v.Canonical()));
+                bool ok = sims == ExpectedHeartbeatSimulatedVector && tags == ExpectedHeartbeatSessionsVector && saves == ExpectedHeartbeatSavesVector;
+                return (ok, ok ? "byte-identical to the Global implementation"
+                    : $"DRIFT - this server produces {sims} / {tags} / {saves}, Global expects {ExpectedHeartbeatSimulatedVector} / "
+                    + $"{ExpectedHeartbeatSessionsVector} / {ExpectedHeartbeatSavesVector}");
+            });
+
+            Check("Global: sims and session tags ride a heartbeat only after Global's reply names them", () =>
+            {
+                string Shape(Newtonsoft.Json.Linq.JToken signs)
+                {
+                    KmhGlobalRegistrar.NoteSigns(signs);
+                    HeartbeatBody b = KmhGlobalRegistrar.BuildHeartbeat(DateTimeOffset.UtcNow);
+                    return (b.Simulated == null ? "-" : "s") + (b.Sessions == null ? "-" : "t") + (b.Saves == null ? "-" : "c");
+                }
+                try
+                {
+                    string got = string.Join(" ", Shape(new Newtonsoft.Json.Linq.JArray("simulated", "sessions", "saves")),
+                        Shape(new Newtonsoft.Json.Linq.JArray("simulated", "sessions", "activity")),
+                        Shape(new Newtonsoft.Json.Linq.JArray("simulated", "sessions")), Shape(new Newtonsoft.Json.Linq.JArray("simulated", "saves")),
+                        Shape(new Newtonsoft.Json.Linq.JArray("simulated")),
+                        Shape(new Newtonsoft.Json.Linq.JArray("sessions")), Shape(new Newtonsoft.Json.Linq.JArray(1, new Newtonsoft.Json.Linq.JObject())),
+                        Shape(new Newtonsoft.Json.Linq.JObject()), Shape(null));
+                    bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhGlobalService", "BeatOnceAsync").Contains("NoteSigns");
+                    return (got == "stc st- st- s-- s-- --- --- --- ---" && wired, $"shapes '{got}' wired={wired}");
+                }
+                finally { KmhGlobalRegistrar.NoteSigns(null); }
+            });
+
+            Check("Global: a heartbeat lists only well-formed session tags, capped, and a player keeps one session", () =>
+            {
+                ServerClient Fake() => new ServerClient(null, null, createListener: false);
+                ServerClient a = Fake(), b = Fake(), x = Fake(), y = Fake();
+                try
+                {
+                    ServerClient first = KmhVerifiedPlayers.Record(a, "selftest-tag-one", "u1", "ABCDEF0123456789ffffffffffffffff");
+                    ServerClient older = KmhVerifiedPlayers.Record(b, "selftest-tag-one", "u1", "0123456789abcdef0000000000000000");
+                    KmhVerifiedPlayers.Record(x, "selftest-tag-two", "u2", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz");
+                    KmhVerifiedPlayers.Record(y, "selftest-tag-three", "u3", "abc");
+                    List<string> tags = KmhVerifiedPlayers.SessionTags(KmhGlobalRegistrar.MaxSessions);
+                    bool ok = first == null && ReferenceEquals(older, a) && KmhVerifiedPlayers.IdFor(a) == "" && KmhVerifiedPlayers.IdFor(b) == "selftest-tag-one"
+                           && tags.Contains("0123456789abcdef") && !tags.Contains("abcdef0123456789") && tags.TrueForAll(KmhVerifiedPlayers.IsTag)
+                           && KmhVerifiedPlayers.SessionTags(1).Count <= 1 && KmhVerifiedPlayers.SessionTags(0).Count == 0;
+                    long t0 = DateTime.UtcNow.Ticks;
+                    foreach (ServerClient c in new[] { a, b, x, y })
+                        Features.PlayerStats.KmhGameplayEvidence.Begin(c, t0, new Features.PlayerStats.KmhGameplayEvidence.SaveClock { Ticks = 600, Interacting = 1 });
+                    List<string> saves = KmhVerifiedPlayers.SessionSaves(KmhGlobalRegistrar.MaxSessions, t0);
+                    ok &= saves.Contains("0123456789abcdef:600:10:0:b") && saves.TrueForAll(s => KmhVerifiedPlayers.IsTag(s.Split(':')[0]))
+                       && KmhVerifiedPlayers.SessionSaves(0, t0).Count == 0;
+                    return (ok, $"replaced={ReferenceEquals(older, a)} tags=[{string.Join(",", tags)}] saves=[{string.Join(",", saves)}]");
+                }
+                finally { foreach (ServerClient c in new[] { a, b, x, y }) KmhVerifiedPlayers.Forget(c); }
+            });
+
+            Check("Global: a session whose account signed in again anywhere on Colony Nexus loses its verified status here", () =>
+            {
+                ServerClient Fake() => new ServerClient(null, null, createListener: false);
+                ServerClient a = Fake(), b = Fake();
+                try
+                {
+                    KmhVerifiedPlayers.Record(a, "selftest-sup-one", "u1", "aaaaaaaaaaaaaaaa0000000000000000");
+                    KmhVerifiedPlayers.Record(b, "selftest-sup-two", "u2", "bbbbbbbbbbbbbbbb0000000000000000");
+                    Features.PlayerStats.KmhGameplayEvidence.Begin(a, DateTime.UtcNow.Ticks);
+                    List<ServerClient> gone = KmhVerifiedPlayers.TakeSuperseded(new[] { "aaaaaaaaaaaaaaaa", "BBBBBBBBBBBBBBBB", "cccccccccccccccc", null });
+                    List<string> tags = KmhVerifiedPlayers.SessionTags(KmhGlobalRegistrar.MaxSessions);
+                    bool ok = gone.Count == 1 && ReferenceEquals(gone[0], a) && KmhVerifiedPlayers.IdFor(a) == "" && KmhVerifiedPlayers.IdFor(b) == "selftest-sup-two"
+                           && !tags.Contains("aaaaaaaaaaaaaaaa") && tags.Contains("bbbbbbbbbbbbbbbb") && Features.PlayerStats.KmhGameplayEvidence.GameTicks(a) == -1
+                           && Features.PlayerStats.KmhGameplayEvidence.Credit(a, 10) == 0;
+                    bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhGlobalService", "BeatOnceAsync").Contains("DropSuperseded")
+                              && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhGlobalRegistrar", "DropSuperseded").Contains("MarkForDisconnect");
+                    return (ok && wired, $"dropped {gone.Count}, tags [{string.Join(",", tags)}], wired {wired}");
+                }
+                finally { foreach (ServerClient c in new[] { a, b }) KmhVerifiedPlayers.Forget(c); }
+            });
+
+            Check("Global: the outage binding needs the key this server gave the account's game; an RWT login from elsewhere has none", () =>
+            {
+                string u = "selftest_rk_" + Guid.NewGuid().ToString("N").Substring(0, 6);
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                bool none = KmhKnownIdentities.IssueResumeKey(u, now) == null;
+                KmhKnownIdentities.Learn(u, "selftest-global-rk-" + u, now);
+                string key = KmhKnownIdentities.IssueResumeKey(u, now);
+                bool daily = KmhKnownIdentities.IssueResumeKey(u, now + 3600) == null;
+                bool match = key?.Length == 64 && KmhKnownIdentities.ResumeMatches(u, key) && !KmhKnownIdentities.ResumeMatches(u, "")
+                          && !KmhKnownIdentities.ResumeMatches(u, key.Substring(1) + "0") && !KmhKnownIdentities.ResumeMatches("someone_else", key);
+                KmhKnownIdentities.Learn(u, "selftest-global-rk-" + u, now + 90000);
+                bool kept = KmhKnownIdentities.ResumeMatches(u, key);
+                string rotated = KmhKnownIdentities.IssueResumeKey(u, now + 90000);
+                bool rotates = rotated != null && rotated != key && !KmhKnownIdentities.ResumeMatches(u, key) && KmhKnownIdentities.ResumeMatches(u, rotated);
+                KmhKnownIdentities.Learn(u, "selftest-global-rk-other-" + u, now + 90001);
+                bool rebound = !KmhKnownIdentities.ResumeMatches(u, rotated);
+                List<string> unproven = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhJoinTicketHandler", "Unproven");
+                List<string> handle = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhJoinTicketHandler", "Handle");
+                bool wired = unproven.Contains("ResumeMatches") && handle.Contains("IssueResumeKey");
+                bool ok = none && daily && match && kept && rotates && rebound && wired;
+                return (ok, $"none {none}, daily {daily}, match {match}, kept {kept}, rotates {rotates}, rebound {rebound}, wired {wired}");
+            });
+
+            Check("Global: a join without a ticket uses a recent sign-in only when this server's own view backs the reason", () =>
+            {
+                var lan = System.Net.IPAddress.Parse("192.168.1.5");
+                var ula = System.Net.IPAddress.Parse("fd00::5");
+                var pub = System.Net.IPAddress.Parse("203.0.113.9");
+                var lo = System.Net.IPAddress.Loopback;
+                bool ok = KmhJoinTicketHandler.MayUseBinding(KmhVerifiedPlayers.LocalAddress, false, lan)
+                       && KmhJoinTicketHandler.MayUseBinding(KmhVerifiedPlayers.LocalAddress, false, ula)
+                       && KmhJoinTicketHandler.MayUseBinding(KmhVerifiedPlayers.LocalAddress, false, lo)
+                       && !KmhJoinTicketHandler.MayUseBinding(KmhVerifiedPlayers.LocalAddress, true, pub)
+                       && !KmhJoinTicketHandler.MayUseBinding(KmhVerifiedPlayers.LocalAddress, true, null)
+                       && KmhJoinTicketHandler.MayUseBinding(KmhVerifiedPlayers.Unconfirmed, true, pub)
+                       && !KmhJoinTicketHandler.MayUseBinding(KmhVerifiedPlayers.Unconfirmed, false, lan)
+                       && !KmhJoinTicketHandler.MayUseBinding(KmhVerifiedPlayers.OtherAddress, true, lan)
+                       && !KmhJoinTicketHandler.MayUseBinding(KmhVerifiedPlayers.SignedOut, true, lo)
+                       && !KmhJoinTicketHandler.MayUseBinding(KmhVerifiedPlayers.TicketRefused, true, lo);
+                List<string> unproven = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhJoinTicketHandler", "Unproven");
+                List<string> handle = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhJoinTicketHandler", "Handle");
+                bool wired = unproven.Contains("MayUseBinding") && unproven.Contains("RemoteAddressOf") && unproven.Contains("VerifiedWithin")
+                          && unproven.Contains("RefuseIdentity") && handle.Contains("IdentityProven") && handle.Contains("RefuseIdentity");
+                return (ok && wired, ok ? (wired ? "only the socket's own local address, or this server's own outage" : "the admission is not wired") : "a client's claim alone admitted it");
             });
 
             Check("Global: signed mod manifest bytes match Colony Nexus Global's pinned vector", () =>
@@ -365,6 +498,15 @@ namespace KMHServerAddon.Maintenance
                     return (ok, $"otherSession={other} noSessionNonce={none} ownSession={own} v1={v1}");
                 });
 
+                Check("Global: a session that was sent a nonce refuses an unbound v1 ticket, which could have been taken from another game", () =>
+                {
+                    KmhJoinTicketVerifier.ResetForTest();
+                    KmhJoinTicket stolen = make(myId, good);
+                    TicketResult bound = KmhJoinTicketVerifier.Verify(stolen, myId, now, MySession);
+                    TicketResult unsent = KmhJoinTicketVerifier.Verify(stolen, myId, now, "");
+                    return (bound == TicketResult.WrongSession && unsent == TicketResult.Ok, $"sessionWithNonce={bound} noNonceSent={unsent}");
+                });
+
                 Check("Global: a forged, edited, expired, foreign, other-session or replayed v2 ticket changes nothing; only a good one is offered", () =>
                 {
                     var hadOut = KmhRouter.OutboundForTest;
@@ -423,6 +565,43 @@ namespace KMHServerAddon.Maintenance
                         foreach (ServerClient s in sessions) { KmhVerifiedPlayers.Forget(s); Features.LinkedAccounts.DiscordIdentity.Forget(s); }
                         Features.LinkedAccounts.LinkedAccountsStore.SetGlobalLink(UserA, null);
                         Features.LinkedAccounts.LinkedAccountsStore.SetGlobalLink(UserB, null);
+                    }
+                });
+
+                Check("Global: a second ticket in a session, sent after Discord is linked in game, draws the offer and keeps the play already shown", () =>
+                {
+                    var hadOut = KmhRouter.OutboundForTest;
+                    var hadDiscord = Features.Discord.DiscordBridge.Config;
+                    var discordOn = new Features.Discord.DiscordConfig();
+                    discordOn.Bot.Token = "selftest-token-not-real";
+                    Features.Discord.DiscordBridge.SetConfigForTest(discordOn);
+                    int offers = 0;
+                    KmhRouter.OutboundForTest = (cl, kind, data) => { if (kind == KmhProtocol.Kind.DiscordGlobalOffer) offers++; };
+                    const string User = "selftest_v2again";
+                    var c = new ServerClient(null, null, createListener: false);
+                    c.GetData<UserFile>(new UserFile { Username = User });
+                    try
+                    {
+                        KmhJoinTicketVerifier.ResetForTest();
+                        string mine = KmhVerifiedPlayers.SessionNonceFor(c);
+                        KmhJoinTicketHandler.Handle(c, Json(makeV2(myId, good, false, mine)), "", myId, now);
+                        int first = offers;
+                        var loaded = new Features.PlayerStats.KmhGameplayEvidence.SaveClock { Ticks = 0, Interacting = 0 };
+                        var played = new Features.PlayerStats.KmhGameplayEvidence.SaveClock { Ticks = 6000, Interacting = 100 };
+                        Features.PlayerStats.KmhGameplayEvidence.NoteSave(c, loaded, played, now.UtcTicks + TimeSpan.FromMinutes(10).Ticks);
+                        KmhJoinTicketHandler.Handle(c, Json(makeV2(myId, good, true, mine)), "", myId, now);
+                        int kept = Features.PlayerStats.KmhGameplayEvidence.Credit(c, 500);
+                        bool ok = first == 0 && offers == 1 && kept == 100 && KmhVerifiedPlayers.IdFor(c).Length > 0;
+                        return (ok, $"offers after the join={first} after the second ticket={offers} (want 0, 1); play kept={kept} s of 100");
+                    }
+                    finally
+                    {
+                        KmhRouter.OutboundForTest = hadOut;
+                        Features.Discord.DiscordBridge.SetConfigForTest(hadDiscord);
+                        KmhVerifiedPlayers.Forget(c);
+                        Features.LinkedAccounts.DiscordIdentity.Forget(c);
+                        Features.PlayerStats.KmhGameplayEvidence.Forget(c);
+                        Features.LinkedAccounts.LinkedAccountsStore.SetGlobalLink(User, null);
                     }
                 });
 

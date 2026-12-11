@@ -166,8 +166,35 @@ namespace KMHServerAddon.SubProtocol.Patches
         {
             if (e == null) return "";
             Exception inner = e is TargetInvocationException t && t.InnerException != null ? t.InnerException : e;
-            MethodBase at = inner.TargetSite;
-            return Clip($"{inner.GetType().Name}: {inner.Message}{(at != null ? $" (in {at.DeclaringType?.Name}.{at.Name})" : "")}", MaxDetail);
+            MethodBase at = inner.TargetSite, via = OwnFrame(inner);
+            string where = at == null ? "" : via == null || via == at ? $" (in {Label(at)})" : $" (in {Label(at)} via {Label(via)})";
+            return Clip($"{inner.GetType().Name}: {inner.Message}{where}", MaxDetail);
+        }
+
+        // Lambdas and async bodies live in generated types; the type that wrote them is the one worth naming.
+        private static string Label(MethodBase m)
+        {
+            Type t = m.DeclaringType;
+            while (t?.DeclaringType != null && t.Name.StartsWith("<", StringComparison.Ordinal)) t = t.DeclaringType;
+            return $"{t?.Name}.{m.Name}";
+        }
+
+        // A framework frame says only that a file failed; the first RWT or Colony Nexus frame says which feature.
+        internal static MethodBase OwnFrame(Exception e)
+        {
+            try
+            {
+                foreach (System.Diagnostics.StackFrame f in new System.Diagnostics.StackTrace(e, false).GetFrames())
+                {
+                    Type t = f.GetMethod()?.DeclaringType;
+                    string ns = t?.Namespace;
+                    if (ns != null && !ns.StartsWith("System", StringComparison.Ordinal) && !ns.StartsWith("Microsoft", StringComparison.Ordinal) && !ns.StartsWith("Interop", StringComparison.Ordinal)
+                        && t.FullName != "RTShared.Misc.Serializer")
+                        return f.GetMethod();
+                }
+            }
+            catch (Exception) { }
+            return null;
         }
 
         // The socket going away is the network; a file or data error inside a packet handler is RimWorld Together failing.
@@ -332,8 +359,25 @@ namespace KMHServerAddon.SubProtocol.Patches
         private static bool Prefix(ServerClient toExclude, ref ServerClient[] __result)
         {
             string sender = toExclude?.GetData<UserFile>()?.Username;
-            __result = Network.ServerClients.Keys.Where(c => c.GetData<UserFile>() is UserFile p && (toExclude == null || p.Username != sender)).ToArray();
+            __result = Network.ServerClients.Keys.Where(c => c.GetData<UserFile>() is UserFile p && (toExclude == null || p.Username != sender) && !Leaving(c))
+                                                 .OrderByDescending(SessionId).ToArray();
             return false;
+        }
+
+        // A replaced or dying session drops whatever is queued to it; lookups by name take the newest live one instead.
+        private static readonly PropertyInfo _leaving = AccessTools.Property(typeof(Listener), "IsDisconnecting");
+        private static readonly PropertyInfo _id = AccessTools.Property(typeof(ServerClient), "ID");
+
+        internal static bool Leaving(ServerClient c)
+        {
+            try { return c.Listener != null && _leaving?.GetValue(c.Listener) is true; }
+            catch (Exception) { return false; }
+        }
+
+        internal static int SessionId(ServerClient c)
+        {
+            try { return _id?.GetValue(c) is int id ? id : int.MinValue; }
+            catch (Exception) { return int.MinValue; }
         }
     }
 

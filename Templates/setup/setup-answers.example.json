@@ -1,7 +1,7 @@
 {
   "_readme": "Answers for 'KMHServerAddon setup <mode> --answers <this file> --yes'. Leave a key out to take the default. Delete password and token lines you do not use; keep this file private if they are set.",
   "_notes": [
-    "server.public, server.telemetry and features.global_identity (Guild Federation, which contacts Colony Nexus Global) are off unless set to true here.",
+    "server.public and server.telemetry are off unless set to true here. features.global_identity registers the server privately with Colony Nexus Global (never listed); players sign in with Steam through it, so false means nobody can join.",
     "server.local_only applies to both ports: true makes both this-computer-only, false opens both. Leave it out to keep an existing server's ports as they are.",
     "Discord channel ids are digits (right-click a channel, Copy Channel ID); empty keeps what is set, \"none\" clears one. Prefer the KMH_DISCORD_BOT_TOKEN environment variable to a discord_token here.",
     "repair can also hold repair.<config name> (restore a damaged Colony Nexus config from the server's own backup, default true) and repair.<config name>_defaults (reset it to defaults), e.g. \"economy\": true."
@@ -25,7 +25,7 @@
   },
   "features": {
     "economy": "Balanced",
-    "global_identity": false,
+    "global_identity": true,
     "discord": false,
     "discord_token": null,
     "discord_guild": "",
@@ -36,6 +36,6 @@
   "media": { "install": false },
   "update": { "package": null, "confirm": true, "downgrade": false },
   "restore": { "backup": null, "confirm": false },
-  "rollback": { "confirm": false, "data": false },
+  "rollback": { "confirm": false, "data": false, "unsettled": false },
   "repair": { "download_rwt": true }
 }

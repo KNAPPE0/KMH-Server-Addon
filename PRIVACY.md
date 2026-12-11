@@ -1,11 +1,12 @@
 # Colony Nexus privacy policy
 
-Last updated: 3 December 2026. Applies to Colony Nexus v1.4.0: the client mod, the server addon with its setup program, Colony Nexus Global and the official Colony Nexus servers.
+Last updated: 7 December 2026. Applies to the Colony Nexus release that makes Steam sign-in required, and later ones: the client mod, the server addon with its setup program, Colony Nexus Global and the official Colony Nexus servers.
 
 ## The short version
 
-- **The setup program and the server addon send nothing to us by default.** A new server contacts Colony Nexus Global only if its owner turns that on.
-- **The client mod shows the public server list without knowing who you are.** Linking a Steam or Discord account is optional.
+- **A Colony Nexus server must be registered with Colony Nexus Global before anyone can play on it.** Setup registers it as private by default, and a private server is never shown publicly. Listing it publicly is the owner's choice.
+- **Playing on a Colony Nexus server needs a Colony Nexus account, signed in with Steam.** The client mod shows the public server list without knowing who you are. Linking Discord is optional.
+- **While you play, your game confirms your session to Colony Nexus Global.** This keeps player numbers, rankings and statistics honest. It cannot be turned off, and it is never shown to other players. Hiding your online status from friends does not stop it. Section 4 lists what it sends.
 - **Diagnostics, report sharing, log sharing and public listing are optional.** You can turn each one off at any time, and Colony Nexus works without them.
 - **No advertising, no analytics, no tracking across sites, no location detection, and nothing is sold.**
 - **Community servers are run by their own owners,** who decide what their servers keep. Section 8 explains what that means for players and owners.
@@ -44,7 +45,8 @@ A **community server** is run by its owner, not by us. That owner is responsible
 
 **What setup turns on:** nothing that shares data, unless you choose it.
 
-- New servers start with the RimWorld Together server browser listing, RimWorld Together telemetry, UPnP and the Colony Nexus Global identity all **off**.
+- New servers start with the RimWorld Together server browser listing, RimWorld Together telemetry and UPnP all **off**.
+- The Colony Nexus Global identity is **on** by default, because nobody can join an unregistered server. The server registers itself as private, unlisted, when it first starts. Listing it publicly is a separate choice.
 - Setup never changes your firewall, router or Windows services on its own. The Windows service option, and its firewall rule for this server's program only, are created only when you tick them.
 
 **Support report.** It is built only when you click **Support report**. It stays on your computer until you save or copy it, and you see the exact text first.
@@ -68,18 +70,19 @@ The server's owner keeps this data on their own computer. On an official server,
 | Log files | Troubleshooting | 12 files of up to 8 MB each, at most 14 days |
 | Player reports | So staff can act on them | 300 reports or 90 days |
 | Player statistics: colony and colonist names, colony wealth, kills, real hours played, active-play time | Leaderboards and Server Standings, which every player on that server can see | No time limit, until the owner removes the player |
-| Which Colony Nexus Global id joined under which username | To recognise linked players | Up to 20,000 entries, oldest removed first |
-| Discord links | Discord features | Until the player unlinks; a note that they declined stays |
+| Which Colony Nexus Global id joined under which username, and when this server first saw that account's game running | To recognise signed-in players, and to rank only accounts that have played here | Up to 20,000 entries, oldest removed first |
+| Discord links | Discord features. A link made with a code on the server shows that Discord name beside the player's name to everyone on that server, and its Discord bot's `!kmh-whois` tells anyone who asks | Until the player unlinks; a note that they declined stays |
 | Backups of all of the above | Recovery | 12 backups; per-player snapshots for 14 days |
 | A player's shared debug log | Troubleshooting, only if the owner turns on debug logging **and** the player agrees | 14 days |
 
-### Sent from the server, and only when its owner turns it on
+### Sent from the server
 
-**Colony Nexus Global.** Off on a new server. `kmh setup info` on the server console shows exactly what is sent, field by field.
+**Colony Nexus Global.** A server must be registered before anyone can play on it. Until its owner registers it, it sends nothing. `kmh setup info` on the server console shows exactly what is sent, field by field.
 
-- With the private Guild Federation identity:
+- Once registered, public or private:
   - one registration with the server's name and public key;
-  - a heartbeat every 60 seconds with the server's status, player counts and versions.
+  - a heartbeat every 60 seconds with the server's status, player counts and versions;
+  - for each signed-in player, a random session tag taken from that player's join ticket, and two clocks (game time and played time) read from the save the player loaded or last uploaded. The save itself is never sent.
   - No player names are sent.
 - When the server is listed publicly, also:
   - its listing details and mod list;
@@ -106,7 +109,9 @@ The server's owner keeps this data on their own computer. On an official server,
 
 ## 4. The client mod
 
-### Without a Colony Nexus account
+### Before you sign in
+
+You need a Colony Nexus account, signed in with Steam, to play on a Colony Nexus server. Without one, the mod still does this:
 
 - **Server list.** At the main menu the mod asks Colony Nexus Global for the public server list about once a minute, and keeps a live connection for updates. These requests carry no account or Steam ID; Global sees your IP address.
 - **Preparing to join a server.** The mod may look up Workshop item details on Steam (item ids only) and the RimWorld Together release list on GitHub.
@@ -147,20 +152,22 @@ The server shows parts of this on its leaderboards to every player there. There 
   - Account tokens, your Windows user folder and your Windows user name are removed. IP addresses, server addresses and player names are **not** removed.
 - **Log sharing.** A server can ask for your live log while you play. By default you are asked each time (Mod settings, **When a server asks for my log**).
 
-### With a Colony Nexus account (optional)
+### With your Colony Nexus account
 
-You link an account with **Link Steam** in the Account window. Colony Nexus Global then receives and keeps:
+You sign in with **Link Steam** in the Account window. Colony Nexus Global then receives and keeps:
 
 | What | Why | Your controls |
 |---|---|---|
 | Your Steam ID (from Steam sign-in; Steam gives us nothing else) | To know it is you | Unlink, or Sign out everywhere |
 | Your Colony Nexus username, and earlier usernames | To show your name to friends and in chat | Rename or release it |
 | Your Steam display name, sent to suggest a username | Only to suggest a name. Global does not store it. | — |
-| Online status and current server, every 60 seconds | So friends can see you | Who sees it and whether the server is shown: Account window, privacy settings |
+| Online status and current server, every 60 seconds | So friends can see you | Who sees it and whether the server is shown: Account window, privacy settings. A private server is never shown. |
+| **Session check**, while you are on a Colony Nexus server: which server, and every 60 seconds your game's time and played time, answering a random code Global sent | To count a session in player numbers, rankings and statistics only while a real game is running | **Required; no switch.** Never shown to friends or anyone else. Hiding your online status does not stop it. How Global judges it is not published, so that it keeps working. |
 | **Steam friend matching**: the Steam IDs of your Steam friends, including friends who do not use Colony Nexus | To find friends who also play. **This is on by default.** | Account window, **Let my Steam friends find me on Colony Nexus**. Turning it off deletes the stored friend list and Steam-made friendships. |
 | Friends, blocks, direct messages and Global chat | To deliver them | Friend requests and direct messages each have a privacy setting |
 | Discord id, username and display name, if you link Discord | Discord features, on servers you approve one by one | Unlink Discord, or revoke one server |
 | Join tickets: the server, the address you dialled, and your Steam ID | To prove to a server that you are you | Held for 15 minutes |
+| Your current session: the server, when you joined, the session check above and its result | One session per account; the session check | Replaced when you join again; deleted 48 hours after you joined, once you have left |
 
 ## 5. Colony Nexus Global
 
@@ -169,6 +176,7 @@ You link an account with **Link Steam** in the Account window. Colony Nexus Glob
 | Your account: Steam ID, username, username history and link records | While the account exists. There is no self-service deletion yet; ask us (section 7). |
 | Sign-in tokens | Expire after 30 days unused or 180 days at most. The expired records are kept. |
 | Online status | Shown for 3 minutes after the last update |
+| Your current session and its session check (section 4) | Deleted 48 hours after you joined, once you have left. Only counts are kept, per server: verified, playing and away players. A public server shows them; a private server's are never shown. |
 | Direct messages and Global chat | Kept. A moderator can hide a message; its text stays for moderation. |
 | Reports sent to the developers | Deleted 90 days after they are resolved, and after 365 days at most |
 | Reports about a server listing (with a weekly-changing code made from the reporter's IP address, not the address itself) | 180 days; evidence for an open case up to 730 days; closed cases 365 days |
@@ -201,6 +209,7 @@ We do not sell data, share it for advertising, or work out your location from yo
 |---|---|
 | Discord status, chat images, log sharing | RimWorld, Mod settings, Colony Nexus |
 | Online status, server shown, friend requests, direct messages, Steam friend matching | Colony Nexus Account window, privacy settings |
+| The session check | No switch: it runs whenever you play on a Colony Nexus server |
 | Unlink this PC, Sign out everywhere, release username, unlink Discord | Colony Nexus Account window |
 | Everything a server sends to Global | Server console: `kmh setup info` shows it; `kmh global disable` stops all of it |
 | Listing, telemetry, the Global identity, shortcuts and the Windows service | The setup program: **Change settings...**, **Windows service...**, **Shortcuts and logon start...** |

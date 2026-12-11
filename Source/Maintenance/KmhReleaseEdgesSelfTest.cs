@@ -59,9 +59,9 @@ namespace KMHServerAddon.Maintenance
             });
 
             // A launcher that is a container's first process takes the server with it when it stops waiting.
-            Check("launcher: a stop is waited out past the server's three bounded waits and its flush", () =>
+            Check("launcher: a stop is waited out past the player-save wait, the three bounded waits and the flush", () =>
             {
-                int steps = 3 * KmhShutdown.StepWaitSeconds * 1000;
+                int steps = (3 * KmhShutdown.StepWaitSeconds + KmhPlayerSaves.StopWaitSeconds) * 1000;
                 bool ok = KmhParentWatch.StopWaitMs >= steps + 15_000 && KmhParentWatch.StopWaitMs < 90_000;
                 return (ok, $"launcher waits {KmhParentWatch.StopWaitMs} ms; the server may spend {steps} ms before its flush; systemd allows 90000 ms");
             });

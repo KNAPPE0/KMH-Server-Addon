@@ -42,8 +42,8 @@ namespace KMHServerAddon.AdminCommands
             new Entry { Topic = "server", Command = "kmh extensions", Desc = "List loaded extensions" },
             new Entry { Topic = "server", Command = "kmh export",     Desc = "Write status.json for dashboards" },
             new Entry { Topic = "server", Command = "kmh save",       Desc = "Flush every store to disk now" },
-            new Entry { Topic = "server", Command = "kmh global",     Args = "<status|setup|defer|disable|visibility|unlink|rotate|recover|rebind>",
-                        Desc = "Join or leave the Colony Nexus server browser; unlink, rotate or recover this server's Global identity" },
+            new Entry { Topic = "server", Command = "kmh global",     Args = "<status|setup|private|defer|disable|visibility|unlink|rotate|recover|rebind>",
+                        Desc = "Register privately so players can sign in, join or leave the Colony Nexus server browser; unlink, rotate or recover this server's Global identity" },
             new Entry { Topic = "server", Command = "kmh federation", Args = "<status|sync>", Desc = "Guild Federation links, queued reports and last sync" },
             new Entry { Topic = "server", Command = "kmh reports",    Args = "[list [open|all|bug|suggestion|question]|show <ref>|status <ref> <state> [note]|delete <ref>|retry|forward <on|off>]", Desc = "Bug reports, suggestions and questions players sent, and their triage", Featured = true },
             new Entry { Topic = "server", Command = "kmh perf",       Desc = "Transport traffic, send queues and save timings" },
@@ -63,6 +63,9 @@ namespace KMHServerAddon.AdminCommands
             new Entry { Topic = "sites", Command = "kmh roadworks",      Args = "<list|show|cancel>", Desc = "Inspect or cancel road projects" },
             new Entry { Topic = "sites", Command = "kmh sites",          Args = "[inspect <user>]", Desc = "Every site, or one player's sites and workers" },
             new Entry { Topic = "sites", Command = "kmh orphans",        Args = "[rebind-site <tile> <guild> | rebind-legacy [confirm] | release-vault <vault> <player>]", Desc = "Sites and vaults a disbanded guild left" },
+#if RWT_RT
+            new Entry { Topic = "sites", Command = "kmh ghosts",         Args = "[purge <player|all> confirm]", Desc = "RimWorld Together quest-site records by owner; purge moves them aside (each player gets a lootable copy of every record at login)" },
+#endif
 
             new Entry { Topic = "economy", Command = "kmh inspect",       Args = "<subsystem>", Desc = "Dump live entries with their ids", Featured = true },
             new Entry { Topic = "economy", Command = "kmh ledger",        Args = "[user] [count]", Desc = "Recent economy audit trail" },
@@ -114,7 +117,7 @@ namespace KMHServerAddon.AdminCommands
             new Entry { Topic = "backup", Command = "kmh snapshot-server", Desc = "Snapshot the whole server" },
             new Entry { Topic = "backup", Command = "kmh snapshot-all",    Desc = "Snapshot every player and the server" },
             new Entry { Topic = "backup", Command = "kmh snapshot-verify", Args = "<folder>", Desc = "Checksum and validate a snapshot" },
-            new Entry { Topic = "backup", Command = "kmh restore-preview-player", Args = "<folder>", Desc = "Preview what a player restore changes" },
+            new Entry { Topic = "backup", Command = "kmh restore-preview-player", Args = "<folder>", Desc = "Compare a player snapshot with live data" },
 
             new Entry { Topic = "check", Command = "kmh verify",    Desc = "Read-only integrity scan", Featured = true },
             new Entry { Topic = "check", Command = "kmh smoketest", Desc = "Is this server healthy right now", Featured = true },

@@ -61,6 +61,10 @@ namespace KMHServerAddon.Maintenance
             // Admin and recovery stay privileged so the steps below are not gated against themselves.
             KmhMaintenanceGate.Enter(KmhMaintenanceReason.Shutdown);
 
+            // After the gate, so no value move lands in a colony after its last save.
+            try { KmhPlayerSaves.SaveAllBeforeStop(TimeSpan.FromSeconds(KmhPlayerSaves.StopWaitSeconds)); }
+            catch (Exception ex) { ServerLog.Warn($"Shutdown: asking players to save failed: {ex.Message}"); }
+
             if (!KmhScheduler.StopAndDrain(TimeSpan.FromSeconds(StepWaitSeconds)))
                 ServerLog.Warn($"Shutdown: a scheduler job was still running after {StepWaitSeconds}s - flushing anyway.");
 

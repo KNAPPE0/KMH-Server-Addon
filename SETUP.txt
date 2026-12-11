@@ -39,8 +39,11 @@ whether it verifies.
                         explained, and "Show advanced settings" (remembered)
                         adds ports, "This computer only", the Discord bridge,
                         media tools, logon start and the Windows service.
-                        Everything that publishes the server or contacts Colony
-                        Nexus Global is off unless you tick it. It picks ports no
+                        Everything that publishes the server is off unless you
+                        tick it. Registering with Colony Nexus Global (private,
+                        never listed) is ticked: players sign in with Steam
+                        there, and nobody can join a server that is not
+                        registered. It picks ports no
                         other server on this computer uses, and installs into its
                         own folder (default: Colony Nexus Servers\<server name> in
                         your user folder; not Program Files). Each server is
@@ -155,10 +158,13 @@ The wizard:
      the Colony Nexus owner), the password, whether players may join with any
      mods, the two ports, and whether only this computer may connect;
   4. asks how the treasury should work (Balanced, Standard, Localized or
-     Hardcore), whether this server may contact Colony Nexus Global for Guild
-     Federation, and whether to connect a Discord bot: its token (typed without
-     echo, never logged; or leave it empty and set KMH_DISCORD_BOT_TOKEN), your
-     Discord server id and the channels for game chat, announcements and staff;
+     Hardcore), whether to register this server with Colony Nexus Global
+     (private and never listed; players sign in with Steam there, so the answer
+     defaults to yes and a server left unregistered admits nobody; it also
+     enables Guild Federation), and whether to connect a Discord bot: its token
+     (typed without echo, never logged; or leave it empty and set
+     KMH_DISCORD_BOT_TOKEN), your Discord server id and the channels for game
+     chat, announcements and staff;
   5. installs: downloads the RimWorld Together server from RWT's GitHub release
      and checks it against the checksum setup carries (a --rwt-zip is checked
      again just before it is unpacked: if it changed in between, setup stops),
@@ -175,13 +181,14 @@ has completed. On Linux the Discord settings file is owner-only. The server
 password and a bot token you typed are stored in the server's settings, and
 setup's backups contain them, so keep those backups private.
 Off unless you answer yes (in an answers file too): RimWorld Together's public
-server browser and its telemetry, Guild Federation (the private identity this
-server registers with Colony Nexus Global at its first start), and the Colony
-Nexus Global listing (only 'kmh global setup' in the server console turns that
-on). UPnP stays off on a new server. Setup itself contacts only GitHub, to
-download the RimWorld Together release (and the optional video tools after a
-yes); after a yes to Guild Federation, the first start it runs registers with
-Colony Nexus Global.
+server browser and its telemetry, and the Colony Nexus Global listing (only
+'kmh global setup' in the server console turns that on). On unless you answer
+no: the private identity this server registers with Colony Nexus Global at its
+first start. Players sign in with Steam through it, so a server without one
+admits nobody ('kmh global private' in the console registers it later). UPnP
+stays off on a new server. Setup itself contacts only GitHub, to download the
+RimWorld Together release (and the optional video tools after a yes); the first
+start it runs registers with Colony Nexus Global unless you answered no.
 It never opens firewall or router ports, installs nothing outside the server
 folder, and never shows or logs passwords or tokens. A new-server run that stops
 halfway is picked up by the next run, which asks its questions again. An install
@@ -313,6 +320,41 @@ name it looked for, which one it picked, and why it skipped the others - so a
 After an RWT update Colony Nexus re-reads the server automatically; its .rwt-runtime/
 cache is keyed to the exact server file, so a stale cache can't survive an
 upgrade. Deleting .rwt-runtime/ is always safe - it is rebuilt on next start.
+
+Updating to 1.4.0.1
+-------------------
+From 1.4.0. Coming from an older release, read "Updating to 1.4.0" below as well.
+
+  1. Players need the 1.4.0.1 Colony Nexus mod first: from the first start of
+     1.4.0.1, an older one is asked to update and refused, and every player
+     signs in with Steam (see "Players sign in with Steam").
+  2. Update with nobody online: the stop that installs 1.4.0.1 is still
+     1.4.0's, which does not ask players to save first.
+  3. 'setup update --package <the 1.4.0.1 zip>' (or the download scripts, or
+     Update in the setup program) takes a full backup and keeps the replaced
+     program files for 'setup rollback'.
+  4. After the first start, 'kmh global status': a server that never
+     registered admits nobody until 'kmh global private' (or 'kmh global
+     setup') has run.
+
+Configs and stores stay as they are. New: the transfer journal
+KMH-Data/Transfers/Rwt.json, a .kmh-tmp folder beside RimWorld Together's
+Assets, and a kept folder in its user backups.
+
+Going back to 1.4.0:
+  1. On the running 1.4.0.1 server, 'kmh inspect transfers'. 1.4.0 does not
+     read the transfer journal, so a gift, trade or market payment still
+     listed there is lost: its sender no longer holds it and its receiver
+     never gets it. Each settles as its players next load in and play; go
+     back once the list is empty.
+  2. Stop the server, then 'setup rollback' (Undo the last update in the setup
+     program). It stops while the journal holds an unsettled transfer, unless
+     you answer yes to rolling back anyway and losing them (rollback.unsettled
+     in an answers file). Installing an older package with 'setup update'
+     stops the same way (update.unsettled). Restoring the data from before the
+     update takes back all play since, those transfers included.
+  3. Start the server. 1.4.0 no longer requires sign-in and admits 1.4.0
+     clients again; it ignores the journal, .kmh-tmp and the kept folder.
 
 Updating to 1.4.0
 -----------------
@@ -1281,7 +1323,13 @@ and scans it for problems at startup. Owner commands (console or /kmh server):
   kmh restore <name|latest|before:<time>>   roll KMH-Data back to a backup (owner or console only;
                           the live bans, network bans and economy freezes are kept, so rolling
                           back a cheat never lifts the ban that followed it, and so are the
-                          ledger and history written after the backup, which record the restore)
+                          ledger and history written after the backup, which record the restore).
+                          It is not queued while a gift, trade or market payment is in flight
+                          or the backup still owes one ('kmh inspect transfers'): the journal
+                          would go back while colonies stay as they are, losing some and
+                          delivering others twice. Add drop-unsettled to accept that for the
+                          ones in flight now: if another starts before the restart, the
+                          restore is not applied and nobody can join until the next restart.
   kmh inspect <system>    dump auctions/wants/quests/... with ids
   kmh cancel <auction|want|quest> <id>   refund + remove a stuck entry
   kmh ledger [user]       recent economy audit-trail entries. The trail is appended about
@@ -1307,7 +1355,10 @@ and always safety-backs up current KMH-Data first, so it stays reversible.
   - By hand:  kmh restore before:<time>   then restart the server.
   - From tooling: write the target into KMH-Data-Backups/.kmh-restore-request
     (one line: a backup folder name, "latest", or "before:<iso|yyyyMMdd-HHmmss>")
-    and restart. KMH consumes the marker on boot.
+    and restart. KMH consumes the marker on boot. If a transfer is in flight then,
+    or the backup still owes one, the restore is not applied and Colony Nexus
+    admits nobody until the next restart; a second line drop-unsettled accepts
+    losing those transfers or delivering them twice.
 Pair it with an RWT rollback by matching the timestamp: KMH's backup names
 start with yyyyMMdd-HHmmss (UTC), and "before:<RWT-snapshot-time>" picks the newest
 KMH backup at or before that moment. Set BackupOnBoot=true (Config/Maintenance)
@@ -1394,6 +1445,23 @@ a Colony Nexus reset - run wipe-economy too. (Since 1.4.0 it does take that
 player's colonists off every site.) Run 'kmh audit' to spot orphaned or
 solo-guild vaults. 'kmh maintenance off' only lifts a 'kmh maintenance on'; a hold
 a reset or restore owns lifts when that finishes.
+
+Players sign in with Steam
+--------------------------
+Every player signs in with Steam through Colony Nexus Global, once per PC, and
+the server checks each join with Global. A player who is not signed in is
+refused with a message telling them to sign in, and an older Colony Nexus is
+asked to update. Nothing turns this off.
+
+So the server must be registered with Colony Nexus Global. A new server is,
+privately and never listed, unless you answered no. An existing server that
+never registered is not: the update and then its boot log warn that nobody
+can join, and 'kmh global private' registers it privately in one step ('kmh
+global setup' lists it publicly instead). 'kmh global status' shows the result.
+
+While Global cannot be reached, a player this server verified recently may
+still join with the key the server gave their game. Such a session is never
+counted as verified.
 
 KMH Global - linking, and unlinking
 -----------------------------------

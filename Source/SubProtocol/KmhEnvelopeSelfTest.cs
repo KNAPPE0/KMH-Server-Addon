@@ -173,6 +173,7 @@ namespace KMHServerAddon.SubProtocol
             const string name = "Router: a request naming the copy it holds is answered \"unchanged\" with this build's revision; any other is answered in full";
             var c = new ServerClient(null, null, createListener: false);
             c.GetData<UserFile>(new UserFile { Username = "kmh-st-held-" + System.Guid.NewGuid().ToString("N").Substring(0, 6) });
+            Features.Enforcement.EnforcementAdmission.AdmitUnheldForTest(c);
             KmhHandshakeHandler.MarkCompatible(c);
             if (!KmhRouter.IsRegistered(KmhProtocol.Kind.AuctionRequest)) Features.Auctions.AuctionHandler.Register();
             if (!KmhRouter.IsRegistered(KmhProtocol.Kind.MarketplaceRequest)) Features.Marketplace.MarketplaceHandler.Register();

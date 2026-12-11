@@ -7,6 +7,23 @@ namespace KMHServerAddon.Maintenance
     {
         internal static string[] LinesForTest => LinesFor("1.3.0.0");
 
+        private static readonly string[] Hotfix =
+        {
+            "New in v1.4.0.1 (RimWorld Together sync hotfix; players should update the Colony Nexus mod too):",
+            "  - Before a stop or restart, every player online is asked to save, and the stop waits up to 20 s for those saves, so a restart no longer costs play since the last autosave.",
+            "  - A player's save upload replaces the old save in one step: a full disk or a stop mid-write no longer leaves a cut-off save.",
+            "  - Saves past RimWorld Together's 16 MiB limit (up to 64 MiB) go through for players on the 1.4.0.1 mod, and a long upload no longer times the connection out.",
+            "  - Adding a map object on a tile that already has one, or removing one the server no longer has, no longer disconnects the player.",
+            "  - A connection lost mid-packet ends after 90 s instead of holding a player slot, and gifts and payouts go to a player's newest session.",
+            "  - The quest-site, gravship and world-sync fixes are in the 1.4.0.1 mod: see the release notes.",
+        };
+
+        private static readonly string[] HotfixKept =
+        {
+            "Your configs and stores are unchanged.",
+            "",
+        };
+
         private static readonly string[] Release =
         {
             "New in v1.4.0:",
@@ -97,10 +114,12 @@ namespace KMHServerAddon.Maintenance
         internal static string[] LinesFor(string fromBuild)
         {
             bool parsed = System.Version.TryParse(fromBuild, out var v);
+            // From 1.4.0 the treasury has already moved and 1.4.0's notes were shown.
+            if (parsed && v >= new System.Version(1, 4, 0)) return HotfixKept.Concat(Hotfix).ToArray();
             bool kept = parsed && v >= new System.Version(1, 3, 1);
             bool missed1312 = !parsed || v < new System.Version(1, 3, 1, 2);
             bool missedPatch = !parsed || v < new System.Version(1, 3, 1, 1);
-            IEnumerable<string> lines = (kept ? KeptNote : new string[0]).Concat(TreasuryNote).Concat(Release);
+            IEnumerable<string> lines = (kept ? KeptNote : new string[0]).Concat(TreasuryNote).Concat(Hotfix).Concat(new[] { "" }).Concat(Release);
             if (missed1312) lines = lines.Concat(new[] { "" }).Concat(Patch1312Highlights);
             if (missedPatch) lines = lines.Concat(new[] { "" }).Concat(PatchHighlights);
             if (!kept) lines = lines.Concat(new[] { "" }).Concat(Highlights);

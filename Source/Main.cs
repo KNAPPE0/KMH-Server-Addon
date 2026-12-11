@@ -71,6 +71,7 @@ namespace KMHServerAddon
                 }
                 // RWT's Main may be Main() or Main(string[]) - pass args only if it takes them.
                 object[] call = entry.GetParameters().Length == 1 ? new object[] { args } : null;
+                Maintenance.KmhThreadPool.Reserve(Maintenance.KmhThreadPool.ConfiguredPlayers());
                 entry.Invoke(null, call);
                 return 0;
             }
@@ -103,7 +104,8 @@ namespace KMHServerAddon
                 HarmonyInstance = new Harmony(HarmonyId);
                 HarmonyInstance.PatchAll(typeof(Main_).Assembly);
                 Features.Enforcement.EnforcementAdmission.Install(HarmonyInstance);
-                Features.Identity.AccountNameGuard.Install(HarmonyInstance);
+                Features.Enforcement.EnforcementAdmission.Require(Features.Identity.AccountNameGuard.Install(HarmonyInstance),
+                    "RWT's account check was not found, so a look-alike of an existing account name would not be refused.");
                 Features.Global.RwtBrowserEndpoint.Install(HarmonyInstance);
                 Features.Simulation.SimulatedColonyGate.Install(HarmonyInstance);
 
@@ -112,6 +114,7 @@ namespace KMHServerAddon
                 PlayerStatsHandler.Register();
                 TreasuryHandler.Register();
                 Features.Delivery.DeliveryHandler.Register();
+                Features.Transfers.KmhRwtTransfers.Register();
                 Features.Notifications.NotificationHandler.Register();
                 MarketplaceHandler.Register();
                 QuestHandler.Register();
@@ -272,6 +275,7 @@ namespace KMHServerAddon
                 // Every store loads before recovery: a purge or hold on an unloaded store is overwritten when it loads.
                 Features.Auctions.AuctionStore.LoadFromDisk();
                 Features.Delivery.DeliveryStore.LoadFromDisk();
+                Features.Transfers.KmhRwtTransfers.LoadFromDisk();
                 Features.Reputation.ReputationStore.LoadFromDisk();
                 Features.Sites.SiteCatalogStore.LoadFromDisk();   // before sites: reclassification reads it
                 Features.Sites.SiteStore.LoadFromDisk();

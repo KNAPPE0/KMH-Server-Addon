@@ -65,7 +65,8 @@ class P
         Console.WriteLine("data root: " + AppContext.BaseDirectory);
 
         Assembly asm = Assembly.LoadFrom(target);
-        Console.WriteLine("assembly: " + asm.GetName().Name + " v" + asm.GetName().Version);
+        Console.WriteLine("assembly: " + asm.GetName().Name + " v" + asm.GetName().Version
+            + " (" + asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion + ")");
         Console.WriteLine();
 
         Type[] types;

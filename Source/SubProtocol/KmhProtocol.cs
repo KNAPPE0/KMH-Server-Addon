@@ -33,6 +33,9 @@
 
             // Carries no amounts: the client's save-state proof of a delivery discharges value, never creates it.
             public const string DeliveryAck  = "kmh.delivery.ack";            // client -> server
+            public const string RwtTransferAck   = "kmh.rwt.transfer.ack";    // client -> server
+            public const string RwtTransferReady = "kmh.rwt.transfer.ready";  // client -> server
+            public const string RwtMarketPlacing = "kmh.rwt.market.placing";  // client -> server, always on the RWT connection
 
             public const string NotifyQueued = "kmh.notify.queued";           // server -> client
             // Payload { ids }: a send only reaches the transport, so queued notices wait for this ack.

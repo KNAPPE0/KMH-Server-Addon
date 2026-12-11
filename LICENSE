@@ -25,7 +25,8 @@ the strict terms set forth below.
 ----------------------------------------------------------------------
 
 The following actions are prohibited unless and until you receive
-explicit, prior, written permission from KNAPPE0:
+explicit, prior, written permission from KNAPPE0, except where
+Section 8 or Section 10 allows them:
 
   a. Modify the Work, in source or binary form, in any way — including
      for personal use.
@@ -36,7 +37,8 @@ explicit, prior, written permission from KNAPPE0:
      hosting platforms, public archives, mod portals (including but
      not limited to Steam Workshop, Nexus Mods, ModDB), or peer-to-
      peer networks, except as Section 8 allows for official
-     container images.
+     container images and Section 10 allows for designated source
+     code.
   d. Sublicense, relicense, or attempt to remove or alter this
      LICENSE file or any copyright / attribution notices.
   e. Use the Work, in whole or in part, in any commercial product,
@@ -75,9 +77,11 @@ permission.
 Any violation of this License — including any unauthorized
 modification, redistribution, sublicensing, commercial use, or
 attempt to circumvent these terms — immediately and automatically
-terminates all rights granted under Sections 1 and 8 with respect to
-the violator. Continued use after termination is unauthorized and may be
-subject to legal action.
+terminates all rights granted under Sections 1, 8 and 10 with respect
+to the violator. Continued use after termination is unauthorized and
+may be subject to legal action. Termination ends only the violator's
+own rights: anyone who received designated source code from the
+violator under Section 10 and complies with it keeps their rights.
 
 
 5. No warranty
@@ -124,7 +128,8 @@ This permission covers:
 This permission does NOT cover:
 
   - Modifying, forking, or redistributing the Work's own source or
-    binaries (those still require permission per Section 2)
+    binaries (those still require permission per Section 2, except
+    designated source code under Section 10)
   - Bundling KMH binaries inside an extension distribution —
     extensions must direct users to obtain KMH from the upstream
     official release
@@ -169,6 +174,101 @@ modified images, or commercial use (Section 2e).
 
 If any provision of this License is held to be unenforceable, the
 remaining provisions shall remain in full force and effect.
+
+
+10. Limited Legacy Source Code Reuse — Colony Nexus v1.4.0.1
+------------------------------------------------------------
+
+10.1 Scope
+
+This section grants limited additional permissions exclusively for
+designated source code published as part of the official Colony
+Nexus v1.4.0.1 release.
+
+These permissions apply only to files or specifically identified code
+sections listed in the accompanying REUSE-MANIFEST.md at the official
+v1.4.0.1 release tag.
+
+All other materials remain subject to the KMH Project Proprietary
+License.
+
+10.2 Permitted Use
+
+Notwithstanding the restrictions in Section 2, recipients may copy,
+modify, incorporate and redistribute designated source code for
+non-commercial purposes, including:
+
+  - RimWorld Together compatibility improvements.
+  - Multiplayer synchronization fixes.
+  - Performance and resource optimizations.
+  - Save integrity and recovery improvements.
+  - Networking, reliability and stability improvements.
+  - Independent mods and community projects incorporating designated
+    components.
+
+10.3 Conditions
+
+Recipients exercising these permissions must:
+
+  - Retain applicable copyright and attribution notices.
+  - Credit KNAPPE0 & Esa — World Splice Studios, while preserving
+    individual contributor attribution.
+  - Include a reference to the original Colony Nexus repository and
+    applicable release.
+  - Include this section with redistributed designated code and
+    identify substantial modifications.
+  - Preserve all applicable third-party licensing obligations.
+
+Redistribution of designated code must preserve these reuse
+conditions.
+
+10.4 Reserved Rights
+
+This permission does not authorize:
+
+  - Redistribution or publication of Colony Nexus as a complete or
+    substantially complete derivative product.
+  - Reuse of source code not explicitly designated in
+    REUSE-MANIFEST.md.
+  - Commercial exploitation without prior written authorization.
+  - Unauthorized use of project names, trademarks, logos or branding.
+  - Representing independent projects as official Colony Nexus
+    products.
+
+10.5 Version Limitation
+
+These additional permissions apply exclusively to the designated
+source code from Colony Nexus v1.4.0.1.
+
+They do not automatically extend to earlier releases, subsequent
+updates, Colony Nexus v2.0.0 or later versions, the Worldweave Engine,
+Colony Nexus Global, or any associated proprietary infrastructure.
+
+Future releases may be governed by different licensing terms.
+
+Permissions validly granted for designated v1.4.0.1 code remain
+applicable to that code, subject to compliance with this section.
+They do not grant access to subsequent modifications or
+implementations.
+
+10.6 Third-Party Rights
+
+These permissions apply only to material for which the copyright
+holders have authority to grant them. No rights are granted over
+RimWorld Together, RimWorld, Harmony or other third-party intellectual
+property beyond their respective licenses.
+
+10.7 Relationship to Existing Terms
+
+This section takes precedence over conflicting restrictions in
+Section 2 solely for the designated source code and permitted uses
+described above.
+
+Existing SDK and container permissions remain unaffected. The
+termination and warranty provisions also apply to permissions granted
+under this section.
+
+All other rights are reserved.
 
 
 END OF LICENSE

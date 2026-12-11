@@ -78,7 +78,9 @@ namespace KMHServerAddon.SubProtocol
                     server_id = KmhServerIdentity.Id, server_name = KmhServerIdentity.Name,
                     capabilities = KmhCapabilities.Manifest, admission_required = true, api_enabled = false,
                     enforcement_enabled = Features.Enforcement.EnforcementConfig.Current.Enabled,
-                    client_release = ClientRelease
+                    client_release = ClientRelease,
+                    identity_required = Features.Enforcement.EnforcementAdmission.AwaitingIdentity(client),
+                    session_nonce = Features.Global.KmhVerifiedPlayers.SessionNonceFor(client)
                 }));
                 return;
             }
@@ -231,7 +233,10 @@ namespace KMHServerAddon.SubProtocol
                     ServerLog.Error("Initial snapshot push failed", ex);
                 }
             }
-            else RefuseIncompatible(client, username, clientVersion);
+            else
+            {
+                RefuseIncompatible(client, username, clientVersion);
+            }
         }
 
         // Ends the hold on the client's own word. Guarded, or refusing twice re-enters Fail on a disconnecting client.

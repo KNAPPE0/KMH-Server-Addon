@@ -43,29 +43,36 @@ namespace KMHServerAddon.Features.Simulation
             return m != null && m.IsStatic && ps.Length == 2 && !ps[0].ParameterType.IsValueType && !ps[1].ParameterType.IsValueType ? m : null;
         }
 
+        // Without both patches a simulated account is refused at login rather than admitted unprotected.
+        internal static bool Installed { get; private set; }
+
         internal static void Install(Harmony harmony)
         {
-            Apply(harmony, ConnectedTarget(), nameof(OfflineIfSimulated), "UserManagerH.CheckIfUserIsConnected",
-                  "gifts, trades, aid and events sent to a simulated player while it is online are lost, not returned");
-            Apply(harmony, SessionTarget(), nameof(UnavailableIfSimulated), "PM_Synchronous.TryStartSynchronousSession",
-                  "an online visit or raid on a simulated player waits for an answer that never comes");
+            bool online = Apply(harmony, ConnectedTarget(), nameof(OfflineIfSimulated), "UserManagerH.CheckIfUserIsConnected");
+            bool session = Apply(harmony, SessionTarget(), nameof(UnavailableIfSimulated), "PM_Synchronous.TryStartSynchronousSession");
+            Installed = online && session;
         }
 
-        private static void Apply(Harmony harmony, MethodInfo target, string patch, string what, string without)
+        private static bool Apply(Harmony harmony, MethodInfo target, string patch, string what)
         {
             try
             {
                 if (target == null)
                 {
-                    // Only a server running simulated players needs this, so the rest are not warned.
-                    string line = $"Simulated players: this RWT build has no {what} - {without}.";
-                    if (SimulatedAccounts.All().Count > 0) ServerLog.Warn(line); else ServerLog.Diag(line);
-                    return;
+                    ServerLog.Warn($"Simulated players: this RWT build has no {what} - simulated accounts are refused at login.");
+                    return false;
                 }
                 harmony.Patch(target, prefix: new HarmonyMethod(typeof(SimulatedColonyGate), patch));
+                return true;
             }
-            catch (Exception ex) { ServerLog.Warn($"Simulated players: patching {what} threw ({ex.Message}) - {without}."); }
+            catch (Exception ex)
+            {
+                ServerLog.Warn($"Simulated players: patching {what} threw ({ex.Message}) - simulated accounts are refused at login.");
+                return false;
+            }
         }
+
+        internal static void InstalledForTest(bool installed) => Installed = installed;
 
         // Not "Prefix": applied by hand, and PatchAll would take that name as a patch.
         internal static bool OfflineIfSimulated(string __0, ref bool __result)

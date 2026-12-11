@@ -591,6 +591,7 @@ namespace KMHServerAddon.Features.Guilds
             public long   TreasurySilver;
             public bool   OpenJoin;
             public bool   AllSimulated;   // every member is a playtest account, so the boards can leave it out
+            public int    RankedMembers;
         }
         // A modified client can ask for the leaderboard at will, so without this cache each request is a full
         // cross-store aggregate; a ranking a few seconds old is imperceptible.
@@ -607,6 +608,19 @@ namespace KMHServerAddon.Features.Guilds
         // One person in it makes it a real guild; an empty one is never counted as simulated.
         internal static bool AllSimulated(List<string> members)
             => members != null && members.Count > 0 && members.TrueForAll(Simulation.SimulatedAccounts.IsSimulated);
+
+        // Verified people, once per Global account; a guild of simulated or unverified names ranks nowhere.
+        internal static int RankedMembers(List<string> members)
+        {
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string m in members ?? new List<string>())
+            {
+                if (string.IsNullOrEmpty(m) || Simulation.SimulatedAccounts.IsSimulated(m)) continue;
+                string id = Global.KmhKnownIdentities.IdFor(m);
+                if (id.Length > 0 && Global.KmhKnownIdentities.HasPlayed(m)) ids.Add(id);
+            }
+            return ids.Count;
+        }
 
         internal static List<GuildSummary> ComputeLeaderboard(DateTime nowUtc)
         {
@@ -634,6 +648,7 @@ namespace KMHServerAddon.Features.Guilds
                 GuildSummary row = rows[i];
                 row.TreasurySilver = Treasury.TreasuryStore.GetGuildSilver(row.Name);
                 row.AllSimulated = AllSimulated(memberNames[i]);
+                row.RankedMembers = RankedMembers(memberNames[i]);
                 rows[i] = row;
             }
 

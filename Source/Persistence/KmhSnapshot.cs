@@ -453,7 +453,7 @@ namespace KMHServerAddon.Persistence
                 reply(needsReview
                     ? "  requires_admin_review = TRUE (guild/escrow/legacy/partial/pending item state involved)."
                     : "  requires_admin_review = false (personal, fully-proven state).");
-                reply("Preview only - nothing changed. Per-player restore with anti-exploit reconciliation is a deliberate follow-up (not auto-applied).");
+                reply("Preview only - nothing changed. One player cannot be restored alone; 'kmh restore' brings back a whole backup.");
             }
             catch (Exception ex) { reply($"Preview failed: {ex.Message}"); }
         }

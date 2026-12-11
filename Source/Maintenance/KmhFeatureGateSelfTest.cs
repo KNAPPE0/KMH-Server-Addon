@@ -14,6 +14,8 @@ namespace KMHServerAddon.Maintenance
             "kmh.hello", "kmh.ping", "kmh.pong", "kmh.notice", "kmh.notify", "kmh.op.result",   // lifecycle
             "kmh.unchanged",                                                    // stands in for the reply to a request already gated
             "kmh.delivery",                                                     // receipt for value already debited
+            "kmh.rwt.transfer.",                                                // receipts for RWT gifts in flight; off would strand them
+            "kmh.rwt.market.",                                                  // marks for RWT market deliveries in flight; off would undo them
             "kmh.item_labels", "kmh.item_values", "kmh.condition_defs",         // catalog intake
             "kmh.colony.report", "kmh.debug",                                   // telemetry
             "kmh.enforcement",                                                  // admin config, must always work

@@ -506,6 +506,50 @@ namespace KMHServerAddon.Maintenance
                 finally { SubProtocol.KmhRouter.OutboundForTest = hadOut; }
             });
 
+            Check("Enforcement: on the RWT chat fallback a profile or media push counts what still waits in RWT's own queue", () =>
+            {
+                ServerClient c = Client(Fresh("paceq"));
+                var prop = HarmonyLib.AccessTools.Property(typeof(Listener), "PacketQueue");
+                if (prop == null) return (false, "RWT's listener has no PacketQueue");
+                object listener = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Listener));
+                object queue = Activator.CreateInstance(prop.PropertyType);
+                Type kv = prop.PropertyType.GetGenericArguments()[0];
+                System.Reflection.MethodInfo enqueue = prop.PropertyType.GetMethod("Enqueue");
+                for (int i = 0; i < 3; i++)
+                    enqueue.Invoke(queue, new[] { Activator.CreateInstance(kv, (byte)14, new PKT_Chat { Username = "x", Message = new string('a', 40_000) }) });
+                prop.SetValue(listener, queue);
+                HarmonyLib.Traverse.Create(c).Property("Listener").SetValue(listener);
+                long seen = Features.Enforcement.EnforcementHandler.Outbox(c), media = Features.Media.KmhMediaHandler.Outbox(c);
+                return (seen >= 120_000 && media >= 120_000, $"profile pacing counted {seen}, media pacing {media} bytes waiting in RWT's queue (3 chat packets of 40,000)");
+            });
+
+            Check("Enforcement: a large control message from a held player arrives in fragments, over chat with the fallback off too", () =>
+            {
+                ServerClient c = Client(Fresh("heldfrag"));
+                Features.Enforcement.EnforcementAdmission.HoldDeniedForTest(c);
+                // Boot registers the ping handler; the runner never boots.
+                if (!SubProtocol.KmhRouter.IsRegistered(SubProtocol.KmhProtocol.Kind.Ping))
+                    SubProtocol.KmhRouter.RegisterHandler(SubProtocol.KmhProtocol.Kind.Ping, (Action<ServerClient, SubProtocol.KmhEnvelope>)Delegate.CreateDelegate(typeof(Action<ServerClient, SubProtocol.KmhEnvelope>),
+                        typeof(SubProtocol.KmhHandshakeHandler).GetMethod("OnPing", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)));
+                string wire = new SubProtocol.KmhEnvelope(SubProtocol.KmhProtocol.Kind.Ping, new { pad = new string('p', 150_000) }).Serialize();
+                List<SubProtocol.KmhEnvelope> parts = SubProtocol.KmhFragments.Split(SubProtocol.KmhProtocol.Kind.Ping, wire, SubProtocol.KmhRouter.MaxEnvelopeBytes);
+                var heard = new List<string>();
+                var hadOut = SubProtocol.KmhRouter.OutboundForTest;
+                var prev = Features.Transport.TransportConfig.ApplyForTest(new Features.Transport.TransportConfig { AllowChatTransportFallback = false });
+                try
+                {
+                    SubProtocol.KmhRouter.OutboundForTest = (cl, kind, data) => { if (ReferenceEquals(cl, c)) heard.Add(kind); };
+                    foreach (SubProtocol.KmhEnvelope part in parts ?? new List<SubProtocol.KmhEnvelope>()) SubProtocol.KmhRouter.HandleInbound(c, part, overChat: true);
+                }
+                finally
+                {
+                    SubProtocol.KmhRouter.OutboundForTest = hadOut;
+                    Features.Transport.TransportConfig.ApplyForTest(prev);
+                }
+                bool held = Features.Enforcement.EnforcementAdmission.IsHeld(c), answered = heard.Contains(SubProtocol.KmhProtocol.Kind.Pong);
+                return (held && (parts?.Count ?? 0) > 1 && answered, $"held={held}, {parts?.Count ?? 0} fragment(s), answered={answered}");
+            });
+
             Check("Staff: a name RWT keeps as a separate account is not the owner, on a Turkish host too", () =>
             {
                 var owners = new List<string> { "Iris" };
@@ -664,11 +708,13 @@ namespace KMHServerAddon.Maintenance
                 {
                     var banned = Client(name);
                     Features.Moderation.BanStore.Add(new Features.Moderation.BanEntry { Username = name, AtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds() }, out _);
-                    bool held = !Features.Enforcement.EnforcementAdmission.HoldPostLoginForTest(banned);
-                    bool enforcing = Features.Enforcement.EnforcementConfig.Current.Enabled;
+                    bool held = !Features.Enforcement.EnforcementAdmission.HoldPostLoginForTest(banned)
+                             && Features.Enforcement.EnforcementAdmission.WasRefused(banned);
+                    // Everyone else waits for sign-in at the same point, which is a hold, never a refusal.
                     var free = Client(Fresh("lfree"));
-                    bool freeProceeds = enforcing || Features.Enforcement.EnforcementAdmission.HoldPostLoginForTest(free);
-                    return (held && freeProceeds, $"bannedStopped={held} unbannedProceeds={freeProceeds} enforcement={enforcing}");
+                    bool freeWaits = !Features.Enforcement.EnforcementAdmission.HoldPostLoginForTest(free)
+                                  && !Features.Enforcement.EnforcementAdmission.WasRefused(free);
+                    return (held && freeWaits, $"bannedStopped={held} unbannedWaitsUnrefused={freeWaits}");
                 }
                 finally { Features.Moderation.BanStore.Remove(name, out _); }
             });
@@ -729,8 +775,10 @@ namespace KMHServerAddon.Maintenance
                     var free = Client(Fresh("ldok"));
                     SubProtocol.KmhHandshakeHandler.HelloAckForTest(free, ack);
                     bool freeCompatible = SubProtocol.KmhHandshakeHandler.IsCompatible(free);
-                    return (installed && patched && held && !compatible && freeCompatible,
-                            $"installed={installed} prefix on RWT={patched} held={held} deniedCompatibleAfterAck={compatible} otherCompatible={freeCompatible}");
+                    bool stops = StopsStart(false) && !StopsStart(true);
+                    bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Enforcement.EnforcementAdmission", "Install").Contains("Require");
+                    return (installed && patched && held && !compatible && freeCompatible && stops && wired,
+                            $"installed={installed} prefix on RWT={patched} held={held} deniedCompatibleAfterAck={compatible} otherCompatible={freeCompatible} missingStopsStart={stops} required={wired}");
                 }
                 finally { SubProtocol.KmhRouter.OutboundForTest = hadOut; harmony.UnpatchAll(id); }
             });
@@ -789,22 +837,25 @@ namespace KMHServerAddon.Maintenance
                     var info = target == null ? null : HarmonyLib.Harmony.GetPatchInfo(target);
                     bool patched = info != null && System.Linq.Enumerable.Any(info.Postfixes, p => p.owner == id);
                     bool list = RwtCompat.UserStoreMethod("GetAllUserFiles", 0) != null;
-                    return (installed && patched && list, $"installed={installed} postfix on RWT={patched} account list={list}");
+                    bool required = KmhIlReader.CallsMadeBy("KMHServerAddon.Main_", "RunKmhBoot").Contains("Require");
+                    return (installed && patched && list && required, $"installed={installed} postfix on RWT={patched} account list={list} missingStopsStart={required}");
                 }
                 finally { harmony.UnpatchAll(id); }
             });
 
-            Check("Accounts: two accounts already sharing a vault are both held at login, a lone one is not", () =>
+            Check("Accounts: two accounts already sharing a vault are both refused at login, a lone one is not", () =>
             {
                 Features.Identity.StaffRegistry.AccountsForTest(new Dictionary<string, Features.Identity.StaffRegistry.RwtAccount>(StringComparer.Ordinal)
                     { ["µark"] = default, ["μark"] = default, ["solo"] = default });
                 try
                 {
                     var twin = Client("μark");
-                    bool held = !Features.Enforcement.EnforcementAdmission.HoldPostLoginForTest(twin) && Features.Enforcement.EnforcementAdmission.IsHeld(twin);
-                    bool enforcing = Features.Enforcement.EnforcementConfig.Current.Enabled;
-                    bool loneProceeds = enforcing || Features.Enforcement.EnforcementAdmission.HoldPostLoginForTest(Client("solo"));
-                    return (held && loneProceeds, $"twin held={held} lone proceeds={loneProceeds} enforcement={enforcing}");
+                    bool held = !Features.Enforcement.EnforcementAdmission.HoldPostLoginForTest(twin) && Features.Enforcement.EnforcementAdmission.IsHeld(twin)
+                             && Features.Enforcement.EnforcementAdmission.WasRefused(twin);
+                    var lone = Client("solo");
+                    Features.Enforcement.EnforcementAdmission.HoldPostLoginForTest(lone);
+                    bool loneNotRefused = !Features.Enforcement.EnforcementAdmission.WasRefused(lone);
+                    return (held && loneNotRefused, $"twin refused={held} lone not refused={loneNotRefused}");
                 }
                 finally { Features.Identity.StaffRegistry.AccountsForTest(null); }
             });
@@ -1225,6 +1276,12 @@ namespace KMHServerAddon.Maintenance
             int b = src.IndexOf(then, a, StringComparison.Ordinal);
             int c = b < 0 ? -1 : src.IndexOf(before, b, StringComparison.Ordinal);
             return b > a && c > b;
+        }
+
+        private static bool StopsStart(bool installed)
+        {
+            try { Features.Enforcement.EnforcementAdmission.Require(installed, "selftest"); return false; }
+            catch (InvalidOperationException) { return true; }
         }
 
         // RWT generations differ: a Username property on newer builds, a _username field on older ones.

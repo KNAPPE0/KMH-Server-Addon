@@ -185,9 +185,9 @@ namespace KMHServerAddon.Setup
                 WriteJson(path, o, keepBackup: false);
             }
             bool listed = (bool?)ReadJson(KmhConfigPath(dir, "Global"))?["Enabled"] == true;
-            if (c.GlobalIdentity) io.Ok("Guild Federation on: this server registers a private, unlisted identity with Colony Nexus Global at its first start");
-            else if (listed) io.Ok("Guild Federation off. The server is still listed on Colony Nexus Global ('kmh global setup'), which keeps contacting it; 'kmh global disable' in the console stops that.");
-            else io.Ok("Guild Federation off: this server does not contact Colony Nexus Global");
+            if (c.GlobalIdentity) io.Ok("Registered privately: this server registers an unlisted identity with Colony Nexus Global at its first start, so players can sign in");
+            else if (listed) io.Ok("Private identity and Guild Federation off. The server is still listed on Colony Nexus Global ('kmh global setup'), so players can sign in; 'kmh global disable' in the console stops that.");
+            else io.Warn("Not registered: players cannot sign in, so nobody can join. 'kmh global private' in the console registers the server later");
         }
 
         // After the first start generated every Colony Nexus file, only the values the owner chose are changed.

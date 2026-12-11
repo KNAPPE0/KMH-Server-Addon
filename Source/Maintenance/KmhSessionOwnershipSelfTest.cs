@@ -20,6 +20,7 @@ namespace KMHServerAddon.Maintenance
             ServerClient c = new ServerClient(null, null, createListener: false);
             VerifiedField.SetValue(c, true);
             c.GetData<UserFile>(new UserFile { Username = username });
+            Features.Enforcement.EnforcementAdmission.AdmitUnheldForTest(c);
             return c;
         }
 

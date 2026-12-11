@@ -885,6 +885,17 @@ namespace KMHServerAddon.Features.PlayerStats
             UpdateEntry(username, e => { e.SalesEarned += delta; e.MarketplaceSales += 1; });
         }
 
+        // A two-party stat counts only between two different accounts Global verified, neither simulated: two names of one
+        // account, or a name nobody verified, would rank a player on trades with themself. An empty party is the server's own.
+        internal static bool CountsBetween(string a, string b)
+        {
+            if (Simulation.SimulatedAccounts.IsSimulated(a) || Simulation.SimulatedAccounts.IsSimulated(b)) return false;
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return true;
+            string ia = Global.KmhKnownIdentities.IdFor(a), ib = Global.KmhKnownIdentities.IdFor(b);
+            return ia.Length > 0 && ib.Length > 0 && !string.Equals(ia, ib, StringComparison.Ordinal)
+                && Global.KmhKnownIdentities.HasPlayed(a) && Global.KmhKnownIdentities.HasPlayed(b);
+        }
+
         public static void RecordContractCompleted(string username, string kind)
         {
             if (string.IsNullOrEmpty(username)) return;

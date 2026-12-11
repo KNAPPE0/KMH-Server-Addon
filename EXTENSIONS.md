@@ -600,7 +600,10 @@ welcome to:
 You may **not**:
 
 - Modify, fork, or redistribute KMH source itself without
-  permission from KNAPPE0 / KMH (see LICENSE)
+  permission from KNAPPE0 / KMH (see LICENSE). The one exception is the
+  v1.4.0.1 code listed in REUSE-MANIFEST.md, which LICENSE section 10
+  opens for non-commercial reuse; it is separate from the SDK and does
+  not change these extension terms.
 - Bundle KMH binaries inside your extension distribution - point
   users at the upstream KMH release instead
 

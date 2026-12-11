@@ -40,8 +40,8 @@ namespace KMHServerAddon.Maintenance
         {
             _state = KmhReadyState.Failed;
             _why = why ?? "";
-            string line = $"{Constants.LogPrefix} Colony Nexus is NOT operational: {Describe()}. Player value moves are "
-                        + "refused; admin repair is still available. Fix the cause and restart.";
+            string line = $"{Constants.LogPrefix} Colony Nexus is NOT operational: {Describe()}. Every player is refused at "
+                        + "login; admin repair is still available. Fix the cause and restart.";
             // Not through ServerLog: it reaches RWT's Printer, and a mismatched Printer signature is exactly this boot failure.
             try { Diagnostics.KmhLogSink.Write($"[{System.DateTime.UtcNow:O}] [error] {line}"); } catch { }
             try { System.Console.Error.WriteLine(line); } catch { }

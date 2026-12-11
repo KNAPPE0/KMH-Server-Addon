@@ -169,6 +169,7 @@ namespace KMHServerAddon.Features.Guilds
                     if (!KmhRouter.IsRegistered(KmhProtocol.Kind.GuildWithdrawItem)) GuildHandler.Register();
                     var c = new ServerClient(null, null, createListener: false);
                     c.GetData<UserFile>(new UserFile { Username = o });
+                    Features.Enforcement.EnforcementAdmission.AdmitUnheldForTest(c);
                     KmhHandshakeHandler.MarkCompatible(c);
                     int grants = 0;
                     KmhRouter.OutboundForTest = (cl, kind, data) => { if (cl == c && kind == KmhProtocol.Kind.TreasuryGrant) grants++; };

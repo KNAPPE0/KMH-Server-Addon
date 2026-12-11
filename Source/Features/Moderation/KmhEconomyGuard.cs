@@ -118,11 +118,11 @@ namespace KMHServerAddon.Features.Moderation
             return sum;
         }
 
-        // 0 = no limit. Simulated accounts are run by the server itself, so they are never limited.
+        // 0 = no limit. Simulated accounts get no exemption: they are limited like anyone.
         public static long LimitFor(string user, out bool newPlayer)
         {
             newPlayer = false;
-            if (string.IsNullOrWhiteSpace(user) || Simulation.SimulatedAccounts.IsSimulated(user)) return 0;
+            if (string.IsNullOrWhiteSpace(user)) return 0;
             Economy.AntiCheatRules ac = Economy.EconomyConfig.Current.AntiCheat;
             // Connected time is measured by the server; the client's own play-time figure is not trusted here.
             newPlayer = ac.NewPlayerHours > 0
@@ -304,6 +304,8 @@ namespace KMHServerAddon.Features.Moderation
                 case KmhProtocol.Kind.DebugLog:
                 case KmhProtocol.Kind.NotifyAck:
                 case KmhProtocol.Kind.DeliveryAck:
+                case KmhProtocol.Kind.RwtTransferAck:
+                case KmhProtocol.Kind.RwtTransferReady:
                 case KmhProtocol.Kind.MailMarkRead:
                 case KmhProtocol.Kind.MailDelete:
                 case KmhProtocol.Kind.MailDecline:

@@ -143,7 +143,7 @@ foreach ($rid in $expected) {
     try {
         # Multi-file zips ship the image libraries loose (deploy.ps1 checks single-file); every zip needs the notices.
         $names = @($zip.Entries | ForEach-Object { $_.FullName })
-        $mustShip = @("THIRD-PARTY-NOTICES.txt", "LICENSE", "PRIVACY.md", "SECURITY.md", "KMH-Data/README.txt", $(if ($rid -like "win-*") { "Setup Colony Nexus Server.cmd" } else { "setup.sh" }))
+        $mustShip = @("THIRD-PARTY-NOTICES.txt", "LICENSE", "REUSE-MANIFEST.md", "PRIVACY.md", "SECURITY.md", "KMH-Data/README.txt", $(if ($rid -like "win-*") { "Setup Colony Nexus Server.cmd" } else { "setup.sh" }))
         if ($rid -like "*-selfcontained") { $mustShip += @("SixLabors.Fonts.dll", "SixLabors.ImageSharp.Drawing.dll", "SixLabors.ImageSharp.dll",
                                                             "SixLabors.PolygonClipper.dll", "System.IO.Hashing.dll",
                                                             "DOTNET-RUNTIME-LICENSE.TXT", "DOTNET-RUNTIME-THIRD-PARTY-NOTICES.TXT") }
@@ -177,6 +177,10 @@ if ($stale.Count -gt 0) {
     throw "Release packages are not current: $($stale -join ', '). Rebuild the full matrix before publishing."
 }
 Write-Host "[release] All $($expected.Count) targets verified current from their packaged binaries." -ForegroundColor Green
+
+Write-Host ""
+Write-Host "==== Admission hook verification ====" -ForegroundColor Cyan
+& (Join-Path $PSScriptRoot "tools\Test-AdmissionHooks.ps1") -ReleaseDir $releases -Version $version
 
 Write-Host ""
 Write-Host "==== Setup bootstrap scripts ====" -ForegroundColor Cyan

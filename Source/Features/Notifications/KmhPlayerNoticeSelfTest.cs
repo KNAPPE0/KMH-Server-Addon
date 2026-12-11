@@ -53,6 +53,7 @@ namespace KMHServerAddon.Features.Notifications
         {
             var c = new ServerClient(null, null, createListener: false);
             c.GetData<UserFile>(new UserFile { Username = user });
+            Features.Enforcement.EnforcementAdmission.AdmitUnheldForTest(c);
             KmhHandshakeHandler.MarkCompatible(c);
             return c;
         }

@@ -40,7 +40,7 @@ passed=0
 failed=0
 
 base=(--label "cn-test=$RUN" --cap-drop ALL --security-opt no-new-privileges:true --tmpfs "/tmp:exec,mode=1777,size=256m"
-      -e "KMH_SERVER_NAME=Colony Nexus image test" -e KMH_OWNER=cntest -e "KMH_GAME_PORT=$GAME" -e "KMH_API_PORT=$API"
+      -e "KMH_SERVER_NAME=Colony Nexus image test" -e KMH_OWNER=cntest -e KMH_GLOBAL_IDENTITY=false -e "KMH_GAME_PORT=$GAME" -e "KMH_API_PORT=$API"
       -v "$RWT_ZIP:/import/rwt.zip:ro" -e KMH_RWT_ZIP=/import/rwt.zip)
 
 ok()    { passed=$((passed + 1)); echo "PASS $*"; }
@@ -116,10 +116,10 @@ check "labels name the source repository" matches "$(label source)" '^https://gi
 check "labels name a licence" nonempty "$(label licenses)"
 version="$(docker run --rm --network none "$IMAGE" version)"
 echo "   version $version, $(cfg '{{.Size}}') bytes"
-check "reports a release version" matches "$version" '^[0-9]+\.[0-9]+\.[0-9]+\+rel-[0-9]+$'
-check "ships the privacy policy, security policy, licence, notices and Docker guide" \
+check "reports a release version" matches "$version" '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?\+rel-[0-9]+$'
+check "ships the privacy policy, security policy, licence, reuse manifest, notices and Docker guide" \
     docker run --rm --network none --entrypoint bash "$IMAGE" -c \
-    'cd /usr/share/doc/colony-nexus && for f in PRIVACY.md SECURITY.md LICENSE THIRD-PARTY-NOTICES.txt DOCKER.md; do [ -s "$f" ] || exit 1; done'
+    'cd /usr/share/doc/colony-nexus && for f in PRIVACY.md SECURITY.md LICENSE REUSE-MANIFEST.md THIRD-PARTY-NOTICES.txt DOCKER.md; do [ -s "$f" ] || exit 1; done'
 check "no development paths in the image's own files" \
     docker run --rm --network none --entrypoint bash "$IMAGE" -c \
     '! grep -rIlE "[A-Za-z]:[\\\\][A-Za-z]|/home/[a-z0-9_-]+/" /usr/share/doc/colony-nexus /usr/local/bin/colony-nexus /opt/colony-nexus/colony-nexus-setup.sh /opt/colony-nexus/VERSION'
@@ -222,7 +222,7 @@ if [ -n "$OLD_PKG" ]; then
         wait $pid || true
         [ -f KMH-Data/status.json ] || { tail -n 40 /tmp/old.log; exit 1; }
         jq -r .LastBuildVersion KMH-Data/.kmh-meta.json'
-    old_version="$(vsh "$old" "$prepare" -v "$OLD_PKG:/import/old.zip:ro" -v "$OLD_RWT:/import/old-rwt.zip:ro" --tmpfs "/tmp:exec,mode=1777,size=256m" 2>&1 | tail -n 1)" || true
+    old_version="$(vsh "$old" "$prepare" -v "$OLD_PKG:/import/old.zip:ro" -v "$OLD_RWT:/import/old-rwt.zip:ro" --tmpfs "/tmp:exec,mode=1777,size=256m" 2>&1 | grep -E "^[0-9]" | tail -n 1)" || true
     echo "   old server ran as $old_version"
     check "the older server ran once and wrote its data" matches "$old_version" '^[0-9]'
     start "$RUN-c" "$old"

@@ -71,6 +71,8 @@ namespace KMHServerAddon.Features.Leaderboards
                     string hb = SubProtocol.KmhEnvelope.Hashed(SubProtocol.KmhProtocol.Kind.LeaderboardsSnapshot, b).Hash;
                     bool kept = ReferenceEquals(a, b) && ha == hb && a.GeneratedUnix > 0;
 
+                    Global.KmhKnownIdentities.Learn(who, "selftest-global-" + who, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                    Global.KmhKnownIdentities.NotePlayed(who, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
                     PlayerStatsStore.EnsurePlayer(who);
                     PlayerStatsStore.AddSalesEarned(who, 12345);
                     LeaderboardEngine.ForgetCacheForTest();
@@ -106,36 +108,237 @@ namespace KMHServerAddon.Features.Leaderboards
                 return (got == "1:ann 2:bea" && b.Total == 2, got);
             });
 
-            Check("leaderboards: simulated accounts stay off the boards while unranked, rank when allowed, and always read as SIM", () =>
+            Check("leaderboards: simulated accounts never rank whatever their file says, and a guild ranks on verified people once per account", () =>
             {
                 var file = new Simulation.SimulatedAccountsFile { ExcludeFromRankings = true, Accounts = new List<string> { " Sim_Ada ", "" } };
+                long at = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                // Fresh ids each run: the store outlives a run and refreshes a name at most daily.
+                string run = Guid.NewGuid().ToString("N").Substring(0, 6), annId = "selftest-global-ann-" + run;
+                Global.KmhKnownIdentities.Learn("ann", annId, at);
+                Global.KmhKnownIdentities.Learn("bea", "selftest-global-bea-" + run, at);
+                Global.KmhKnownIdentities.Learn("sim_ada", "selftest-global-sim-" + run, at);
+                foreach (string who in new[] { "ann", "bea", "sim_ada" }) Global.KmhKnownIdentities.NotePlayed(who, at);
                 using (Simulation.SimulatedAccounts.UseForTest(file))
                 {
                     string Board()
                     {
                         LeaderboardEngine.Inputs inputs = Players(("ann", 300), ("sim_ada", 900), ("bea", 200));
                         inputs.Hidden = LeaderboardEngine.HiddenNow();
-                        inputs.HideSimulatedGuilds = Simulation.SimulatedAccounts.ExcludesFromRankings;
                         inputs.GuildRows.Add(new Guilds.GuildStore.GuildSummary { Name = "Bots", MemberCount = 9, AllSimulated = true });
-                        inputs.GuildRows.Add(new Guilds.GuildStore.GuildSummary { Name = "Mixed", MemberCount = 3 });
-                        string guilds = string.Join(",", LeaderboardEngine.Build(LeaderboardCatalog.Find(LeaderboardCatalog.GuildMembers), inputs).Rows.Select(x => x.Name));
+                        inputs.GuildRows.Add(new Guilds.GuildStore.GuildSummary { Name = "Mixed", MemberCount = 3, RankedMembers = 2 });
+                        string guilds = string.Join(",", LeaderboardEngine.Build(LeaderboardCatalog.Find(LeaderboardCatalog.GuildMembers), inputs).Rows.Select(x => $"{x.Name}={x.Value}"));
                         return string.Join(" ", LeaderboardEngine.Build(LeaderboardCatalog.Find("trade"), inputs).Rows.Select(x => $"{x.Rank}:{x.Name}")) + " | " + guilds;
                     }
                     string off = Board();
                     file.ExcludeFromRankings = false;
-                    string on = Board();
+                    string asked = Board();
                     string roles = Simulation.SimulatedAccounts.WithRoles("Sim_Ada:admin;Boss:owner");
                     string badges = Simulation.SimulatedAccounts.WithBadge("");
-                    bool ok = off == "1:ann 2:bea | Mixed" && on == "1:sim_ada 2:ann 3:bea | Bots,Mixed" && roles == "Sim_Ada:admin;Boss:owner;Sim_Ada:sim"
+                    bool ok = off == "1:ann 2:bea | Mixed=2" && asked == off && roles == "Sim_Ada:admin;Boss:owner;Sim_Ada:sim"
                            && badges == "sim:SIM:929bab" && !Simulation.SimulatedAccounts.IsSimulated("ann")
                            && !Simulation.SimulatedAccounts.IsPerson("SIM_ADA") && Simulation.SimulatedAccounts.IsPerson("ann")
                            && !Simulation.SimulatedAccounts.IsPerson("");
+                    string alt = "selftest_lbalt_" + Guid.NewGuid().ToString("N").Substring(0, 6), nobody = alt + "_x";
+                    Global.KmhKnownIdentities.Learn(alt, annId, at);
+                    Global.KmhKnownIdentities.NotePlayed(alt, at);
+                    string idle = alt + "_i";
+                    Global.KmhKnownIdentities.Learn(idle, "selftest-global-idle-" + alt, at);
+                    int ranked = Guilds.GuildStore.RankedMembers(new List<string> { "SIM_ADA", "ann", "bea", alt, nobody, idle, "" });
                     bool guildRule = Guilds.GuildStore.AllSimulated(new List<string> { "SIM_ADA" })
                                   && !Guilds.GuildStore.AllSimulated(new List<string> { "sim_ada", "ann" })
-                                  && !Guilds.GuildStore.AllSimulated(new List<string>())
-                                  && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Guilds.GuildHandler", "OnLeaderboardRequest").Contains("set_AllSimulated");
-                    return (ok && guildRule, $"unranked '{off}', ranked '{on}', roles '{roles}', badges '{badges}', guild rule {guildRule}");
+                                  && ranked == 2 && Guilds.GuildStore.RankedMembers(new List<string> { "sim_ada" }) == 0
+                                  && Guilds.GuildStore.RankedMembers(new List<string> { idle }) == 0
+                                  && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Guilds.GuildStore", "ComputeLeaderboard", 1).Contains("RankedMembers");
+                    return (ok && guildRule, $"default '{off}', file asks to rank '{asked}', roles '{roles}', badges '{badges}', ranked members {ranked}, guild rule {guildRule}");
                 }
+            });
+
+            Check("leaderboards: one row per Global account, its most recently verified name; trades and contracts count only between two accounts", () =>
+            {
+                string salt = Guid.NewGuid().ToString("N").Substring(0, 6), a1 = "selftest_lba1_" + salt, a2 = "selftest_lba2_" + salt,
+                       b = "selftest_lbb_" + salt, nobody = "selftest_lbn_" + salt, id = "selftest-global-a-" + salt;
+                long at = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                Global.KmhKnownIdentities.Learn(a1, id, at - 100);
+                Global.KmhKnownIdentities.Learn(a2, id, at);
+                Global.KmhKnownIdentities.Learn(b, "selftest-global-b-" + salt, at);
+                foreach (string who in new[] { a1, a2, b }) Global.KmhKnownIdentities.NotePlayed(who, at);
+                string idle = "selftest_lbi_" + salt;
+                Global.KmhKnownIdentities.Learn(idle, "selftest-global-i-" + salt, at);
+                LeaderboardEngine.Inputs inputs = Players((a1, 900), (a2, 300), (b, 200), (nobody, 800), (idle, 700));
+                inputs.Hidden = LeaderboardEngine.HiddenNow();
+                string got = string.Join(" ", LeaderboardEngine.Build(LeaderboardCatalog.Find("trade"), inputs).Rows.Select(x => $"{x.Rank}:{x.Name}"));
+                var file = new Simulation.SimulatedAccountsFile { Accounts = new List<string> { b } };
+                bool pairs = PlayerStatsStore.CountsBetween(a2, b) && !PlayerStatsStore.CountsBetween(a1, a2)
+                          && !PlayerStatsStore.CountsBetween(a1, nobody) && PlayerStatsStore.CountsBetween(a1, "")
+                          && !PlayerStatsStore.CountsBetween(a2, idle) && !PlayerStatsStore.CountsBetween(idle, b);
+                using (Simulation.SimulatedAccounts.UseForTest(file)) pairs &= !PlayerStatsStore.CountsBetween(a2, b);
+                bool wired = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Marketplace.MarketplaceStore", "Buy", 7).Contains("CountsBetween")
+                          && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Quests.QuestStore", "Approve").Contains("CountsBetween");
+                return (got == $"1:{a2} 2:{b}" && pairs && wired, $"board '{got}', pairs {pairs}, market wired {wired}");
+            });
+
+            Check("leaderboards: a person ranks only once Global has confirmed the account and this server saw its game run, and the row is kept", () =>
+            {
+                string salt = Guid.NewGuid().ToString("N").Substring(0, 6), known = "selftest_lbk_" + salt, unknown = "selftest_lbu_" + salt,
+                       signedOnly = "selftest_lbs_" + salt, moved = "selftest_lbm_" + salt;
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), before = now - 2 * 86400;
+                Global.KmhKnownIdentities.Learn(known, "selftest-global-" + known, before);
+                Global.KmhKnownIdentities.NotePlayed(known, before);
+                Global.KmhKnownIdentities.Learn(known, "selftest-global-" + known, now);
+                Global.KmhKnownIdentities.Learn(moved, "selftest-global-" + moved, before);
+                Global.KmhKnownIdentities.NotePlayed(moved, before);
+                Global.KmhKnownIdentities.Learn(moved, "selftest-global-other-" + moved, now);
+                Global.KmhKnownIdentities.Learn(signedOnly, "selftest-global-" + signedOnly, now);
+                LeaderboardEngine.Inputs inputs = Players((known, 300), (unknown, 900), (signedOnly, 600), (moved, 500));
+                inputs.Hidden = LeaderboardEngine.HiddenNow();
+                string got = string.Join(" ", LeaderboardEngine.Build(LeaderboardCatalog.Find("trade"), inputs).Rows.Select(x => $"{x.Rank}:{x.Name}"));
+                return (got == "1:" + known && inputs.Players.Count == 4, got);
+            });
+
+            Check("active time: only played seconds a verified session's own saves show, at rates a running game reaches, are credited", () =>
+            {
+                var c = new ServerClient(null, null, createListener: false);
+                string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "kmh-evidence-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                long t0 = DateTime.UtcNow.Ticks, sec = TimeSpan.TicksPerSecond;
+                KmhGameplayEvidence.SaveClock Clock(long ticks, double played) => new KmhGameplayEvidence.SaveClock { Ticks = ticks, Interacting = played };
+                try
+                {
+                    var V = new List<KmhGameplayEvidence.Verdict>();
+                    V.Add(KmhGameplayEvidence.NoteSave(c, Clock(0, 0), Clock(6000, 100), t0));
+                    KmhGameplayEvidence.Begin(c, t0);
+                    V.Add(KmhGameplayEvidence.NoteSave(c, Clock(1000, 50), Clock(37000, 170), t0 + 600 * sec));
+                    int credit = KmhGameplayEvidence.Credit(c, 500), after = KmhGameplayEvidence.Credit(c, 10);
+                    bool playing = KmhGameplayEvidence.Playing(c, t0 + 600 * sec);
+                    V.Add(KmhGameplayEvidence.NoteSave(c, null, Clock(37000, 170), t0 + 900 * sec));
+                    V.Add(KmhGameplayEvidence.NoteSave(c, null, Clock(91000, 170), t0 + 1200 * sec));
+                    bool afk = KmhGameplayEvidence.Running(c) && !KmhGameplayEvidence.Playing(c, t0 + 4000 * sec);
+                    V.Add(KmhGameplayEvidence.NoteSave(c, null, Clock(92000, 1070), t0 + 1500 * sec));
+                    V.Add(KmhGameplayEvidence.NoteSave(c, null, Clock(92000 + 400_000, 1080), t0 + 1800 * sec));
+                    V.Add(KmhGameplayEvidence.NoteSave(c, null, Clock(10, 1090), t0 + 2100 * sec));
+                    int implausible = KmhGameplayEvidence.Credit(c, 100);
+                    string uploaded = KmhGameplayEvidence.SaveEntry(c, t0 + 2130 * sec);
+                    KmhGameplayEvidence.Begin(c, t0);
+                    string none = KmhGameplayEvidence.SaveEntry(c, t0 + 20 * sec) ?? "-";
+                    KmhGameplayEvidence.Begin(c, t0, Clock(5000, 50.06));
+                    string loaded = KmhGameplayEvidence.SaveEntry(c, t0 + 20 * sec);
+                    V.Add(KmhGameplayEvidence.NoteSave(c, null, Clock(5, 5), t0 + 10 * sec));
+                    KmhGameplayEvidence.Begin(c, t0, Clock(KmhGameplayEvidence.MaxEntryTicks + 1, 0));
+                    string past = KmhGameplayEvidence.SaveEntry(c, t0) ?? "-";
+                    string verdicts = string.Join(",", V);
+                    string entries = $"{uploaded} {none} {loaded} {past}";
+                    bool ok = verdicts == "Untracked,Played,Unchanged,Idle,Implausible,Implausible,Implausible,Baseline"
+                           && credit == 120 && after == 0 && playing && afk && implausible == 0 && entries == "10:10900:30:u - 5000:500:20:b -";
+
+                    string pn = "selftest_pn_" + Guid.NewGuid().ToString("N").Substring(0, 6);
+                    var pc = new ServerClient(null, null, createListener: false);
+                    pc.GetData<UserFile>(new UserFile { Username = pn });
+                    Global.KmhKnownIdentities.Learn(pn, "selftest-global-" + pn, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                    KmhGameplayEvidence.Begin(pc, t0);
+                    KmhGameplayEvidence.NoteSave(pc, Clock(0, 0), Clock(0, 0), t0 + 60 * sec);
+                    bool notYet = !Global.KmhKnownIdentities.HasPlayed(pn);
+                    KmhGameplayEvidence.NoteSave(pc, null, Clock(600, 0), t0 + 120 * sec);
+                    bool ran = Global.KmhKnownIdentities.HasPlayed(pn);
+                    KmhGameplayEvidence.Forget(pc);
+                    ok &= notYet && ran;
+
+                    const string Head = "<?xml version=\"1.0\" encoding=\"utf-8\"?><savegame><meta><gameVersion>1.6.4633</gameVersion></meta><game>"
+                        + "<info><realPlayTimeInteracting>123.5</realPlayTimeInteracting></info><tickManager><ticksGame>456789</ticksGame></tickManager>";
+                    byte[] plain = System.Text.Encoding.UTF8.GetBytes(Head + "<maps /></game></savegame>");
+                    byte[] gz;
+                    using (var ms = new System.IO.MemoryStream())
+                    {
+                        using (var z = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionLevel.Fastest, true)) z.Write(plain, 0, plain.Length);
+                        gz = ms.ToArray();
+                    }
+                    byte[] dtd = System.Text.Encoding.UTF8.GetBytes("<?xml version=\"1.0\"?><!DOCTYPE savegame [<!ENTITY t \"456789\">]>"
+                        + "<savegame><game><info><realPlayTimeInteracting>1</realPlayTimeInteracting></info><tickManager><ticksGame>&t;</ticksGame></tickManager></game></savegame>");
+                    byte[] misplaced = System.Text.Encoding.UTF8.GetBytes("<savegame><game><info><realPlayTimeInteracting>1</realPlayTimeInteracting></info>"
+                        + "<other><ticksGame>5</ticksGame></other></game></savegame>");
+                    byte[] untouched = System.Text.Encoding.UTF8.GetBytes("<savegame><game><info><permadeathMode>False</permadeathMode></info>"
+                        + "<tickManager><ticksGame>77</ticksGame></tickManager></game></savegame>");
+                    byte[] nan = System.Text.Encoding.UTF8.GetBytes("<savegame><game><info><realPlayTimeInteracting>NaN</realPlayTimeInteracting></info>"
+                        + "<tickManager><ticksGame>77</ticksGame></tickManager></game></savegame>");
+                    var p1 = KmhGameplayEvidence.ReadClock(plain);
+                    var p2 = KmhGameplayEvidence.ReadClock(gz);
+                    var p3 = KmhGameplayEvidence.ReadClock(untouched);
+                    // RWT 26.11's own client wraps the .rws in its serializer: LZ4 in an ext 8, 16 or 32 by compressed size, or a plain bin.
+                    byte[] bin = new byte[] { 0xc4, (byte)plain.Length }.Concat(plain).ToArray();
+                    bool wrapped = plain.Length < 256 && KmhGameplayEvidence.ReadClock(bin)?.Ticks == 456789
+                                && KmhGameplayEvidence.ReadClock(new byte[] { 0xc9, 0, 0, 0, 9, 99, 0xd2, 0, 0, 1, 0, 0xff, 0xff, 0xff }) == null
+                                && KmhGameplayEvidence.ReadClock(new byte[] { 0xc7, 9, 98, 0xd2, 0, 0, 1, 0, 0x10, 0x3c }) == null;
+#if RWT_RT
+                    byte[] small = Serializer.ConvertObjectToBytes(plain, true);
+                    var rng = new Random(7);
+                    string noise = string.Concat(Enumerable.Range(0, 200_000).Select(_ => rng.Next(256).ToString("x2")));
+                    byte[] large = Serializer.ConvertObjectToBytes(System.Text.Encoding.UTF8.GetBytes(Head + "<maps>" + noise + "</maps></game></savegame>"), true);
+                    var x1 = KmhGameplayEvidence.ReadClock(small);
+                    var x2 = KmhGameplayEvidence.ReadClock(large);
+                    var x3 = KmhGameplayEvidence.ReadClock(large.Take(2000).ToArray());
+                    // A pooled buffer that still holds a whole save: a short read must decode only its own bytes.
+                    byte[] stale = new byte[KmhGameplayEvidence.HeadLimit + 4096], fresh = new byte[stale.Length], z1 = null, z2 = null;
+                    Buffer.BlockCopy(large, 0, stale, 0, Math.Min(large.Length, stale.Length));
+                    int reused = KmhGameplayEvidence.RwtHead(new System.IO.MemoryStream(large, 0, 40), stale, ref z1).Count;
+                    int unused = KmhGameplayEvidence.RwtHead(new System.IO.MemoryStream(large, 0, 40), fresh, ref z2).Count;
+                    wrapped &= small[0] == 0xc7 && large[0] == 0xc9 && x1?.Ticks == 456789 && x1?.Interacting == 123.5
+                            && x2?.Ticks == 456789 && x3?.Interacting == 123.5 && reused == unused;
+#endif
+                    bool parse = p1?.Ticks == 456789 && p1?.Interacting == 123.5 && p2?.Ticks == 456789 && p2?.Interacting == 123.5
+                              && p3?.Ticks == 77 && p3?.Interacting == 0 && KmhGameplayEvidence.ReadClock(nan) == null
+                              && KmhGameplayEvidence.ReadClock(dtd) == null && KmhGameplayEvidence.ReadClock(misplaced) == null
+                              && KmhGameplayEvidence.ReadClock(new byte[] { 1, 2, 3 }) == null && wrapped;
+
+                    System.IO.Directory.CreateDirectory(dir);
+                    string save = System.IO.Path.Combine(dir, "save.mpk");
+                    Maintenance.KmhPlayerSaves.WriteAtomically(save, plain);
+                    bool first = Maintenance.KmhPlayerSaves.TakeWrittenClocks(out var r1, out var w1) && r1 == null && w1?.Ticks == 456789
+                              && !Maintenance.KmhPlayerSaves.TakeWrittenClocks(out _, out _);
+                    Maintenance.KmhPlayerSaves.WriteAtomically(save, gz);
+                    bool second = Maintenance.KmhPlayerSaves.TakeWrittenClocks(out var r2, out var w2) && r2?.Ticks == 456789 && w2?.Interacting == 123.5;
+
+                    bool wired = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.PlayerStats.PlayerStatsHandler", "OnActive").Contains("Credit")
+                              && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Maintenance.Patch_PM_Saves_ReceiveSave", "Postfix").Contains("NoteSave")
+                              && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhJoinTicketHandler", "Handle").Contains("Begin")
+                              && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhJoinTicketHandler", "Handle").Contains("StoredClock")
+                              && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhVerifiedPlayers", "Forget").Contains("Forget")
+                              && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhVerifiedPlayers", "SessionSaves").Contains("SaveEntry")
+                              && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhGlobalRegistrar", "BuildHeartbeat").Contains("SessionSaves");
+                    return (ok && parse && first && second && wired,
+                            $"verdicts {verdicts}, credit {credit}/{after}, playing {playing}, afk {afk}, after implausible {implausible}, entries '{entries}', "
+                          + $"played note {ok}, parse {parse} (wrapped {wrapped}), upload clocks {first}/{second}, wired {wired}");
+                }
+                finally
+                {
+                    KmhGameplayEvidence.Forget(c);
+                    try { if (System.IO.Directory.Exists(dir)) System.IO.Directory.Delete(dir, true); } catch (Exception) { }
+                }
+            });
+
+            Check("reported colony numbers: taken only from a verified session whose game the server saw save, never older than its clock", () =>
+            {
+                string u = "selftest_cr_" + Guid.NewGuid().ToString("N").Substring(0, 6);
+                var c = new ServerClient(null, null, createListener: false);
+                c.GetData<UserFile>(new UserFile { Username = u });
+                long t0 = DateTime.UtcNow.Ticks;
+                try
+                {
+                    var report = new ColonyReport { ColonyAgeDays = 500 };
+                    bool unverified = !PlayerStatsHandler.Evidenced(c, report);
+                    Global.KmhVerifiedPlayers.Record(c, "selftest-global-" + u, u);
+                    KmhGameplayEvidence.Begin(c, t0);
+                    bool noSave = !PlayerStatsHandler.Evidenced(c, report);
+                    KmhGameplayEvidence.NoteSave(c, null, new KmhGameplayEvidence.SaveClock { Ticks = 60000 * 10 + 5, Interacting = 1 }, t0);
+                    bool taken = PlayerStatsHandler.Evidenced(c, report) && report.ColonyAgeDays == 11;
+                    var lone = new ServerClient(null, null, createListener: false);
+                    lone.GetData<UserFile>(new UserFile { Username = u + "_x" });
+                    KmhGameplayEvidence.Begin(lone, t0);
+                    KmhGameplayEvidence.NoteSave(lone, null, new KmhGameplayEvidence.SaveClock { Ticks = 60000 * 10 + 5, Interacting = 1 }, t0);
+                    bool saveAlone = !PlayerStatsHandler.Evidenced(lone, new ColonyReport { ColonyAgeDays = 5 });
+                    KmhGameplayEvidence.Forget(lone);
+                    bool wired = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.PlayerStats.PlayerStatsHandler", "OnColonyReport").Contains("Evidenced");
+                    return (unverified && noSave && taken && saveAlone && wired,
+                            $"unverified {unverified}, no save {noSave}, taken {taken} (age {report.ColonyAgeDays}), a seen save without a verified session refused {saveAlone}, wired {wired}");
+                }
+                finally { Global.KmhVerifiedPlayers.Forget(c); }
             });
 
             Check("leaderboards: a board carries its season, its source and each player's guild and online state", () =>
@@ -165,11 +368,12 @@ namespace KMHServerAddon.Features.Leaderboards
             Check("leaderboards: guilds rank by members and by treasury, each on its own board", () =>
             {
                 var inputs = new LeaderboardEngine.Inputs();
-                inputs.GuildRows.Add(new Guilds.GuildStore.GuildSummary { Name = "Many", MemberCount = 9, TreasurySilver = 10 });
-                inputs.GuildRows.Add(new Guilds.GuildStore.GuildSummary { Name = "Rich", MemberCount = 2, TreasurySilver = 5000 });
+                inputs.GuildRows.Add(new Guilds.GuildStore.GuildSummary { Name = "Many", MemberCount = 9, RankedMembers = 9, TreasurySilver = 10 });
+                inputs.GuildRows.Add(new Guilds.GuildStore.GuildSummary { Name = "Rich", MemberCount = 2, RankedMembers = 2, TreasurySilver = 5000 });
                 LeaderboardBoardDto m = LeaderboardEngine.Build(LeaderboardCatalog.Find(LeaderboardCatalog.GuildMembers), inputs);
                 LeaderboardBoardDto t = LeaderboardEngine.Build(LeaderboardCatalog.Find(LeaderboardCatalog.GuildTreasury), inputs);
-                return (m.Rows[0].Name == "Many" && t.Rows[0].Name == "Rich" && m.Scope == LeaderboardScope.Guild, $"members {m.Rows[0].Name}, treasury {t.Rows[0].Name}");
+                return (m.Rows.Count == 2 && t.Rows.Count == 2 && m.Rows[0].Name == "Many" && t.Rows[0].Name == "Rich" && m.Scope == LeaderboardScope.Guild,
+                        $"members {string.Join(",", m.Rows.Select(x => x.Name))}, treasury {string.Join(",", t.Rows.Select(x => x.Name))}");
             });
 
             Check("leaderboards: a frontier capture reaches the stats snapshot every board reads", () =>
@@ -587,8 +791,12 @@ namespace KMHServerAddon.Features.Leaderboards
                 return (kept && old && lists, $"kept={kept} oldFile={old} nullListsNormalised={lists} ({json.Length} chars)");
             });
 
-            Check("colonist records: a simulated player's colonists and fallen are hidden while unranked and shown while ranked; at most 100 fallen go out", () =>
+            Check("colonist records: a simulated player's colonists and fallen are never sent, whatever the file says; at most 100 fallen go out", () =>
             {
+                string person = "selftest_cr_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                long at = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                Global.KmhKnownIdentities.Learn(person, "selftest-global-" + person, at);
+                Global.KmhKnownIdentities.NotePlayed(person, at);
                 string Owners(bool exclude)
                 {
                     var file = new Simulation.SimulatedAccountsFile { ExcludeFromRankings = exclude, Accounts = new List<string> { "sim_ada" } };
@@ -596,20 +804,20 @@ namespace KMHServerAddon.Features.Leaderboards
                     {
                         var s = new ColonistRosterSnapshot();
                         s.Colonists.Add(new ColonistEntry { Owner = "sim_ada", Name = "Rex" });
-                        s.Colonists.Add(new ColonistEntry { Owner = "ann", Name = "Bo" });
+                        s.Colonists.Add(new ColonistEntry { Owner = person, Name = "Bo" });
                         s.Fallen.Add(new FallenColonistEntry { Colonist = new ColonistEntry { Owner = "sim_ada", Name = "Old" } });
-                        s.Fallen.Add(new FallenColonistEntry { Colonist = new ColonistEntry { Owner = "ann", Name = "Cy" } });
+                        s.Fallen.Add(new FallenColonistEntry { Colonist = new ColonistEntry { Owner = person, Name = "Cy" } });
                         PlayerStatsHandler.ColonistRosterForClients(s);
                         return string.Join(",", s.Colonists.Select(c => c.Owner)) + "|" + string.Join(",", s.Fallen.Select(f => f.Colonist.Owner));
                     }
                 }
                 var many = new ColonistRosterSnapshot();
-                for (int i = 0; i < 150; i++) many.Fallen.Add(new FallenColonistEntry { Colonist = new ColonistEntry { Owner = "ann", Name = "F" + i } });
+                for (int i = 0; i < 150; i++) many.Fallen.Add(new FallenColonistEntry { Colonist = new ColonistEntry { Owner = person, Name = "F" + i } });
                 PlayerStatsHandler.ColonistRosterForClients(many);
                 string off = Owners(true), on = Owners(false);
-                bool ok = off == "ann|ann" && on == "sim_ada,ann|sim_ada,ann" && many.Fallen.Count == PlayerStatsHandler.MaxFallenSent
+                bool ok = off == person + "|" + person && on == off && many.Fallen.Count == PlayerStatsHandler.MaxFallenSent
                        && many.Fallen[0].Colonist.Name == "F0";
-                return (ok, $"unranked {off}; ranked {on}; fallen sent {many.Fallen.Count}");
+                return (ok, $"file excludes {off}; file asks to rank {on}; fallen sent {many.Fallen.Count}");
             });
 
             Check("season archive: no record goes to a hidden player or an all-simulated guild, they do once ranked, and no blended 'Top Player'", () =>
@@ -727,6 +935,8 @@ namespace KMHServerAddon.Features.Leaderboards
                 {
                     ColonyReport Report(int lost) => new ColonyReport
                     { SaveId = "save-r", ColonyName = "Ridge", ColonyAgeDays = 9, PawnsLost = lost, Roster = new List<ColonistEntry> { C("Gen" + lost, lost, 3) } };
+                    foreach (string u in users) Global.KmhKnownIdentities.Learn(u, "selftest-global-" + u, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                    foreach (string u in users) Global.KmhKnownIdentities.NotePlayed(u, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
                     for (int k = 0; k <= 25; k++) foreach (string u in users) PlayerStatsStore.ApplyColonyReport(u, Report(k));
                     var file = new Simulation.SimulatedAccountsFile { ExcludeFromRankings = true, Accounts = new List<string> { hidden } };
                     using (Simulation.SimulatedAccounts.UseForTest(file))

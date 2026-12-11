@@ -499,7 +499,8 @@ namespace ColonyNexusSetup
                     "Update", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
             var answers = new Dictionary<string, object> { ["resume"] = true };
             Operations.Section(answers, "update")["confirm"] = true;
-            Operations.Section(answers, "features")["global_identity"] = false;
+            // Asked only where Colony Nexus never ran: without a registration nobody can sign in, so nobody could join.
+            Operations.Section(answers, "features")["global_identity"] = true;
             using (var f = new PackageForm(s.DisplayName))
             {
                 if (f.ShowDialog(this) != DialogResult.OK) return;

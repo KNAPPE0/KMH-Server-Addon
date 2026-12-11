@@ -31,7 +31,7 @@ dll="$(mktemp)"
 unzip -p "$pkg" KMHServerAddon.dll > "$dll"
 full="$(strings -n 8 "$dll" | grep -m1 -oE "^${version//./\\.}\+rel-[0-9]+\$" || true)"
 [ -n "$full" ] || fail "$pkg does not carry version $version."
-for doc in PRIVACY.md SECURITY.md LICENSE THIRD-PARTY-NOTICES.txt; do
+for doc in PRIVACY.md SECURITY.md LICENSE REUSE-MANIFEST.md THIRD-PARTY-NOTICES.txt; do
     unzip -l "$pkg" "$doc" >/dev/null || fail "$pkg has no $doc."
 done
 # The tests download these RimWorld Together files; the package must be pinned to the same ones.

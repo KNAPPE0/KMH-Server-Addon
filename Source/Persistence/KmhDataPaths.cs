@@ -48,6 +48,8 @@ namespace KMHServerAddon.Persistence
             new DataFile("Notifications",       NotificationsFile,  false),
             new DataFile("Recovery",            RecoveryFile,       false),
             new DataFile("Delivery/Outbound",   DeliveryFile,       false),
+            // Only after the first RimWorld Together gift or trade; losing it loses gifts still owed to players.
+            new DataFile("Transfers/RWT",       RwtTransfersFile,   false, true),
             new DataFile("Connected treasury", ConnectedTreasuryFile, false, sinceSchema: 4),
             new DataFile("Federated guilds", FederatedGuildsFile, false, sinceSchema: 4),
             // Queued reports and leave notices Global has not taken yet; losing it loses a guild's departure.
@@ -229,6 +231,7 @@ namespace KMHServerAddon.Persistence
         public static string NotificationsFile   => Path.Combine(Sub("Notifications"), "Notifications.json");
         public static string RecoveryFile        => Path.Combine(Sub("Recovery"),     "Recovery.json");
         public static string DeliveryFile        => Path.Combine(Sub("Delivery"),     "Outbound.json");
+        public static string RwtTransfersFile    => Path.Combine(Sub("Transfers"),    "Rwt.json");
         public static string ConnectedTreasuryFile => Path.Combine(Sub("Global"), "ConnectedTreasury.json");
         public static string FederatedGuildsFile   => Path.Combine(Sub("Global"), "FederatedGuilds.json");
         public static string FederationOutboxFile  => Path.Combine(Sub("Global"), "FederationOutbox.json");

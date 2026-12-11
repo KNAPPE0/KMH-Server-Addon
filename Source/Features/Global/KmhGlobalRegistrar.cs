@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using KMHServerAddon.Diagnostics;
+using Newtonsoft.Json.Linq;
 
 namespace KMHServerAddon.Features.Global
 {
@@ -50,6 +51,7 @@ namespace KMHServerAddon.Features.Global
         public static HeartbeatBody BuildHeartbeat(DateTimeOffset now)
         {
             GlobalConfig cfg = GlobalConfig.Current;
+            List<string> online = Simulation.SimulatedAccounts.RwtOnline();
             HeartbeatBody body = new HeartbeatBody
             {
                 ServerId         = KmhServerIdentity.Id,
@@ -59,7 +61,7 @@ namespace KMHServerAddon.Features.Global
                 Nonce            = Guid.NewGuid().ToString("N"),
                 Status           = GlobalStatusProbe.CurrentStatus(),
                 Endpoint         = GlobalStatusProbe.Endpoint(),
-                Players          = GlobalStatusProbe.Players(),
+                Players          = GlobalStatusProbe.Players(online),
                 MaxPlayers       = GlobalStatusProbe.MaxPlayers(),
                 RimWorldVersion  = GlobalStatusProbe.RimWorldVersion(),
                 RwtVersion       = GlobalStatusProbe.RwtVersion(),
@@ -71,8 +73,53 @@ namespace KMHServerAddon.Features.Global
                 MetadataRevision = GlobalStatusProbe.MetadataRevision(),
                 RequiresPassword = Features.Mods.RwtServerGate.RequiresPassword,
             };
+            if (_signsSimulated)
+            {
+                body.Simulated = GlobalStatusProbe.Simulated(online);
+                if (_signsSessions) body.Sessions = KmhVerifiedPlayers.SessionTags(MaxSessions);
+                if (_signsSaves) body.Saves = KmhVerifiedPlayers.SessionSaves(MaxSessions, DateTime.UtcNow.Ticks);
+            }
             body.Signature = KmhServerKey.Sign(body.Canonical());
             return body;
+        }
+
+        // Global's own cap; a longer list would get the whole beat refused.
+        internal const int MaxSessions = 1000;
+        private static volatile bool _signsSimulated, _signsSessions, _signsSaves;
+
+        // Read from every accepted beat's reply, so a Global rolled back to one that does not verify them stops getting them.
+        internal static void NoteSigns(JToken signs)
+        {
+            bool simulated = false, sessions = false, saves = false;
+            if (signs is JArray list)
+                foreach (JToken t in list)
+                    if (t.Type == JTokenType.String)
+                    {
+                        string name = (string)t;
+                        if (name == "simulated") simulated = true;
+                        else if (name == "sessions") sessions = true;
+                        else if (name == "saves") saves = true;
+                    }
+            _signsSimulated = simulated;
+            _signsSessions = simulated && sessions;
+            _signsSaves = simulated && sessions && saves;
+        }
+
+        // Each of these sessions' accounts signed in again elsewhere on Colony Nexus: one verified session per account.
+        internal static int DropSuperseded(JToken superseded)
+        {
+            var tags = new List<string>();
+            if (superseded is JArray list)
+                foreach (JToken t in list)
+                    if (t.Type == JTokenType.String && tags.Count < MaxSessions) tags.Add((string)t);
+            List<ServerClient> gone = KmhVerifiedPlayers.TakeSuperseded(tags);
+            foreach (ServerClient c in gone)
+            {
+                Diagnostics.ServerLog.Info($"Global: '{c?.GetData<UserFile>()?.Username ?? "?"}' signed in on another Colony Nexus "
+                                         + "session - this one is closed.");
+                c?.Listener?.MarkForDisconnect();
+            }
+            return gone.Count;
         }
 
         public static void NoteSuccess()
@@ -113,7 +160,8 @@ namespace KMHServerAddon.Features.Global
                 switch (State)
                 {
                     case GlobalLinkState.Disabled:
-                        return "Colony Nexus Global is off. Your server runs normally and is not listed in the browser.";
+                        return "Colony Nexus Global is off, so players cannot sign in and no player can join. "
+                             + "'kmh global private' registers this server unlisted; 'kmh global setup' lists it.";
                     case GlobalLinkState.Live:
                         return $"Listed in Colony Nexus Global. Last confirmed {LastSuccessUtc:yyyy-MM-dd HH:mm} UTC.";
                     case GlobalLinkState.Unreachable:
