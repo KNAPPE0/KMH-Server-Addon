@@ -220,6 +220,8 @@ namespace KMHServerAddon.Features.Global
         public const string JoinTicket            = "kmh.global.join-ticket.v1";
         // Carries the verified Discord link; its own domain, so a v1 ticket can never pass as one that names a Discord.
         public const string JoinTicketV2          = "kmh.global.join-ticket.v2";
+        // Also names the address the player reached; its own domain for the same reason.
+        public const string JoinTicketV3          = "kmh.global.join-ticket.v3";
         // Asks whether a player who joined here is still linked to the Discord account they joined with.
         public const string DiscordLookup         = "kmh.global.discord-lookup.v1";
     }

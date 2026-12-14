@@ -37,6 +37,8 @@ namespace KMHServerAddon.Persistence
             new DataFile("Reputation",          ReputationFile,     false),
             new DataFile("Sites",               SitesFile,          false),
             new DataFile("Roadworks",           RoadworksFile,      false),
+            // Each owner's game sends its whole list again at join, so a lost file refills itself.
+            new DataFile("World/QuestSites",    QuestSitesFile,     true, true),
             new DataFile("FrontierDirector",    FrontierDirectorFile, false),
             new DataFile("World",               WorldFile,          false),
             new DataFile("Auctions",            AuctionsFile,       false),
@@ -224,6 +226,7 @@ namespace KMHServerAddon.Persistence
         public static string ReputationFile      => Path.Combine(Sub("Reputation"),  "Reputation.json");
         public static string SitesFile           => Path.Combine(Sub("Sites"),       "Sites.json");
         public static string RoadworksFile       => Path.Combine(Sub("Roads"),       "Roads.json");
+        public static string QuestSitesFile      => Path.Combine(Sub("World"),       "QuestSites.json");
         public static string FrontierDirectorFile => Path.Combine(Sub("Frontier"),   "Director.json");
         public static string FrontierConfigFile  => Path.Combine(Sub("Config"),      "Frontier.json");
         public static string WorldFile           => Path.Combine(Sub("World"),       "World.json");

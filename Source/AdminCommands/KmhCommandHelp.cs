@@ -62,9 +62,10 @@ namespace KMHServerAddon.AdminCommands
             new Entry { Topic = "sites", Command = "kmh site-condition", Args = "<damage|repair> <tile> [points]", Desc = "Adjust a site's condition by hand" },
             new Entry { Topic = "sites", Command = "kmh roadworks",      Args = "<list|show|cancel>", Desc = "Inspect or cancel road projects" },
             new Entry { Topic = "sites", Command = "kmh sites",          Args = "[inspect <user>]", Desc = "Every site, or one player's sites and workers" },
+            new Entry { Topic = "sites", Command = "kmh quest-sites",    Args = "[release <player> confirm]", Desc = "Quest sites shown on everyone's world map, by owner; release frees one player's tiles" },
             new Entry { Topic = "sites", Command = "kmh orphans",        Args = "[rebind-site <tile> <guild> | rebind-legacy [confirm] | release-vault <vault> <player>]", Desc = "Sites and vaults a disbanded guild left" },
 #if RWT_RT
-            new Entry { Topic = "sites", Command = "kmh ghosts",         Args = "[purge <player|all> confirm]", Desc = "RimWorld Together quest-site records by owner; purge moves them aside (each player gets a lootable copy of every record at login)" },
+            new Entry { Topic = "sites", Command = "kmh ghosts",         Args = "[purge <player|all> confirm]", Desc = "RimWorld Together quest-site records by owner; purge moves them aside (a login receives only its own player's records)" },
 #endif
 
             new Entry { Topic = "economy", Command = "kmh inspect",       Args = "<subsystem>", Desc = "Dump live entries with their ids", Featured = true },

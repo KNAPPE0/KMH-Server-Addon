@@ -16,7 +16,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 $Version       = '__VERSION__'
 $PackageName   = "KMH-ColonyNexus-ServerAddon-v$Version-win-x64-selfcontained.zip"
-$PackageUrl    = "__BASE_URL__/v$Version/$PackageName"
+$PackageUrl    = "__BASE_URL__/__TAG__/$PackageName"
 $PackageSha256 = '__SHA256_WIN__'
 
 function Write-Step([string]$Text) { Write-Host "[setup] $Text" }

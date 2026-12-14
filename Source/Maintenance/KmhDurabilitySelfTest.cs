@@ -1274,6 +1274,41 @@ namespace KMHServerAddon.Maintenance
                     : $"clean={quietWhenClean}, retryArmed={retryArmed}, notFrozenYet={notFrozenYet}");
             });
 
+            // I-146: every retry rewrites every store, so a store that keeps failing is retried less often, never less than every 5 minutes.
+            Check("Persistence: a store that keeps failing is retried with a back-off to 5 minutes, and a fresh failure at once", () =>
+            {
+                JsonFileStore.ClearFailureStateForTest();
+                ExpirySweeper.RetryIfDue(0, () => 0);
+                var at = new List<int>();
+                bool freshAtOnce;
+                long t0 = DateTime.UtcNow.Ticks, minute = TimeSpan.FromMinutes(1).Ticks;
+                try
+                {
+                    using (FailWrites(KmhDataPaths.RecoveryFile))
+                    {
+                        Features.Recovery.RecoveryStore.SaveToDisk();
+                        for (int m = 0; m <= 20; m++)
+                            ExpirySweeper.RetryIfDue(t0 + m * minute, () => { at.Add(m); return 0; });
+                    }
+                    JsonFileStore.ClearFailureStateForTest();
+                    ExpirySweeper.RetryIfDue(t0 + 21 * minute, () => 0);
+                    using (FailWrites(KmhDataPaths.RecoveryFile))
+                    {
+                        Features.Recovery.RecoveryStore.SaveToDisk();
+                        freshAtOnce = ExpirySweeper.RetryIfDue(t0 + 22 * minute, () => 0);
+                    }
+                }
+                finally
+                {
+                    JsonFileStore.ClearFailureStateForTest();
+                    ExpirySweeper.RetryIfDue(0, () => 0);
+                    Features.Recovery.RecoveryStore.SaveToDisk();
+                }
+                string got = string.Join(",", at);
+                bool ok = got == "0,1,3,7,12,17" && freshAtOnce;
+                return (ok, $"retried at minutes {got} (want 0,1,3,7,12,17) fresh failure retried at once={freshAtOnce}");
+            });
+
             Check("Persistence: a player report that cannot be saved neither freezes the economy nor arms the store retry", () =>
             {
                 JsonFileStore.ClearFailureStateForTest();

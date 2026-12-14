@@ -71,7 +71,7 @@ with your own code (a logger, a lock, a session check) when you reuse the class.
 
 | Member | What it fixes | Depends on (not designated) |
 |---|---|---|
-| `KmhPlayerSaves.WriteAtomically`, `Patch_PM_Saves_ReceiveSave` | RWT overwrote a player's save in place; a full disk or a stop mid-write left a truncated save. **Excluded:** the `Patch_PM_Transfers_Journal.OnSenderSaved` call in the postfix, and the session-evidence statements: in `WriteAtomically` the save-clock reads (`KmhGameplayEvidence.ReadClock`) and their hand-off to the postfix, and in the postfix the `TakeWrittenClocks` and `KmhGameplayEvidence.NoteSave` calls. | — |
+| `KmhPlayerSaves.WriteAtomically`, `Patch_PM_Saves_ReceiveSave` | RWT overwrote a player's save in place; a full disk or a stop mid-write left a truncated save. **Excluded:** the transfer-journal calls: `KmhRwtTransfers.UploadStarted` in the prefix, and `Patch_PM_Transfers_Journal.OnSenderSaved`, `KmhRwtTransfers.OnSaved` and `KmhRwtTransfers.ServerCopyLoaded` in the postfix; and the session-evidence statements: in `WriteAtomically` the save-clock reads (`KmhGameplayEvidence.ReadClock`) and their hand-off to the postfix, and in the postfix the `TakeWrittenClocks` and `KmhGameplayEvidence.NoteSave` calls. | — |
 | `KmhPlayerSaves.SaveAllBeforeStop`, `RequestSave`, `ForceSavePacket`, `NoteUpload`, `UploadedSince` | A server stop lost each player's play since their last upload; RWT's own force-save is requested first. | `ServerLog`, `Network.ServerClients` (RWT) |
 
 ## Not designated

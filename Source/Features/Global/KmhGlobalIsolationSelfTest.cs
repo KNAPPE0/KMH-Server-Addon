@@ -189,6 +189,48 @@ namespace KMHServerAddon.Features.Global
                       + $"five lines span {5 * KmhGlobalChatRelay.PaceMs} ms");
             });
 
+            Check("Global chat: a relayed line Global did not answer is sent again as the same request, one it failed is signed afresh", () =>
+            {
+                using Rig rig = new Rig();
+                KmhGlobalChatRelay.ClearForTest();
+                int[] hadDelays = KmhGlobalChatRelay.RetryDelaysMs;
+                KmhGlobalChatRelay.RetryDelaysMs = new[] { 20, 20 };
+                GlobalConfig.ApplyForTest(new GlobalConfig { Enabled = true, BaseUrl = "http://127.0.0.1:9", RegisteredServerId = ServerHex });
+                var nonces = new List<string>();
+                int calls = 0;
+                KmhGlobalClient.TransportForTest = (req, ct) =>
+                {
+                    string sent = req.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                    lock (nonces) nonces.Add((string)Newtonsoft.Json.Linq.JObject.Parse(sent)["nonce"] ?? "");
+                    switch (Interlocked.Increment(ref calls))
+                    {
+                        case 1: throw new HttpRequestException("selftest: no answer");
+                        case 2: return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                                    { Content = new StringContent("{\"error\":{\"code\":\"KMH-GLB-000\"}}") });
+                        default: return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") });
+                    }
+                };
+                try
+                {
+                    KmhGlobalChatRelay.Send("kmh-st-retry", "retry probe", "test");
+                    DateTime until = DateTime.UtcNow.AddSeconds(5);
+                    while (Volatile.Read(ref calls) < 3 && DateTime.UtcNow < until) Thread.Sleep(20);
+                    Thread.Sleep(100);
+                    string[] seen;
+                    lock (nonces) seen = nonces.ToArray();
+                    bool ok = seen.Length == 3 && seen[0].Length > 0 && seen[1] == seen[0] && seen[2] != seen[1]
+                           && KmhGlobalChatRelay.Classify(new GlobalCallResult { Status = 400 }) == KmhGlobalChatRelay.Outcome.Done
+                           && KmhGlobalChatRelay.Classify(new GlobalCallResult { Status = 429 }) == KmhGlobalChatRelay.Outcome.Done;
+                    return (ok, $"posts {seen.Length}; same request after no answer={(seen.Length > 1 && seen[1] == seen[0])}; "
+                              + $"signed afresh after a 500={(seen.Length > 2 && seen[2] != seen[1])}");
+                }
+                finally
+                {
+                    KmhGlobalChatRelay.RetryDelaysMs = hadDelays;
+                    KmhGlobalChatRelay.ClearForTest();
+                }
+            });
+
             Check("World chat bridge: nothing is polled before the bot is ready, an empty first page primes, and switching off re-primes", () =>
             {
                 using Rig rig = new Rig();

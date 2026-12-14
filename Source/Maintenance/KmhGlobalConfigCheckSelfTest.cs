@@ -320,8 +320,8 @@ namespace KMHServerAddon.Maintenance
                    priv.Any(f => f.Code == "GLOBAL-PRIVATE-ADDRESS" && f.Level == GlobalFindingLevel.Blocker), ""));
 
             var noAddr = GlobalConfigCheck.Inspect(Cfg(GlobalConfigCheck.OfficialBaseUrl, ""), registered: true);
-            r.Add(("global config: a listed server with no address is told Join will not appear",
-                   noAddr.Any(f => f.Code == "GLOBAL-NO-ADDRESS"), ""));
+            r.Add(("global config: a listed server with no address is told, as information, that players join it by Direct Connect",
+                   noAddr.Any(f => f.Code == "GLOBAL-NO-ADDRESS" && f.Level == GlobalFindingLevel.Info && f.Message.Contains("Direct Connect")), ""));
 
             var unlisted = GlobalConfigCheck.Inspect(
                 Cfg(GlobalConfigCheck.OfficialBaseUrl, "", visibility: "Private"), registered: true);

@@ -169,11 +169,7 @@ namespace KMHServerAddon.Features.Discord
                 ServerLog.Info("Discord->Colony Nexus: message from a banned account's linked Discord dropped.");
                 return;
             }
-            // An unlinked name that is a player's, the platform's or this server's staff's is shown as Discord's.
-            bool collides = string.IsNullOrEmpty(linked)
-                && (PlayerStats.PlayerStatsStore.HasPlayer(discordDisplay) || Features.Moderation.BanGate.IsReservedName(discordDisplay)
-                    || Features.Moderation.BanGate.StaffLookAlike(discordDisplay, Features.Identity.StaffConfig.Current) != null
-                    || Features.Identity.StaffRegistry.Contains(StaffNames(), discordDisplay));
+            bool collides = string.IsNullOrEmpty(linked) && NameTaken(discordDisplay);
             ResolveIdentity(linked, discordDisplay, collides, out string sender, out bool verified);
 
             // The identity, not just today's signed link, since the signature dies before the history does.
@@ -238,6 +234,12 @@ namespace KMHServerAddon.Features.Discord
         }
 
         // Name and verified status are decided together, or a caller could label an unproven line as a real player.
+        // An unlinked name that is a player's (one not seen since a season reset too), the platform's or staff's is shown as Discord's.
+        internal static bool NameTaken(string discordDisplay)
+            => Features.PlayerStats.PlayerStatsStore.KnownOrAccountName(discordDisplay) != null || Features.Moderation.BanGate.IsReservedName(discordDisplay)
+               || Features.Moderation.BanGate.StaffLookAlike(discordDisplay, Features.Identity.StaffConfig.Current) != null
+               || Features.Identity.StaffRegistry.Contains(StaffNames(), discordDisplay);
+
         public static void ResolveIdentity(string linkedUsername, string discordDisplay, bool displayIsTakenName,
                                            out string sender, out bool verified)
         {

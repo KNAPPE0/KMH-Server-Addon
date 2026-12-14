@@ -14,6 +14,9 @@ namespace KMHServerAddon.Features.Global
         public long   ResumeIssuedUnix { get; set; }
         // When this server first saw the account's game running on a verified session; 0 means it never ranks here.
         public long   PlayedUnix { get; set; }
+        // The latest verified sign-in, kept in memory: the file is rewritten at most daily, so SeenUnix can lag a day.
+        [Newtonsoft.Json.JsonIgnore]
+        public long   VerifiedUnix { get; set; }
     }
 
     internal sealed class KnownIdentityFile
@@ -65,8 +68,12 @@ namespace KMHServerAddon.Features.Global
             {
                 KnownIdentityFile f = File_;
                 if (f.ByUsername.TryGetValue(username, out KnownIdentity k) && k.GlobalId == globalId
-                    && nowUnix - k.SeenUnix < RefreshSeconds) return;
-                var next = new KnownIdentity { GlobalId = globalId, SeenUnix = nowUnix };
+                    && nowUnix - k.SeenUnix < RefreshSeconds)
+                {
+                    if (nowUnix > k.VerifiedUnix) k.VerifiedUnix = nowUnix;
+                    return;
+                }
+                var next = new KnownIdentity { GlobalId = globalId, SeenUnix = nowUnix, VerifiedUnix = nowUnix };
                 if (k != null && k.GlobalId == globalId)
                 { next.ResumeHash = k.ResumeHash; next.ResumeIssuedUnix = k.ResumeIssuedUnix; next.PlayedUnix = k.PlayedUnix; }
                 f.ByUsername[username] = next;
@@ -82,13 +89,13 @@ namespace KMHServerAddon.Features.Global
             lock (_lock) return File_.ByUsername.TryGetValue(username, out KnownIdentity k) ? k.GlobalId ?? "" : "";
         }
 
-        // Written only by a valid ticket and refreshed at most daily, so an age here can read up to a day old.
+        // Written only by a valid ticket; measured from the latest one this process saw, or the file's daily mark after a restart.
         public static bool VerifiedWithin(string username, long nowUnix, long maxAgeSeconds)
         {
             if (string.IsNullOrWhiteSpace(username)) return false;
             lock (_lock)
                 return File_.ByUsername.TryGetValue(username, out KnownIdentity k) && !string.IsNullOrEmpty(k?.GlobalId)
-                    && nowUnix - k.SeenUnix <= maxAgeSeconds;
+                    && nowUnix - Math.Max(k.SeenUnix, k.VerifiedUnix) <= maxAgeSeconds;
         }
 
         // The first running game seen from this account on a verified session; written once.
@@ -131,14 +138,17 @@ namespace KMHServerAddon.Features.Global
         }
 
         // A new key at most daily, written with the daily refresh; null when the account's game already holds a current one.
-        public static string IssueResumeKey(string username, long nowUnix)
+        // heldHash is the stored form of the key the verified game holds ("" for none); an older client sends null and keeps
+        // the daily rule. A game without the current key (another computer, a reinstall) gets one now, retiring the old copy.
+        public static string IssueResumeKey(string username, long nowUnix, string heldHash = null)
         {
             if (string.IsNullOrWhiteSpace(username)) return null;
             lock (_lock)
             {
                 KnownIdentityFile f = File_;
                 if (!f.ByUsername.TryGetValue(username, out KnownIdentity k) || string.IsNullOrEmpty(k?.GlobalId)) return null;
-                if (!string.IsNullOrEmpty(k.ResumeHash) && nowUnix - k.ResumeIssuedUnix < RefreshSeconds) return null;
+                bool current = !string.IsNullOrEmpty(k.ResumeHash) && nowUnix - k.ResumeIssuedUnix < RefreshSeconds;
+                if (current && (heldHash == null || HoldsCurrent(k.ResumeHash, heldHash))) return null;
                 string key = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
                 k.ResumeHash = HashKey(key);
                 k.ResumeIssuedUnix = nowUnix;
@@ -158,6 +168,12 @@ namespace KMHServerAddon.Features.Global
                     System.Text.Encoding.ASCII.GetBytes(HashKey(key)), System.Text.Encoding.ASCII.GetBytes(k.ResumeHash));
             }
         }
+
+        private static bool HoldsCurrent(string stored, string held)
+            => held.Length == stored.Length && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+                   System.Text.Encoding.ASCII.GetBytes(held.ToLowerInvariant()), System.Text.Encoding.ASCII.GetBytes(stored));
+
+        internal static string HashKeyForTest(string key) => HashKey(key);
 
         private static string HashKey(string key)
             => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("kmh.resume.v1:" + key))).ToLowerInvariant();

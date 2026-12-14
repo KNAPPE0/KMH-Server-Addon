@@ -35,7 +35,7 @@ namespace KMHServerAddon.Features.Mail
             string from = client?.GetData<UserFile>()?.Username;
             if (string.IsNullOrEmpty(from)) return;
             // Unread mail is kept forever, so it only goes to a stored player name.
-            string to      = Features.PlayerStats.PlayerStatsStore.KnownName(env?.GetString("to"));
+            string to      = Features.PlayerStats.PlayerStatsStore.KnownOrAccountName(env?.GetString("to"));
             string subject = env?.GetString("subject") ?? "";
             string body    = env?.GetString("body") ?? "";
             long   silver  = env?.GetInt("attach_silver", 0) ?? 0;

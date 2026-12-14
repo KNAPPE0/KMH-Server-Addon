@@ -75,6 +75,8 @@ namespace KMHServerAddon.Features.Auctions
             if (string.IsNullOrEmpty(user)) return (0, 0);
             List<long> remove = new List<long>();
             int retracted = 0;
+            var voidedFor = new List<(string Bidder, string Item, int Qty, long Silver)>();
+            var retractedOn = new List<(string Seller, string Item, int Qty)>();
             lock (_lock)
             {
                 foreach (AuctionDto a in _byId.Values)
@@ -88,12 +90,14 @@ namespace KMHServerAddon.Features.Auctions
                             {
                                 Marker = marker, Bidder = a.HighBidder, Silver = a.CurrentBid, Note = "auction voided (seller reset)",
                             };
+                            voidedFor.Add((a.HighBidder, a.ItemDefName, a.Qty, a.CurrentBid));
                         }
                         remove.Add(a.Id);
                     }
                     else if (Eq(a.HighBidder, user) && a.CurrentBid > 0)
                     {
                         a.CurrentBid = 0; a.HighBidder = ""; retracted++;
+                        retractedOn.Add((a.SellerUsername, a.ItemDefName, a.Qty));
                     }
                 }
                 foreach (long id in remove) _byId.Remove(id);
@@ -105,6 +109,7 @@ namespace KMHServerAddon.Features.Auctions
             {
                 AtPurgePhaseForTest?.Invoke("saved");
                 SettlePendingRefunds();
+                AuctionHandler.NotifyPurged(voidedFor, retractedOn);
             }
             return (remove.Count, retracted);
         }
@@ -926,6 +931,7 @@ namespace KMHServerAddon.Features.Auctions
         private static AuctionDto Clone(AuctionDto a)
         {
             AuctionDto c = a.ShallowClone();
+            c.ItemFacts = Items.KmhItemFacts.Of(a.EscrowPayloads);
             c.EscrowPayloads = null;
             c.PostTxId = null;
             return c;

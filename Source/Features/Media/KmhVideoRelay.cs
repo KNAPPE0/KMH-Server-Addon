@@ -59,16 +59,30 @@ namespace KMHServerAddon.Features.Media
         public static void Start()
         {
             MediaConfig cfg = MediaConfig.Current;
-            if (!cfg.Video.ServerEnabled || Running) return;
-            ConfigureLimits(cfg.Video.MaxConnections, cfg.Video.MaxConnectionsPerIp);
-            if (!KmhVideoHelper.Available)
+            if (Running) return;
+            if (!cfg.Video.ServerEnabled)
             {
-                ServerLog.Info($"Video server: off - {KmhVideoHelper.MissingTools()} not found, so players get no Play here button. Run "
+                if (KmhVideoTools.Ffmpeg().Length > 0)
+                    ServerLog.Info("Video server: off - Video.ServerEnabled is false in Config/Media.json although the media tools are installed. "
+                                 + "Set it to true and restart to play videos players post.");
+                return;
+            }
+            ConfigureLimits(cfg.Video.MaxConnections, cfg.Video.MaxConnectionsPerIp);
+            bool convert = cfg.Video.ConvertLinks && KmhVideoTools.ConvertAvailable;
+            if (!KmhVideoHelper.Available && !convert)
+            {
+                string missing = KmhVideoTools.Missing();
+                ServerLog.Info($"Video server: off - {(missing.Length > 0 ? missing : KmhVideoHelper.MissingTools())} not found, so videos "
+                             + "players post play only if their game can decode them as they are. Run "
                              + "Tools/get-media-tools.ps1 (or .sh on Linux) - it ships beside the server and "
                              + "downloads them - or put the binaries in that Tools folder yourself. Everything "
                              + "else runs normally without them.");
                 return;
             }
+            if (!convert)
+                ServerLog.Info($"Video server: video links are not converted - {(cfg.Video.ConvertLinks ? KmhVideoTools.Missing() + " not found" : "ConvertLinks is off in Media.json")}.");
+            else if (!KmhVideoHelper.Available)
+                ServerLog.Info($"Video server: YouTube links open in the browser - {KmhVideoHelper.MissingTools()} not found.");
 
             // The KMH transport is the only port KMH ever opens; video rides it rather than asking for a second.
             if (!Transport.KmhApiServer.Running)

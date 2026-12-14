@@ -37,6 +37,19 @@ namespace KMHServerAddon.Features.Global
         private static bool _draining;
         private static int  _dropped;
 
+        // Unanswered: the same signed request again, so one that did land is refused as a replay. A 5xx: signed afresh.
+        internal static int[] RetryDelaysMs = { 5000, 20000 };
+        private static int _lost, _generation;
+
+        internal enum Outcome { Done, SameAgain, Resign }
+
+        internal static Outcome Classify(GlobalCallResult r)
+        {
+            if (r == null || r.Unreachable) return Outcome.SameAgain;
+            if (r.Ok) return Outcome.Done;
+            return r.Status >= 500 ? Outcome.Resign : Outcome.Done;
+        }
+
         public static bool Available
         {
             get
@@ -97,32 +110,59 @@ namespace KMHServerAddon.Features.Global
 
         private static async Task PostAsync(Pending p)
         {
-            try
+            int generation = Volatile.Read(ref _generation);
+            ChatRelayBody body = null;
+            GlobalCallResult r = null;
+            for (int attempt = 0; ; attempt++)
             {
                 GlobalConfig cfg = GlobalConfig.Current;
-                ChatRelayBody body = new ChatRelayBody
+                try
                 {
-                    ServerId     = KmhServerIdentity.Id,
-                    Generation   = cfg.SigningGeneration,
-                    IssuedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-                    Nonce        = Guid.NewGuid().ToString("N"),
-                    DisplayName  = p.Name ?? "",
-                    Body         = p.Body,
-                    Source       = p.Source,
-                };
-                body.Signature = KmhServerKey.Sign(body.Canonical());
-                if (string.IsNullOrEmpty(body.Signature)) return;
+                    if (body == null)
+                    {
+                        body = new ChatRelayBody
+                        {
+                            ServerId     = KmhServerIdentity.Id,
+                            Generation   = cfg.SigningGeneration,
+                            IssuedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                            Nonce        = Guid.NewGuid().ToString("N"),
+                            DisplayName  = p.Name ?? "",
+                            Body         = p.Body,
+                            Source       = p.Source,
+                        };
+                        body.Signature = KmhServerKey.Sign(body.Canonical());
+                        if (string.IsNullOrEmpty(body.Signature)) return;
+                    }
+                    r = await new KmhGlobalClient(cfg.BaseUrl).PostAsync("/api/v1/chat/global/relay", body, null, CancellationToken.None)
+                                                              .ConfigureAwait(false);
+                }
+                catch (Exception ex) { r = null; ServerLog.Verbose($"Global chat relay: post failed ({ex.GetType().Name})."); }
 
-                KmhGlobalClient client = new KmhGlobalClient(cfg.BaseUrl);
-                GlobalCallResult r = await client.PostAsync("/api/v1/chat/global/relay", body, null, CancellationToken.None)
-                                                 .ConfigureAwait(false);
-                if (r.Ok) return;
-
-                // Never retried: a retry of a filtered line is the same line arriving again.
-                NoteRefusal(r);
-                ServerLog.Verbose($"Global chat relay: refused ({r.ErrorCode}).");
+                Outcome o = Classify(r);
+                if (o == Outcome.Done) break;
+                int[] delays = RetryDelaysMs;
+                if (Volatile.Read(ref _generation) != generation || !KmhGlobalSafety.MayContact(cfg?.BaseUrl, out _)) return;
+                // Already known to be down: one try per line, so the queue keeps moving until Global is back.
+                if (attempt >= delays.Length || Volatile.Read(ref _lost) > 0)
+                {
+                    if (Interlocked.Increment(ref _lost) == 1)
+                        ServerLog.Warn($"Global chat relay: Global did not take a line after {attempt + 1} tries "
+                                     + $"({(r == null ? "error" : r.Unreachable ? r.ErrorCode : "HTTP " + r.Status)}); lines are not reaching Global Chat until it does.");
+                    return;
+                }
+                if (o == Outcome.Resign) body = null;
+                await Task.Delay(delays[attempt]).ConfigureAwait(false);
             }
-            catch (Exception ex) { ServerLog.Verbose($"Global chat relay: post failed ({ex.GetType().Name})."); }
+
+            if (r.Ok)
+            {
+                int lost = Interlocked.Exchange(ref _lost, 0);
+                if (lost > 0) ServerLog.Info($"Global chat relay: Global takes lines again; {lost} line(s) did not reach it.");
+                return;
+            }
+            // Never retried: a retry of a filtered line is the same line arriving again.
+            NoteRefusal(r);
+            ServerLog.Verbose($"Global chat relay: refused ({r.ErrorCode}).");
         }
 
         public static async Task<List<WorldChatLine>> RecentAsync(int limit, CancellationToken ct)
@@ -178,6 +218,8 @@ namespace KMHServerAddon.Features.Global
         {
             lock (_lock) { _queue.Clear(); _dropped = 0; _draining = false; }
             Interlocked.Exchange(ref _refusedUntilTicks, 0);
+            Interlocked.Exchange(ref _lost, 0);
+            Interlocked.Increment(ref _generation);
         }
     }
 

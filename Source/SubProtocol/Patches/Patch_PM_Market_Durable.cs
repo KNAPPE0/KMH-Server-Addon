@@ -99,6 +99,20 @@ namespace KMHServerAddon.SubProtocol.Patches
             if (left.Count > 0) ServerLog.Info($"Market: settled {left.Count} delivery(ies) left open by the last stop.");
         }
 
+        // Before a player's save goes out: their earlier sessions' deliveries are decided by the copy about to be sent.
+        internal static void CloseBeforeLoad(ServerClient client)
+        {
+            string user = User(client);
+            if (!Applied || string.IsNullOrEmpty(user)) return;
+            int session = Session(client);
+            foreach (RwtTransferRecord r in J.Take(x => ((x.Kind == J.MarketPay && x.To == user) || (x.Kind == J.MarketSale && x.From == user))
+                                                       && (x.State == J.AwaitingSave || x.State == J.Placing) && (x.Session != session || x.Created < J.Boot)))
+            {
+                if (r.State == J.Placing && J.SavedSince(r, r.PlacingAt)) Settle(r);
+                else Undo(r, payNow: false);
+            }
+        }
+
         private static void Settle(RwtTransferRecord r)
         {
             lock (Gate)
@@ -111,20 +125,24 @@ namespace KMHServerAddon.SubProtocol.Patches
             }
         }
 
-        private static void Undo(RwtTransferRecord r)
+        // Decided by the server's copy, so the player's next load is that copy: their own may already hold the delivery.
+        private static void Undo(RwtTransferRecord r, bool payNow = true)
         {
             lock (Gate)
             {
                 if (r.Kind == J.MarketPay)
                 {
                     if (J.Move(x => x.Id == r.Id && x.State == r.State, J.Restored, true) == null) return;
-                    Owe(r.Hash, r.To, r.Silver);
-                    ServerLog.Info($"Market: {r.To} left before their game saved the {r.Silver} silver they collected; it is owed to them again.");
+                    J.MarkServerCopy(r.To);
+                    Owe(r.Hash, r.To, r.Silver, payNow);
+                    ServerLog.Info($"Market: {r.To} left before their game saved the {r.Silver} silver they collected; it is owed to them again, and their next load is the server's copy.");
                     return;
                 }
+                if (J.Count(x => x.Id == r.Id && x.State == r.State) == 0) return;
+                J.MarkServerCopy(r.From);
                 object entry = Entry(r), file = AccessTools.Property(typeof(Master), "MarketFile")?.GetValue(null);
                 MethodInfo add = AccessTools.Method(file?.GetType(), "AddEntry");
-                if (entry == null || add == null || J.Count(x => x.Id == r.Id && x.State == r.State) == 0) return;
+                if (entry == null || add == null) return;
                 // Left open on failure, so the next start's recovery tries again rather than losing the listing.
                 string why = null;
                 try { add.Invoke(file, new[] { entry }); }
@@ -166,13 +184,13 @@ namespace KMHServerAddon.SubProtocol.Patches
         }
 
         // RWT wrote an offline seller's money into their file, which a login in that moment overwrote with its own copy.
-        internal static void Owe(string hash, string user, int amount)
+        internal static void Owe(string hash, string user, int amount, bool payNow = true)
         {
             if (string.IsNullOrEmpty(hash) || amount <= 0) return;
             lock (Gate)
             {
                 J.Open(J.MarketOwed, "market", user ?? "", hash, 0, 0, null, J.Owed, silver: amount);
-                ServerClient live = LiveByHash(hash);
+                ServerClient live = payNow ? LiveByHash(hash) : null;
                 if (live != null) PayOwed(live);
             }
         }
@@ -333,6 +351,66 @@ namespace KMHServerAddon.SubProtocol.Patches
             var taken = new HashSet<string>(Patch_PM_Market_Lock.Entries().Select(e => Traverse.Create(e).Property("Identifier").GetValue() as string).Where(x => x != null));
             for (int n = 1; taken.Contains(id); n++) id = Hash(input + "-" + n, noSpecialChars);
             return id;
+        }
+    }
+
+    // RWT sends the server's copy at login but the game loads its own whenever it has one, unless told otherwise.
+    [HarmonyPatch]
+    internal static class Patch_PM_Saves_ServerCopy
+    {
+        internal static bool Hooked;
+        internal static MethodInfo Target()
+        {
+            Type saves = typeof(PM_Login).Assembly.GetType(typeof(PM_Login).Namespace + ".PM_Saves");
+            MethodInfo m = saves == null ? null : AccessTools.Method(saves, "SendSaveToClient");
+            // The inserted ldarg.0 must be the player's connection, or every login would hand ForceFor something else.
+            ParameterInfo[] ps = m?.GetParameters();
+            return m != null && m.IsStatic && ps.Length > 0 && ps[0].ParameterType == typeof(ServerClient) ? m : null;
+        }
+        private static MethodBase TargetMethod() => Target();
+        private static bool Prepare() => Target() != null;
+
+        internal static readonly MethodInfo Force = AccessTools.Method(typeof(Patch_PM_Saves_ServerCopy), nameof(ForceFor));
+
+        // RWT's own setting stays first: ForceUseSave = its value, or this player's.
+        [HarmonyTranspiler]
+        private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> code)
+        {
+            List<CodeInstruction> list = code.ToList();
+            int done = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (!(list[i].operand is MethodInfo m) || m.Name != "set_ForceUseSave") continue;
+                if (i > 0 && list[i - 1].Calls(Force)) { done++; continue; }
+                if (done > 0) continue;
+                list.InsertRange(i, new[] { new CodeInstruction(System.Reflection.Emit.OpCodes.Ldarg_0), new CodeInstruction(System.Reflection.Emit.OpCodes.Call, Force) });
+                i += 2;
+                done++;
+            }
+            Hooked = done == 1;
+            if (!Hooked) ServerLog.Warn("Saves: RWT's step that sends a player their save was not found; a player whose gift or market delivery was undone may load their own copy and keep it twice.");
+            return list;
+        }
+
+        internal static bool ForceFor(bool configured, ServerClient client)
+        {
+            string user = client?.GetData<UserFile>()?.Username;
+            if (string.IsNullOrEmpty(user)) return configured;
+            try
+            {
+                KmhRwtMarket.CloseBeforeLoad(client);
+                Patch_PM_Transfers_Journal.CloseHoldsBeforeLoad(client);
+                // Kept until a save comes back from this session: a load that fails or is refused is forced again next time.
+                bool mine = J.ServerCopySent(user, client);
+                if (mine && !configured)
+                    ServerLog.Info($"Saves: {user} loads the server's copy of their colony: a gift, trade or market delivery was decided by it. Their game keeps its own copy as a backup; putting that back would repeat the delivery.");
+                return configured || mine;
+            }
+            catch (Exception ex)
+            {
+                ServerLog.Warn($"Saves: choosing which copy {user} loads threw {(ex.InnerException ?? ex).GetType().Name}; RWT's setting stands.");
+                return configured;
+            }
         }
     }
 

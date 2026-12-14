@@ -76,14 +76,29 @@ namespace KMHServerAddon.Maintenance
             if (Bad(user, "remove-player-guilds", reply)) return;
             Head("remove-player-guilds", user, commit, reply);
             string g = Features.Guilds.GuildStore.CurrentGuildOf(user);
-            reply($"  guild: {(string.IsNullOrEmpty(g) ? "(none)" : g)}");
+            bool owner = !string.IsNullOrEmpty(g) && Eq(Features.Guilds.GuildStore.RankOf(user), Features.Guilds.Dto.GuildMemberDto.RankOwner);
+            reply($"  guild: {(string.IsNullOrEmpty(g) ? "(none)" : g)}" + (owner && !commit ? " - Owner: ownership WOULD pass to the senior member" : ""));
             if (commit && !string.IsNullOrEmpty(g))
             {
                 if (!Backup($"remove-guilds-{user}", reply)) return;
-                if (Features.Guilds.GuildStore.Leave(user, out string err)) reply("  removed from guild (guild kept unless they were its last member; members' Hall refreshes on next open).");
+                // An absent Owner hands the guild on, as a wipe does, or nobody could ever lead it again.
+                if (Features.Guilds.GuildStore.LeaveForReset(user, out string heir, out string err))
+                {
+                    reply("  removed from guild" + (heir != null ? $"; ownership passed to {heir}" : " (guild kept unless they were its last member)") + ".");
+                    TellHeir(heir, user, g);
+                    try { Features.Guilds.GuildHandler.BroadcastAll(); }
+                    catch (Exception ex) { ServerLog.Warn($"remove-player-guilds: guild re-push failed ({ex.Message})."); }
+                }
                 else reply($"  [WARN] leave failed: {err} - left intact for admin review.");
             }
             Tail(commit, reply);
+        }
+
+        private static void TellHeir(string heir, string from, string guild)
+        {
+            if (string.IsNullOrEmpty(heir)) return;
+            Features.Notifications.KmhNotify.ToUser(heir, "positive", "You now own your guild",
+                $"Staff removed {from} from '{guild}', so ownership passed to you. You are its Owner now.");
         }
 
         public static void Unlink(string user, bool commit, Action<string> reply)
@@ -111,7 +126,7 @@ namespace KMHServerAddon.Maintenance
         public static void RepushAll(Action<string> reply)
         {
             KmhRepush.All();
-            reply("Re-pushed every board (market, auctions, wants, quests, sites, roads, standings, reputation, world, linked accounts, season) and each connected player's treasury.");
+            reply("Re-pushed every board (market, auctions, wants, quests, sites, roads, standings, reputation, world, linked accounts, season) and each connected player's guild and treasury.");
         }
 
         private static void EconomyWork(string user, bool commit, Action<string> reply)
@@ -123,6 +138,11 @@ namespace KMHServerAddon.Maintenance
             foreach (Features.Auctions.Dto.AuctionDto a in Features.Auctions.AuctionStore.AllForAdmin())
                 if (a != null && Eq(a.SellerUsername, user)) { auc++; if (commit) Features.Auctions.AuctionStore.AdminVoid(a.Id); }
             reply($"  auctions (seller): {auc}{(commit ? " voided (bids returned to bidders)" : "")}");
+            int leading = 0;
+            foreach (Features.Auctions.Dto.AuctionDto a in Features.Auctions.AuctionStore.AllForAdmin())
+                if (a != null && a.CurrentBid > 0 && Eq(a.HighBidder, user) && !Eq(a.SellerUsername, user)) leading++;
+            if (leading > 0)
+                reply($"  leading auction bids: {leading}{(commit ? " withdrawn" : " WOULD be withdrawn")} (bid silver burned; those auctions go on)");
 
             int want = 0;
             foreach (Features.WantBoard.Dto.WantDto w in Features.WantBoard.WantStore.AllForAdmin())
@@ -183,9 +203,12 @@ namespace KMHServerAddon.Maintenance
             string guild = string.IsNullOrEmpty(g) ? "(none)" : g;
             // Said out loud, because Verify only checks economy and site data and would miss a failed leave.
             if (commit && !string.IsNullOrEmpty(g))
-                guild += Features.Guilds.GuildStore.LeaveForReset(user, out string heir, out string leaveErr)
-                       ? (heir != null ? $" - removed, ownership passed to {heir}" : " - removed")
-                       : $" - [WARN] leave failed ({leaveErr}), still a member";
+            {
+                bool left = Features.Guilds.GuildStore.LeaveForReset(user, out string heir, out string leaveErr);
+                guild += left ? (heir != null ? $" - removed, ownership passed to {heir}" : " - removed")
+                              : $" - [WARN] leave failed ({leaveErr}), still a member";
+                if (left) TellHeir(heir, user, g);
+            }
             else if (!string.IsNullOrEmpty(g) && Eq(Features.Guilds.GuildStore.RankOf(user), Features.Guilds.Dto.GuildMemberDto.RankOwner))
                 guild += " - Owner: ownership WOULD pass to the senior member";
             reply($"  guild: {guild}");

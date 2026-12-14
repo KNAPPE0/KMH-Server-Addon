@@ -17,7 +17,7 @@ namespace KMHServerAddon.Maintenance
         {
             var names = new List<string>();
             Type t = typeof(KmhIlReader).Assembly.GetType(typeName);
-            MethodInfo m = Resolve(t, methodName, paramCount);
+            MethodInfo m = Resolve(t, methodName, paramCount) ?? throw Unresolved(typeName, methodName);
             // Async/iterator bodies compile into a nested state machine; the method itself only shows Create/Start/get_Task.
             if (t != null) Walk(t, methodName, namePrefix, names, 0);
 
@@ -29,7 +29,7 @@ namespace KMHServerAddon.Maintenance
         public static List<string> CallsMadeBy(MethodBase m)
         {
             var names = new List<string>();
-            if (m == null) return names;
+            if (m == null) throw new InvalidOperationException("IL check: no method given - a check on nothing would pass");
             if (m.DeclaringType != null) Walk(m.DeclaringType, m.Name, null, names, 0);
             names.AddRange(Body(m));
             return names;
@@ -56,10 +56,32 @@ namespace KMHServerAddon.Maintenance
             }
         }
 
+        // Every bool-returning Install* hook is called once by Install and its result goes straight to Require,
+        // as tools/admission-il-check asserts; "Install calls Require somewhere" lets one unchecked hook through.
+        public static List<string> InstallHooksNotRequired(Type t)
+        {
+            var bad = new List<string>();
+            var calls = new List<string>(Body(Resolve(t, "Install", -1), true));
+            if (calls.Count == 0) { bad.Add("Install (no calls read)"); return bad; }
+            string owner = t.Name + ".";
+            int hooks = 0;
+            foreach (MethodInfo m in t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly))
+            {
+                if (m.Name == "Install" || !m.Name.StartsWith("Install", StringComparison.Ordinal) || m.ReturnType != typeof(bool)) continue;
+                hooks++;
+                string hook = owner + m.Name;
+                int at = calls.IndexOf(hook), n = calls.FindAll(c => c == hook).Count;
+                string next = at >= 0 && at + 1 < calls.Count ? calls[at + 1] : "none";
+                if (n != 1 || next != owner + "Require") bad.Add($"{m.Name} (called {n}x, next call {next})");
+            }
+            if (hooks == 0) bad.Add("no Install* hooks found");
+            return bad;
+        }
+
         public static List<string> QualifiedCallsMadeBy(string typeName, string methodName)
         {
             Type t = typeof(KmhIlReader).Assembly.GetType(typeName);
-            return new List<string>(Body(Resolve(t, methodName, -1), true));
+            return new List<string>(Body(Resolve(t, methodName, -1) ?? throw Unresolved(typeName, methodName), true));
         }
 
         private static IEnumerable<string> Body(MethodBase m, bool qualified = false)
@@ -101,13 +123,18 @@ namespace KMHServerAddon.Maintenance
                                                  | BindingFlags.DeclaredOnly))
                 if (mi.Name == methodName) candidates.Add(mi);
 
+            // Two overloads with the count asked for are ambiguous: reading either could pass a check meant for the other.
             if (paramCount >= 0)
             {
-                foreach (MethodInfo mi in candidates) if (mi.GetParameters().Length == paramCount) return mi;
-                return null;
+                List<MethodInfo> same = candidates.FindAll(mi => mi.GetParameters().Length == paramCount);
+                return same.Count == 1 ? same[0] : null;
             }
             foreach (MethodInfo mi in candidates) if (mi.GetParameters().Length == 0) return mi;
             return candidates.Count == 1 ? candidates[0] : null;
         }
+
+        // A negative assertion ("never calls X") on a method that is not there would pass on nothing.
+        private static InvalidOperationException Unresolved(string typeName, string methodName)
+            => new InvalidOperationException($"IL check: {typeName}.{methodName} is missing or ambiguous - fix the check, it would pass on nothing");
     }
 }

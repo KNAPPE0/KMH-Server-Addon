@@ -61,6 +61,11 @@ namespace KMHServerAddon.Maintenance
             Refuses("IPv4-mapped private",   "::ffff:10.1.2.3");
             Refuses("6to4 wrapping private", "2002:0a00:0001::1");     // 10.0.0.1 inside 2002::/16
             Refuses("NAT64 wrapping private","64:ff9b::c0a8:0101");    // 192.168.1.1 inside 64:ff9b::/96
+            // I-116d: the other ways an IPv6 literal carries a private IPv4 address.
+            Refuses("IPv4-compatible loopback",   "::127.0.0.1");
+            Refuses("IPv4-compatible private",    "::10.1.2.3");
+            Refuses("IPv4-translated metadata",   "::ffff:0:169.254.169.254");
+            Refuses("local-use NAT64",            "64:ff9b:1::5db8:d822");  // even wrapping a public address
 
             // ...and the ones it must still allow, or the resolver could never fetch anything at all.
             void Allows(string label, string address)
@@ -72,6 +77,17 @@ namespace KMHServerAddon.Maintenance
             Allows("a public v6", "2606:2800:220:1:248:1893:25c8:1946");
             Allows("172.15 just below the private block", "172.15.0.1");
             Allows("172.32 just above the private block", "172.32.0.1");
+
+            // I-115b: an ffmpeg that cannot run is named as that, not as a build without an H.264 encoder.
+            try
+            {
+                Features.Media.KmhVideoTools.ResetForTest();
+                Features.Media.KmhVideoTools.ReadCapabilities("ffmpeg", args => ("", "cannot execute binary file: Exec format error"));
+                string kept = Features.Media.KmhVideoTools.RunErrorForTest;
+                r.Add(("video: an ffmpeg that cannot run keeps its error for the owner's log",
+                       kept.Contains("Exec format error"), $"kept '{kept}'"));
+            }
+            finally { Features.Media.KmhVideoTools.ResetForTest(); }
 
             // A literal address in the url skips DNS entirely, which is the most direct way to aim at 127.0.0.1.
             r.Add(("media: a literal private address in a url is refused before any connection",
@@ -588,6 +604,15 @@ namespace KMHServerAddon.Maintenance
                    && Features.Media.KmhVideoHelper.ProbeArguments("https://www.youtube.com/watch?v=abc123defgh")[0]
                       == "--ignore-config", fetchShown));
 
+            // A stale yt-dlp says so in a warning weeks before it fails; muted, the owner only heard once playback broke.
+            string mixed = "WARNING: [youtube] abc123defgh: nsig extraction failed\nERROR: [youtube] abc123defgh: Video unavailable\n";
+            r.Add(("video: the helper's warnings reach the owner, and a player is told the error, not a warning",
+                   !fetchArgs.Contains("--no-warnings")
+                   && !Features.Media.KmhVideoHelper.ProbeArguments("https://www.youtube.com/watch?v=abc123defgh").Contains("--no-warnings")
+                   && Features.Media.KmhVideoHelper.ErrorLine(mixed) == "ERROR: [youtube] abc123defgh: Video unavailable"
+                   && Features.Media.KmhVideoHelper.OwnerHint("WARNING: You are using an outdated version. Please update yt-dlp").Contains("out of date"),
+                   Features.Media.KmhVideoHelper.ErrorLine(mixed)));
+
             // The link is the last entry and "--" is the one before it, so it can never be read as an option.
             bool Trails(IReadOnlyList<string> args, string url)
                 => args.Count >= 2 && args[args.Count - 1] == url && args[args.Count - 2] == "--";
@@ -866,8 +891,17 @@ namespace KMHServerAddon.Maintenance
                 File.WriteAllText(newFile, "x");
                 File.SetLastWriteTimeUtc(oldFile, DateTime.UtcNow.AddHours(-(Math.Max(1, keptHours) + 24)));
                 Features.Media.KmhVideoCache.Touch(newFile);
+                string[] dead = { oldFile + ".f140.m4a", newFile + ".ytdl", Path.ChangeExtension(newFile, ".temp.mp4"), newFile + ".part" };
+                foreach (string d in dead) { File.WriteAllText(d, "x"); File.SetLastWriteTimeUtc(d, DateTime.UtcNow.AddHours(-3)); }
+                string liveStream = newFile + ".f251.m4a";
+                File.WriteAllText(liveStream, "x");
+                File.WriteAllText(Features.Media.KmhVideoCache.FactsOf(newFile), "{}");
+                File.SetLastWriteTimeUtc(Features.Media.KmhVideoCache.FactsOf(newFile), DateTime.UtcNow.AddHours(-3));
                 Features.Media.KmhVideoCache.Sweep();
                 sweepRules = keptHours <= 0 || (!File.Exists(oldFile) && File.Exists(newFile));
+                bool leftovers = Array.TrueForAll(dead, d => !File.Exists(d)) && File.Exists(liveStream)
+                              && File.Exists(Features.Media.KmhVideoCache.FactsOf(newFile));
+                r.Add(("video: a dead fetch's unmerged streams are swept, a running one and a kept video's sidecar are not", leftovers, ""));
             }
             catch { sweepRules = false; }
             finally
@@ -876,6 +910,23 @@ namespace KMHServerAddon.Maintenance
                 try { Directory.Delete(sandbox, true); } catch { }
             }
             r.Add(("video: the sweep drops a stale file and keeps the one in use", sweepRules, $"kept {keptHours}h"));
+
+            int keep = Features.Media.KmhVideoTools.StderrKeepChars;
+            string flood = Features.Media.KmhVideoTools.Head(new StringReader("first error\n" + new string('e', keep * 8)), keep);
+            r.Add(("video: a tool reporting every frame is kept to its first errors, not held whole in memory",
+                   flood.Length == keep && flood.StartsWith("first error", StringComparison.Ordinal)
+                   && Features.Media.KmhVideoTools.Head(new StringReader("short"), keep) == "short", $"{flood.Length} chars kept"));
+
+            string clipId = Features.Media.KmhVideoCache.IdentityOf("https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=1&hm=bad");
+            r.Add(("video: a re-signed reference stands in only for the attachment the link names",
+                   Features.Media.KmhVideoPrepare.SameAttachment("https://media.discordapp.net/attachments/1/2/clip.mp4?ex=2&hm=new", clipId)
+                   && !Features.Media.KmhVideoPrepare.SameAttachment("https://cdn.discordapp.com/attachments/1/3/other.mp4?ex=2&hm=new", clipId)
+                   && !Features.Media.KmhVideoPrepare.SameAttachment("https://example.com/attachments/1/2/clip.mp4", clipId)
+                   && !Features.Media.KmhVideoPrepare.SameAttachment("", clipId), clipId));
+            r.Add(("video: two conversions of one video download into files of their own",
+                   Features.Media.KmhVideoCache.SourcePathFor(clipId, "mp4", 720) != Features.Media.KmhVideoCache.SourcePathFor(clipId, "webm", 720)
+                   && Features.Media.KmhVideoCache.SourcePathFor(clipId, "mp4", 720) != Features.Media.KmhVideoCache.SourcePathFor(clipId, "mp4", 480)
+                   && Path.GetFileName(Features.Media.KmhVideoCache.SourcePathFor(clipId, "mp4", 720)).StartsWith("src_", StringComparison.Ordinal), ""));
 
             // The title is only learned while fetching, so a cache hit an hour later has nothing else to show.
             bool titleRules;
@@ -979,7 +1030,172 @@ namespace KMHServerAddon.Maintenance
                        $"limit with a 1024 MB cache={v.FetchLimitMegabytes}, fetch uses it={used}"));
             }
 
+            Conversion(r);
+            ConversionWithRealTools(r);
             return r;
+        }
+
+        private const string Mp4 = Features.Media.KmhVideoConvert.Mp4H264Aac, Webm = Features.Media.KmhVideoConvert.WebmVp8Vorbis,
+                             WebmSilent = Features.Media.KmhVideoConvert.WebmVp8;
+
+        private static Features.Media.KmhVideoProbe.Facts Clip(string codec, string pix = "yuv420p", string audio = "aac",
+                                                              string container = "mov,mp4,m4a,3gp,3g2,mj2", int w = 1280, int h = 720,
+                                                              double fps = 30, double seconds = 10)
+            => new Features.Media.KmhVideoProbe.Facts
+            {
+                Container = container, HasVideo = true, VideoCodec = codec, PixFmt = pix, Width = w, Height = h, Fps = fps, NominalFps = fps,
+                Seconds = seconds, HasAudio = audio.Length > 0, AudioCodec = audio, AudioProfile = audio == "aac" ? "LC" : "",
+            };
+
+        // What a player's game decodes is judged from the file's own streams, never its name; anything else is converted.
+        private static void Conversion(List<(string, bool, string)> r)
+        {
+            Features.Media.KmhVideoConvert.Plan D(Features.Media.KmhVideoProbe.Facts f, string profile = Mp4)
+                => Features.Media.KmhVideoConvert.Decide(f, profile, 720, 600);
+            string Why(Features.Media.KmhVideoConvert.Plan p) => $"{p.Action} ({string.Join(", ", p.Why)}{p.Reason})";
+            const Features.Media.KmhVideoConvert.Action Remux = Features.Media.KmhVideoConvert.Action.Remux,
+                                                        Convert = Features.Media.KmhVideoConvert.Action.Convert,
+                                                        Refuse = Features.Media.KmhVideoConvert.Action.Refuse;
+
+            var plain = D(Clip("h264"));
+            var plainWebm = D(Clip("h264"), Webm);
+            r.Add(("video: H.264 with AAC in MP4 is copied as it is for 1.7, and converted for 1.6 on Linux",
+                   plain.Action == Remux && plainWebm.Action == Convert, $"{Why(plain)}; webm {Why(plainWebm)}"));
+
+            var hdr = Clip("hevc", "yuv420p10le", w: 3840, h: 2160, fps: 60); hdr.Transfer = "smpte2084";
+            var hdrPlan = D(hdr);
+            r.Add(("video: 4K HDR HEVC at 60 fps is converted to 720p, tone-mapped, for both games",
+                   hdrPlan.Action == Convert && hdrPlan.Height == 720 && hdrPlan.Fps == 60 && hdrPlan.Why.Contains("HDR")
+                   && hdrPlan.Why.Contains("video codec hevc") && D(hdr, Webm).Action == Convert, Why(hdrPlan)));
+
+            var vp9 = D(Clip("vp9", audio: "opus", container: "matroska,webm"));
+            var av1 = D(Clip("av1", audio: "opus", container: "matroska,webm"));
+            var avi = D(Clip("h264", container: "avi"));
+            r.Add(("video: VP9, AV1 and anything in AVI are converted, even a codec the game reads",
+                   vp9.Action == Convert && av1.Action == Convert && avi.Action == Convert && avi.Why.Contains("container avi"),
+                   $"vp9 {Why(vp9)}; av1 {Why(av1)}; avi {Why(avi)}"));
+
+            var rotated = Clip("h264"); rotated.Rotation = 90;
+            var vfr = Clip("h264"); vfr.Fps = 15.3;
+            var interlaced = Clip("h264"); interlaced.FieldOrder = "tt";
+            var anamorphic = Clip("h264"); anamorphic.SarNum = 4; anamorphic.SarDen = 3;
+            var high444 = Clip("h264", "yuv444p");
+            var odd = Clip("h264", w: 641, h: 361);
+            var each = new[] { D(rotated), D(vfr), D(interlaced), D(anamorphic), D(high444), D(odd), D(Clip("h264", audio: "pcm_s16le")) };
+            r.Add(("video: rotation, variable rate, interlacing, stretched pixels, 4:4:4, odd sizes and PCM sound are converted",
+                   Array.TrueForAll(each, p => p.Action == Convert) && D(rotated).Height == 720,
+                   string.Join("; ", Array.ConvertAll(each, Why))));
+
+            var silent = D(Clip("vp8", audio: "vorbis", container: "matroska,webm"), WebmSilent);
+            var vorbis = D(Clip("vp8", audio: "vorbis", container: "matroska,webm"), Webm);
+            r.Add(("video: VP8 with Vorbis is copied for 1.6 on Linux, and copied without sound where the game plays none",
+                   vorbis.Action == Remux && vorbis.Audio && silent.Action == Remux && !silent.Audio, $"{Why(vorbis)}; silent {Why(silent)}"));
+
+            var none = new Features.Media.KmhVideoProbe.Facts { Error = "that file has no picture to play" };
+            var huge = D(Clip("h264", w: 16384, h: 9216));
+            var longClip = D(Clip("h264", seconds: 3600));
+            r.Add(("video: no picture, a frame over 8192 pixels and a clip over the length limit are refused before ffmpeg runs",
+                   D(none).Action == Refuse && huge.Action == Refuse && longClip.Action == Refuse, $"{Why(D(none))}; {Why(huge)}; {Why(longClip)}"));
+
+            var cover = Features.Media.KmhVideoProbe.Parse(
+                "{\"format\":{\"format_name\":\"mov,mp4\",\"duration\":\"5.0\"},\"streams\":["
+                + "{\"codec_type\":\"video\",\"codec_name\":\"mjpeg\",\"width\":600,\"height\":600,\"disposition\":{\"attached_pic\":1}},"
+                + "{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"channels\":2},"
+                + "{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"pix_fmt\":\"yuv420p\",\"width\":1920,\"height\":1080,"
+                + "\"avg_frame_rate\":\"30/1\",\"r_frame_rate\":\"30/1\",\"side_data_list\":[{\"rotation\":-90}]}]}");
+            var audioOnly = Features.Media.KmhVideoProbe.Parse("{\"format\":{\"format_name\":\"mp3\"},\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"mp3\"}]}");
+            var junk = Features.Media.KmhVideoProbe.Parse("<html>not json</html>");
+            r.Add(("video: the probe skips cover art, reads rotation, and refuses sound-only files and junk",
+                   cover.VideoCodec == "h264" && cover.Width == 1920 && cover.Rotation != 0 && cover.HasAudio && cover.Seconds == 5.0
+                   && audioOnly.Error.Length > 0 && junk.Error.Length > 0,
+                   $"picked {cover.VideoCodec} {cover.Width}x{cover.Height} rot {cover.Rotation}; audio-only '{audioOnly.Error}'; junk '{junk.Error}'"));
+
+            // A name like "concat:..." or "-i" must stay a local file: every path goes in as file:, and only file input is allowed.
+            string evil = "concat:a.mp4|b.mp4";
+            var convert = Features.Media.KmhVideoConvert.ConvertArguments(hdr, hdrPlan, evil, "out.part", Mp4, "libopenh264", true, 2, 600);
+            var remux = Features.Media.KmhVideoConvert.RemuxArguments(evil, "out.part", Mp4, true);
+            var probe = Features.Media.KmhVideoProbe.Arguments(evil);
+            bool Fenced(IReadOnlyList<string> a, string whitelist)
+            {
+                var list = new List<string>(a);
+                int w = list.IndexOf("-protocol_whitelist"), i = list.IndexOf("-i");
+                return w >= 0 && w + 1 < list.Count && list[w + 1] == whitelist && !list.Contains(evil)
+                    && (i < 0 || list[i + 1] == "file:" + evil);
+            }
+            bool fenced = Fenced(convert, "file,pipe") && Fenced(remux, "file,pipe") && Fenced(probe, "file")
+                       && new List<string>(convert).Contains("-map_metadata") && new List<string>(convert).Contains("-t");
+            string chain = Features.Media.KmhVideoConvert.Filters(hdr, hdrPlan, true);
+            bool tone = chain.Contains("tonemap=") && !Features.Media.KmhVideoConvert.Filters(Clip("h264"), plain, true).Contains("tonemap=")
+                     && chain.EndsWith("format=yuv420p", StringComparison.Ordinal);
+            r.Add(("video: ffmpeg and ffprobe read only local files, drop metadata, stop at the length limit, and tone-map only HDR",
+                   fenced && tone, $"fenced={fenced} toneMap={tone}"));
+        }
+
+        // Set KMH_MEDIA_FIXTURES to a folder of sample videos and put the media tools first on PATH: each is converted and read back.
+        private static void ConversionWithRealTools(List<(string, bool, string)> r)
+        {
+            const string Name = "video: every sample converts to a file the player's game decodes, with a thumbnail";
+            string dir = Environment.GetEnvironmentVariable("KMH_MEDIA_FIXTURES") ?? "";
+            if (dir.Length == 0 || !Directory.Exists(dir))
+            {
+                r.Add(Diagnostics.KmhSelfTestResult.Skipped(Name, "KMH_MEDIA_FIXTURES is not set to a folder of sample videos"));
+                return;
+            }
+            Features.Media.KmhVideoTools.ResetForTest();
+            string outDir = Path.Combine(Path.GetTempPath(), "kmh-video-selftest-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(outDir);
+            try
+            {
+                var cases = new List<(string File, string Profile)>();
+                foreach (string f in new[] { "h264_aac.mp4", "hevc10_hdr_4k60.mp4", "vp9_opus.mkv", "av1_opus.webm", "vp8_vorbis.webm",
+                                             "mpeg4_mp3.avi", "h264_pcm.mov", "rotated90.mp4", "vfr.mp4", "noaudio.mp4", "interlaced.mp4",
+                                             "odd.mp4", "anamorphic.mp4", "h264_444.mp4", "h264_1080p60.mp4" })
+                    cases.Add((f, Mp4));
+                foreach (string f in new[] { "h264_aac.mp4", "hevc10_hdr_4k60.mp4", "av1_opus.webm", "vp8_vorbis.webm", "noaudio.mp4" })
+                    cases.Add((f, Webm));
+                foreach (string f in new[] { "h264_aac.mp4", "vp8_vorbis.webm" }) cases.Add((f, WebmSilent));
+
+                foreach ((string file, string profile) in cases)
+                {
+                    string src = Path.Combine(dir, file);
+                    string target = Path.Combine(outDir, $"{Path.GetFileNameWithoutExtension(file)}_{profile}.{Features.Media.KmhVideoConvert.Extension(profile)}");
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    var facts = Features.Media.KmhVideoProbe.Read(src);
+                    var made = Features.Media.KmhVideoConvert.Make(facts, src, target, profile, 720, 600, null);
+                    var m = made.Made;
+                    bool mp4 = profile == Mp4;
+                    bool codecs = m != null && m.VideoCodec == (mp4 ? "h264" : "vp8") && m.PixFmt == "yuv420p" && m.Height <= 720
+                               && (profile == WebmSilent ? !m.HasAudio : !m.HasAudio || m.AudioCodec == (mp4 ? "aac" : "vorbis"))
+                               && m.HasAudio == (facts.HasAudio && profile != WebmSilent);
+                    bool shape = m != null && (file != "rotated90.mp4" || m.Height > m.Width) && m.SquarePixels && !m.Hdr && !m.Interlaced;
+                    string thumb = Features.Media.KmhVideoCache.ThumbOf(target);
+                    if (m != null) Features.Media.KmhVideoConvert.Thumbnail(target, thumb, m.Seconds);
+                    bool jpeg = File.Exists(thumb) && new FileInfo(thumb).Length > 100 && File.ReadAllBytes(thumb)[0] == 0xFF;
+                    if (jpeg) { ImageInfo size = Image.Identify(Features.Media.KmhMediaTranscode.Decoding(), File.ReadAllBytes(thumb)); jpeg = Math.Max(size.Width, size.Height) <= 640; }
+                    bool ok = made.Error.Length == 0 && codecs && shape && jpeg && File.Exists(target) && !File.Exists(target + ".part");
+                    r.Add(($"{Name}: {file} as {profile}", ok,
+                           m == null ? made.Error
+                                     : $"{facts.VideoCodec}/{facts.AudioCodec} {facts.Width}x{facts.Height} -> {m.VideoCodec}/{m.AudioCodec} {m.Width}x{m.Height} "
+                                       + $"{m.Fps:0.##} fps {m.Seconds:0.0} s, thumb={jpeg}, {sw.ElapsedMilliseconds} ms"));
+                }
+
+                foreach (string file in new[] { "zero.mp4", "fake.mp4", "truncated.mp4" })
+                {
+                    string src = Path.Combine(dir, file);
+                    string target = Path.Combine(outDir, Path.GetFileNameWithoutExtension(file) + "_bad.mp4");
+                    var made = Features.Media.KmhVideoConvert.Make(Features.Media.KmhVideoProbe.Read(src), src, target, Mp4, 720, 600, null);
+                    // Refused, or (a cut-off file whose start is intact) converted into one that plays: never a broken file.
+                    bool ok = made.Error.Length > 0 ? !File.Exists(target) : made.Made != null && made.Made.VideoCodec == "h264";
+                    bool leftover = Directory.GetFiles(outDir, "*.part").Length > 0;
+                    r.Add(($"video: a broken or fake file never yields a broken one: {file}", ok && !leftover,
+                           made.Error.Length > 0 ? "refused: " + made.Error : "converted the intact part"));
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(outDir, true); } catch { }
+                Features.Media.KmhVideoTools.ResetForTest();
+            }
         }
 
         private static Features.Media.MediaConfig Clamped(Features.Media.MediaConfig c) { c.Clamp(); return c; }

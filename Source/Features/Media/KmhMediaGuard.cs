@@ -55,6 +55,18 @@ namespace KMHServerAddon.Features.Media
                 for (int i = 0; i < 15; i++) if (b[i] != 0) { allZeroButLast = false; break; }
                 if (allZeroButLast && (b[15] == 0 || b[15] == 1)) { why = "IPv6 unspecified or loopback"; return false; }
 
+                // ::a.b.c.d (IPv4-compatible) and ::ffff:0:a.b.c.d (IPv4-translated) carry an IPv4 address the stack may use.
+                bool zeroTo7 = true;
+                for (int i = 0; i < 8; i++) if (b[i] != 0) { zeroTo7 = false; break; }
+                if (zeroTo7 && ((b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0) || (b[8] == 0xff && b[9] == 0xff && b[10] == 0 && b[11] == 0)))
+                {
+                    var embedded = new IPAddress(new[] { b[12], b[13], b[14], b[15] });
+                    if (!IsPublicAddress(embedded, out string inner)) { why = "IPv4-in-IPv6 wrapping " + inner; return false; }
+                }
+                // 64:ff9b:1::/48 is local-use NAT64 (RFC 8215): never public, and where it puts the IPv4 address is the operator's choice.
+                if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0x00 && b[5] == 0x01)
+                { why = "local-use NAT64 64:ff9b:1::/48"; return false; }
+
                 // 2002::/16 - 6to4, which embeds an IPv4 address that may itself be private.
                 if (b[0] == 0x20 && b[1] == 0x02)
                 {

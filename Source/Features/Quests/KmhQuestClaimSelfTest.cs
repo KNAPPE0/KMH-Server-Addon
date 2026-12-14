@@ -536,9 +536,14 @@ namespace KMHServerAddon.Features.Quests
             Check("Quest stats: every completion path records the contract (streak and per-kind boards), the auto-verified one too", () =>
             {
                 const string Store = "KMHServerAddon.Features.Quests.QuestStore";
+                // Every path records through CountCompletion, the one place the two-verified-accounts rule is applied.
                 List<string> calls = Maintenance.KmhIlReader.CallsMadeBy(Store, "VerifyComplete", -1);
-                bool ok = calls.Contains("RecordContractCompleted") && !calls.Contains("BumpQuestsCompleted");
-                return (ok, $"VerifyComplete records the contract={calls.Contains("RecordContractCompleted")} bumps the bare counter={calls.Contains("BumpQuestsCompleted")}");
+                List<string> counted = Maintenance.KmhIlReader.CallsMadeBy(Store, "CountCompletion", -1);
+                bool routed = calls.Contains("CountCompletion") && !calls.Contains("RecordContractCompleted");
+                bool records = counted.Contains("RecordContractCompleted") && counted.Contains("CountsBetween");
+                bool bare = calls.Contains("BumpQuestsCompleted") || counted.Contains("BumpQuestsCompleted");
+                bool ok = routed && records && !bare;
+                return (ok, $"VerifyComplete counts through CountCompletion={routed}, which records the contract behind the verified-accounts rule={records}, bumps the bare counter={bare}");
             });
 
             Check("Quest stats: a hunt the poster approves on review counts on the Hunts board between two verified accounts", () =>
@@ -564,6 +569,53 @@ namespace KMHServerAddon.Features.Quests
                     }
                     finally { PlayerStats.PlayerStatsStore.RemoveUser(claimer); }
                 }, hunt: true));
+
+            Check("Quest stats: the same approved hunt between accounts Global never verified counts on no board", () =>
+                Verified(1000, 0, (poster, claimer, id) =>
+                {
+                    int Hunts() => PlayerStats.PlayerStatsStore.BuildSnapshot().Entries
+                        .Find(e => string.Equals(e.Username, claimer, StringComparison.OrdinalIgnoreCase))?.ContractsHunt ?? 0;
+                    try
+                    {
+                        int before = Hunts();
+                        bool reported = QuestStore.VerifyComplete(claimer, id, out _);
+                        bool approved = QuestStore.ReviewProof(poster, id, true, "ok", out _);
+                        int after = Hunts();
+                        bool ok = reported && approved && QuestStore.StateForTest(id) == QuestEntry.StateCompleted && after == before;
+                        return (ok, $"reported={reported} approved={approved} state={QuestStore.StateForTest(id)} huntsCounted={after - before} (0)");
+                    }
+                    finally { PlayerStats.PlayerStatsStore.RemoveUser(claimer); }
+                }, hunt: true));
+
+            // I-127: submitted work is paid from its own escrow; a claim not yet submitted burns, its claimer told; a frozen poster pays nothing.
+            Check("Quest: a poster reset pays submitted claims from escrow, burns the rest, and tells each claimer", () =>
+            {
+                string poster = User("p"), done = User("c"), working = User("c"), frozen = User("p"), frozenDone = User("c");
+                try
+                {
+                    long a = PostBounty(poster, 300), b = PostBounty(poster, 200), open = PostBounty(poster, 100), f = PostBounty(frozen, 150);
+                    if (a == 0 || b == 0 || open == 0 || f == 0) return (false, "could not post");
+                    bool setUp = QuestStore.Claim(done, a) && QuestStore.Submit(done, a, out _) && QuestStore.Claim(working, b)
+                                 && QuestStore.Claim(frozenDone, f) && QuestStore.Submit(frozenDone, f, out _);
+                    Moderation.KmhEconomyGuard.Freeze(frozen, "selftest", "selftest", out _);
+                    QuestStore.PurgePoster(poster);
+                    QuestStore.PurgePoster(frozen);
+                    long paid = TreasuryStore.GetPersonalSilver(done), unpaid = TreasuryStore.GetPersonalSilver(working);
+                    long frozenPaid = TreasuryStore.GetPersonalSilver(frozenDone), posterLeft = TreasuryStore.GetPersonalSilver(poster);
+                    bool toldPaid = Notifications.NotificationStore.PeekForUser(done).Exists(n => n.Body.Contains("had their data reset"));
+                    bool toldWithdrawn = Notifications.NotificationStore.PeekForUser(working).Exists(n => n.Body.Contains("was withdrawn"));
+                    bool noEscrow = !QuestStore.HasPosterEscrow(poster) && !QuestStore.HasPosterEscrow(frozen);
+                    bool ok = setUp && paid == 300 && unpaid == 0 && frozenPaid == 0 && posterLeft == 0 && toldPaid && toldWithdrawn && noEscrow;
+                    return (ok, $"setUp={setUp} submitted paid={paid} (want 300) claimed paid={unpaid} frozen poster's claimer paid={frozenPaid} "
+                              + $"poster silver={posterLeft} told paid={toldPaid} told withdrawn={toldWithdrawn} escrow gone={noEscrow}");
+                }
+                finally
+                {
+                    Moderation.KmhEconomyGuard.Unfreeze(frozen, out _);
+                    foreach (string u in new[] { done, working, frozenDone }) Notifications.NotificationStore.ClearUser(u);
+                    Cleanup(poster, frozen, done, working, frozenDone);
+                }
+            });
 
             Check("Quest: a season wipe leaves no quest, and its escrow does not survive", () =>
             {

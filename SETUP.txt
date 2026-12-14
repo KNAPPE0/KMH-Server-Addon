@@ -30,7 +30,9 @@ For a new server, RimWorld Together's Server-win-x64.zip in the setup's folder
 is used the same way when it is a release the wizard knows (the RimWorld
 version then follows it); otherwise the wizard downloads the server from
 RimWorld Together's GitHub release and checks it. With both zips next to the
-setup nothing is downloaded at all: an offline install. On the command line,
+setup nothing is downloaded at all: an offline install. That is not offline
+play: the server registers with Colony Nexus Global once, and every player signs
+in with Steam through Global before they are admitted. On the command line,
 "Colony-Nexus-Server-Setup.exe --cli packages" lists what is next to it and
 whether it verifies.
 
@@ -39,6 +41,9 @@ whether it verifies.
                         explained, and "Show advanced settings" (remembered)
                         adds ports, "This computer only", the Discord bridge,
                         media tools, logon start and the Windows service.
+                        The media tools (for in-game video) are ticked: setup
+                        downloads them unless you untick them, and a failed
+                        download only warns.
                         Everything that publishes the server is off unless you
                         tick it. Registering with Colony Nexus Global (private,
                         never listed) is ticked: players sign in with Steam
@@ -172,7 +177,11 @@ The wizard:
      is never listed publicly or sending telemetry unless you said so, starts the
      server once so it creates its files, applies your answers, writes a start
      script (Linux: also a systemd unit and a console helper), and offers the
-     video tools (yt-dlp and ffmpeg, into Tools/; only after a yes);
+     video tools (yt-dlp, ffmpeg and ffprobe, into Tools/; the answer defaults
+     to yes, and a failed download only warns). Those are their publishers'
+     current releases, checked against the checksum list each publisher posts
+     beside them (MD5 only for the linux-arm ffmpeg), not against a checksum
+     pinned in setup as the Colony Nexus and RimWorld Together zips are;
   6. checks the result, then prints the commands that install the systemd unit
      (it never runs them) or, on Windows, explains how to start the server when
      you log in, through shell:startup.
@@ -187,7 +196,7 @@ no: the private identity this server registers with Colony Nexus Global at its
 first start. Players sign in with Steam through it, so a server without one
 admits nobody ('kmh global private' in the console registers it later). UPnP
 stays off on a new server. Setup itself contacts only GitHub, to download the
-RimWorld Together release (and the optional video tools after a yes); the first
+RimWorld Together release (and the video tools, unless you answer no); the first
 start it runs registers with Colony Nexus Global unless you answered no.
 It never opens firewall or router ports, installs nothing outside the server
 folder, and never shows or logs passwords or tokens. A new-server run that stops
@@ -263,10 +272,10 @@ Then run KMHServerAddon.exe (NOT the RWT server).
 There are two downloads per platform, and which one you took decides what is in
 the zip:
 
-  KMH-ColonyNexus-ServerAddon-v1.4.0-<platform>.zip
+  KMH-ColonyNexus-ServerAddon-v1.4.0.1-<platform>.zip
     One KMHServerAddon.exe with everything inside it. Needs .NET 10 on the host.
 
-  KMH-ColonyNexus-ServerAddon-v1.4.0-<platform>-selfcontained.zip
+  KMH-ColonyNexus-ServerAddon-v1.4.0.1-<platform>-selfcontained.zip
     Carries .NET 10 with it, so nothing to install - but it is a folder of files,
     and KMHServerAddon.exe is only a small launcher that will not start without
     them. Extract the whole thing and keep it together.
@@ -327,7 +336,13 @@ From 1.4.0. Coming from an older release, read "Updating to 1.4.0" below as well
 
   1. Players need the 1.4.0.1 Colony Nexus mod first: from the first start of
      1.4.0.1, an older one is asked to update and refused, and every player
-     signs in with Steam (see "Players sign in with Steam").
+     signs in with Steam (see "Players sign in with Steam"). Build rel-308
+     speaks wire protocol v4: a v1.4.0 or rel-307 client (v3) is refused with
+     its own message to update Colony Nexus through the Steam Workshop and
+     restart RimWorld. Update the server add-on AND tell your players to
+     update the client mod: protocol v4 needs both. Protocol compatibility is
+     separate from save compatibility: saves and KMH-Data stay compatible both
+     ways.
   2. Update with nobody online: the stop that installs 1.4.0.1 is still
      1.4.0's, which does not ask players to save first.
   3. 'setup update --package <the 1.4.0.1 zip>' (or the download scripts, or
@@ -509,7 +524,9 @@ older Colony Nexus leaves every RWT guild member guildless.
 
 To return to 1.4.0 afterwards, install it and start it as usual. It finds a
 Treasury.json beside its vault store that is not the one it moved, writes
-KMH-Data/DAMAGED.txt and refuses player value moves. Then:
+KMH-Data/DAMAGED.txt and refuses player value moves. Do NOT restore KMH-Data
+from a backup for this: a restore undoes what this build saved since and leaves
+the older build's trades unmatched. Instead:
   - To keep what the older build did, run 'kmh treasury-store import-legacy
     confirm' at the console or as an owner (without 'confirm' it only says
     what it would do).
@@ -561,9 +578,9 @@ renames one World.json key (the quest activity window, now in minutes) and
 carries your value across.
 
 Four version numbers, deliberately separate - don't read one from another:
-  Public version        1.4.0        what the release is called
-  Build tag             rel-NNN      the exact binary, for a bug report
-  Wire protocol         v3           which clients this server talks to
+  Public version        1.4.0.1      what the release is called
+  Build tag             rel-308      the exact binary, for a bug report
+  Wire protocol         v4           which clients this server talks to
   RWT compatibility     its own list (above) - unrelated to all three
 
 No .NET 10 on your host, or no internet on it to go and get one? Managed panels
@@ -615,6 +632,17 @@ run 'kmh save' first - in systemd, as the unit's ExecStop - so the last minutes
 of chat and stats are kept. From 1.4.0 that ExecStop is not needed and does no
 harm. The launcher waits up to 60 seconds for the server to finish, so give a
 container or unit at least that long to stop (systemd's default is 90 s).
+
+Restarting under systemd: 'kmh restart confirm' saves and exits with code 42
+for the service manager to start it again. A unit written by setup from
+v1.4.0.1 rel-308 carries the two lines below; a unit written before that
+restarts on 42 only through Restart=on-failure, logging it as a failure that
+counts toward StartLimitBurst. Add them to an older unit by hand, under
+[Service]:
+    SuccessExitStatus=42
+    RestartForceExitStatus=42
+then run 'sudo systemctl daemon-reload'. A unit with Restart=no or
+Restart=on-success needs RestartForceExitStatus=42 to come back at all.
 
 KMH API transport - security & public setup
 -------------------------------------------
@@ -870,8 +898,8 @@ any private or loopback address, still re-checked on every redirect, but wide.
 A new server gets the list rather than the blank, so widen it deliberately if
 you need to rather than starting there.
 
-In-game video - optional, off until you add two tools
------------------------------------------------------
+In-game video - setup fetches the tools for you
+-----------------------------------------------
 Players can watch a video link without leaving the game. Your server resolves
 the link, pulls it down once as a finished mp4, keeps it in
 KMH-Data/MediaCache/Video and serves that file itself. Since 1.4.0 that cache
@@ -880,27 +908,46 @@ decide how long and how much it keeps. Clients only ever talk to you, never to
 the video host, and the Workshop mod carries no downloader at all - which is
 what keeps it Workshop-safe.
 
-Two programs do the work and KMH does not ship them:
+Since 1.4.0.1 (build rel-308) the same goes for any video players post or
+attach - in server chat, Global chat, direct messages and from Discord. The
+server reads the file itself and, when a player's game could not play it as
+posted (HEVC, VP9, AV1, HDR, MOV, MKV, AVI, a phone's portrait or variable
+frame rate video), converts it once into one every game plays: MP4 with H.264
+and AAC, or WebM with VP8 for RimWorld 1.6 on Linux. The converted copy is
+cached like any other video.
+
+Three programs do the work and KMH does not ship them:
 
     yt-dlp    resolves the link
-    ffmpeg    turns it into something the game can play
+    ffmpeg    converts it into something the game can play
+    ffprobe   reads what a file really is (ffmpeg's companion, in the same
+              download)
 
-Miss either and the video server stays off; the boot log names the missing one.
-Everything else runs as normal. They belong to other people under other
+Miss one and the video server stays off; the boot log names the missing one.
+Videos a player's game can already decode still play without them. Everything
+else runs as normal. They belong to other people under other
 licences, so KMH fetches them for you instead of redistributing them.
+
+Every install method fetches them unless you say no: the wizard's media
+question defaults to yes, the Windows setup program has the box ticked, and
+the Docker image downloads them into /data/Tools at its first start
+(KMH_MEDIA_TOOLS=false skips that; DOCKER.md has the details). ffmpeg is the
+LGPL build wherever one exists. A failed download never stops setup or the
+server: run the script below later.
 
 The fetch script comes with the server, in the Tools folder beside
 KMHServerAddon. Run it there:
 
     Windows   .\Tools\get-media-tools.ps1
-    Linux     ./Tools/get-media-tools.sh
+    Linux     bash Tools/get-media-tools.sh   (a zip keeps no execute bit)
 
-Both binaries land in that same Tools folder, which is where KMH looks. Setting
+The binaries land in that same Tools folder, which is where KMH looks. Setting
 this up on a machine that has no server on it? The same two scripts are also
 published on their own as KMH-MediaTools-v<version>.zip.
 
 Restart afterwards and look for "Video server: using yt-dlp.exe" and "using
-ffmpeg.exe". No config edit either way. KMH checks these, beside the executable
+ffmpeg.exe". No config edit either way. ffprobe is looked for beside ffmpeg
+first, then in the same places. KMH checks these, beside the executable
 and then again inside KMH-Data: the folder itself; Tools, plus any folder inside
 Tools and that folder's bin; bin; and any <folder>/bin. Unzip an ffmpeg archive
 straight into Tools and it will be found - no need to dig the binary out. Point
@@ -923,6 +970,17 @@ and nothing is lost by it. If you do set one and it is wrong - a folder instead
 of the file, a typo, a drive that is not mounted - the boot log says which of
 those it was, then falls back to searching. It does not fail the server, and it
 does not go quiet either.
+
+CONVERSION LIMITS. Also in the "Video" block of Config/Media.json:
+
+    ConvertLinks              true    false: only videos a game plays as posted
+    MaxSourceMegabytes        1024    largest file fetched to convert (16-32768)
+    MaxConcurrentConversions  1       conversions at once (1-8)
+    ConvertThreads            2       threads per conversion (1-32)
+    ConvertMinutes            20      longest a conversion may run (1-240)
+
+Conversions run at low priority beside the game server. A file that is not a
+video, is too large or takes too long is refused, and the player is told why.
 
 Relative paths resolve against whatever folder the server was started from, which
 is not always the folder it lives in. Use a full path.
@@ -1139,7 +1197,14 @@ Config (KMH-Data/Config/)
                         speed with a short autosave interval uploads more often. The
                         1.4.0 client's chat key (6 unless the player changes it) has no
                         server setting.
-  Chat.json             KMH chat: retention, rate limits, blocking, the image/video
+                        RwtDirectTrades (off by default since 1.4.0.1 rel-308) allows
+                        RimWorld Together's direct trades between players. RimWorld
+                        Together moves a trade's items inside both games before the
+                        server can confirm anything, so a disconnect at the wrong
+                        moment can lose or copy them; off, a trade request comes back
+                        with the items and a notice. Gifts and both markets are not
+                        affected.
+  Chat.json            KMH chat: retention, rate limits, blocking, the image/video
                         allow-list and size cap, and the presentation colours + Discord
                         marker that ride the handshake. Presentation only - these never
                         affect permissions, identity, moderation or message contents.
@@ -1179,6 +1244,11 @@ Config (KMH-Data/Config/)
                         and ConsoleLogLevel - all (default), warn, error or quiet. It only
                         decides what the terminal is shown; KMH-Data/Debug always receives
                         every line, so turning the console down loses nothing.
+                        LedgerRetentionDays: how long the trade ledger
+                        (Ledger/ledger-yyyyMMdd.jsonl) is kept. 0 (default) keeps every
+                        day; any other value is raised to at least 92, as long as
+                        'kmh history' reads. Open operations live in their own stores
+                        and are never deleted with it.
   Discord/DiscordConfig.json   paste a bot token to enable the Discord bridge, or set the
                         KMH_DISCORD_BOT_TOKEN environment variable instead and leave the
                         field blank - the variable wins, and the config is never rewritten
@@ -1195,7 +1265,9 @@ Config (KMH-Data/Config/)
                         Set Roles.SyncGuildRoles=true to give linked players a Discord role
                         named "<Guild> (<Rank>)" that tracks their KMH guild + rank (needs
                         the bot to have Manage Roles + its role above the ones it creates).
-                        Nothing is posted as an embed. Channels.Leaderboard gets one image per
+                        Nothing is posted as an embed, so Branding.EmbedColorHex is unused:
+                        it is only checked at start (a bad value is logged) and kept so
+                        older files load. Channels.Leaderboard gets one image per
                         board per day (Live.LeaderboardBoards, default auto + guilds), edited
                         every Live.LeaderboardEveryMinutes=15 and finished when the day turns
                         over at Live.DayStartsAtUtcHour=0 (UTC). Channels.Marketplace gets a
@@ -1248,12 +1320,19 @@ Config (KMH-Data/Config/)
                         ExpansionsOptional. Anything outside that list is refused by RWT.
                         RimWorldVersion is the RimWorld version this world is played on:
                         1.7 on RimWorld Together 26.10.20.1 and later (it admits only 1.7,
-                        so a lower value there is read as 1.7), 1.6 before. It is listed
-                        on Global, and a player on another version is refused at join.
+                        so a lower value there is read as 1.7), 1.6 before (where a 1.7
+                        is read as 1.6). A value read differently is logged at start. It
+                        is listed on Global, and a player on another version is refused
+                        at join.
   Global.json           Colony Nexus Global: Enabled (off until 'kmh global setup'),
                         BackendIdentity (the private identity Guild Federation uses; off
                         until the owner turns it on or answers yes in setup),
-                        Visibility, PublicHost, AllowOperatorConsole (off), ForwardReports
+                        Visibility, PublicHost (blank keeps the address private: players
+                        then join by RimWorld Together's Direct Connect with the address you
+                        give them, signed in as through the browser), JoinAddresses (a
+                        tunnel or forwarded port players use, as host:port; never sent to
+                        Global, set only here or at the console), AllowOperatorConsole
+                        (off), ForwardReports
                         (off: player reports stay on this server; 'kmh reports forward on'
                         sends new ones to Global too), and the Listing block - what players
                         see on Colony Nexus: Description, Tagline, Region, Languages, Tags,
@@ -1419,7 +1498,19 @@ deposit starting resources into their treasury, reset their save, and repeat.
     When a player's colony reports a new save id, KMH runs the same economy reset
     as wipe-economy below. The save id comes from the client, so treat it as
     evidence, not proof: a modified client can claim a new save (at most one reset
-    per player per 6 hours) or hide one.
+    per player per 6 hours) or hide one. Known gaps, so leave it off unless you
+    want this trade-off:
+      - only one save id per player is remembered, so going back to an older
+        save (a local backup, or a second colony) reads as a new save and resets;
+      - the first save seen after turning it on is the baseline and never resets,
+        so anything farmed before that stays;
+      - it runs on the colony report a current client sends; a client that sends
+        none (stock RimWorld Together, an old patch) is never reset;
+      - a second new save within 6 hours of a reset waits; the reset then runs at
+        the first report after the 6 hours and also clears what was earned since;
+      - value already moved to other players (trades, mail, sales, donations to a
+        guild with other members) is kept, as in every reset;
+      - a frozen player is not reset until unfrozen.
   - Manual (all take 'dry' or 'confirm', back up KMH-Data first and say what they did):
       kmh reset-preview <user>             what a reset would clear (read-only)
       kmh wipe-economy <user> <dry|confirm>   (alias reset-player-economy) the economy only

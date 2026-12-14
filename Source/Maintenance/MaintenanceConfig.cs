@@ -29,6 +29,9 @@ namespace KMHServerAddon.Maintenance
         // Applies per player and per _server; 0 means no count cap.
         public int  SnapshotMaxPerPlayer  { get; set; } = 200;
 
+        // 0 keeps every trade ledger day; otherwise days older than this (at least 92) are deleted.
+        public int  LedgerRetentionDays   { get; set; } = 0;
+
         // A refusal is recoverable; a deposit the player was told succeeded and that vanishes on restart is not.
         public bool FreezeEconomyOnPersistenceFailure { get; set; } = true;
 

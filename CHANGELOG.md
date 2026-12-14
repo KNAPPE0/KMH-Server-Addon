@@ -3,6 +3,314 @@
 All notable changes to the KMH: Colony Nexus Server Addon. Versions follow the KMH build number shared with the
 KMH: Colony Nexus client.
 
+## v1.4.0.1, build rel-308
+
+Colony Nexus v1.4.0.1. Its exact build identifier is rel-308 (the same build as the rel-308 client); it replaces build
+rel-307, which stays downloadable but is superseded. Together with the rel-307 notes below, this section lists every
+change from v1.4.0.
+
+**Update the server add-on and tell your players to update the client mod.** The wire protocol moves to v4: the server
+admits rel-308 clients and newer, and v1.4.0 and rel-307 clients (v3) are refused with a message to update (see
+Builds). Protocol compatibility is separate from save compatibility: saves and `KMH-Data` stay compatible both ways.
+Existing configs and stores are unchanged. There is one new store, `KMH-Data/World/QuestSites.json`, five new settings
+in the `Video` block of `Config/Media.json` and one in `Config/Maintenance.json` (`LedgerRetentionDays`), all with
+defaults that keep the old behaviour. One new setting changes it: `RwtDirectTrades` in `Config/Features.json` is off,
+so direct trades between players are paused (gifts and both markets work; see "Market, gifts and trades").
+
+**Tested** with RimWorld 1.7 on RimWorld Together 26.11.21.1 (real games and the in-process checks) and 26.11.2.1
+(in-process checks), and RimWorld 1.6 on RimWorld Together 26.10.15.1. RimWorld Together 26.10.20.1 and the older
+generations from 26.5.24.1 are supported but were not tested for this build.
+
+**Final hardening round:** on Windows, a store save no longer fails while a backup is copying the same file (stores
+now replace the file even while a backup reads it). The gift, trade and counter-offer fixes are under "Market, gifts
+and trades"; guild contribution records under "Economy and treasuries".
+
+**The last planned release for RimWorld 1.6.** This build serves RimWorld 1.6 and 1.7 players alike. Later versions of
+Colony Nexus will support RimWorld 1.7 only; v1.4.0.1 and its downloads stay available for servers that keep 1.6.
+
+### Builds
+
+- **The exact build is reported, not only the version.** The server tells Global, and every player in its hello, its
+  release and build (`1.4.0.1+rel-308`), so the server browser, the website and the dashboard show which build a server
+  runs. Before, every v1.4.0 and v1.4.0.1 server was listed as `1.4.0`.
+- **Wire protocol v4.** rel-307 and rel-308 share version 1.4.0.1, so a rel-307 client would be served without the rules
+  this build applies to everyone: it could settle on another player's reserved quest site and never saw markers. The
+  protocol is now v4, and a v3 peer (a v1.4.0 or rel-307 client) is refused before it joins with its own message,
+  "This server runs a newer Colony Nexus ... Update Colony Nexus through the Steam Workshop and restart RimWorld", in
+  its own English, German or Spanish. A rel-308 client on a v1.4.0 or rel-307 server is told to ask the owner to
+  update, and the server browser marks such servers as protocol-mismatched. Saves and player data are not affected. A
+  v4 client of an older build is refused with "Needs Colony Nexus rel-308 or newer: restart RimWorld to update"; the
+  log names the build it reported. Newer clients are served.
+- **A v1.4.0 client is told to update Colony Nexus through the Workshop.** On a server with Config Enforcement off, a
+  v1.4.0 client read the sign-in hold as "The server's admission handshake is incomplete" and left before it could be
+  told why. The held hello now keeps `enforcement_enabled` true, which a v1.4.0 client waits through, so the refusal
+  that follows is the update notice it shows; the real setting travels in `settings_enforced`, which a rel-308 client
+  reads.
+- At start, the log names the add-on's assembly, version and module id, so a stale file shows at once. The console's
+  update notes describe this release.
+
+### Videos
+
+- **Any common video posted in chat plays in game**, within the `Video` limits (10 minutes and 1024 MB by default;
+  `MaxSeconds`, `MaxSourceMegabytes`). The server reads each video from its bytes with ffprobe and, when a
+  player's game could not play it as posted, converts it once with ffmpeg: MP4 with H.264 and AAC, or WebM with VP8 for
+  RimWorld 1.6 on Linux. This covers server and guild chat, Global Chat, direct messages on the server and across
+  servers, and Discord attachments. No player-supplied text reaches ffmpeg; it runs at low priority with a time limit.
+- New `Video` settings: `ConvertLinks` (on), `MaxSourceMegabytes` (1024), `MaxConcurrentConversions` (1),
+  `ConvertThreads` (2) and `ConvertMinutes` (20).
+- A Discord attachment whose signed link has expired is fetched once more through the bot, for a player allowed to see
+  that channel.
+- The media tools are now yt-dlp, ffmpeg **and ffprobe**. Setup installs them by default and `setup check` warns when
+  they are missing; without them, only videos a player's game already decodes play.
+- **Docker:** the first start downloads the media tools (about 300 MB; the publishers' current releases, each checked
+  against the checksum list its publisher posts beside it, not against a checksum pinned in the image; MD5 only for the
+  linux-arm ffmpeg) into the volume, `/data/Tools`. A failed download never stops the server, and the next start tries again;
+  `KMH_MEDIA_TOOLS=false` skips it. The image is also tagged `1.4.0.1-rel308`, which names this build and never moves.
+  `docker/compose.yaml` now defaults to the `1.4.0.1` image.
+- The setup programs download this exact build (the `v1.4.0.1-rel308` release), checked against the SHA-256 pinned in
+  them. A package you supply yourself is checked only with `--sha256` or a `SHA256SUMS` file beside it.
+
+### Sites
+
+- The per-player worker limit (`Limits.WorkersPerPlayerPerSite`, 3 by default) is now sent to players, so the client
+  offers Assign until it is reached.
+- Two players' colonists that their games gave the same internal id no longer refuse each other ("already working this
+  site for another player"). Workers are counted per account.
+
+### Quest sites
+
+- **Every player's quest sites can show on everyone's world map, owned by their player.** A rel-308 client reports its
+  own quest sites; the server keeps one record per tile and world layer and hands the list to every rel-308 client,
+  which draws another player's as a marker with nothing to enter. Nothing of the quest itself is sent. Only quest
+  sites (RimWorld's quest `Site` objects) are shared; other quest objects, such as peace talks, stay private.
+- **A quest site's tile is reserved for its owner.** Another player's list cannot claim it, a production site, outpost or
+  guild hall cannot be placed on it (a new guild's hall included), the world director leaves it alone, and a RimWorld
+  Together map object another player puts on it is neither stored nor relayed (without disconnecting anyone); all of
+  these are server-enforced. On RimWorld Together 26.10.15.1 and newer, another player's new settlement there is
+  refused by the server too. Client-only: RimWorld Together's own site building (refusing it on the server would cost
+  the player silver RWT already took), and settlements on servers running the older RWT generations. A record its owner has not refreshed for 30 days lapses; a reset player's records are dropped, and
+  RimWorld Together's `resetserver` clears them with the old world.
+- `kmh quest-sites` lists the records by owner; `kmh quest-sites release <player> confirm` frees one player's tiles
+  until that player's next join, when their game sends any quest site still running again.
+- **Quest sites made before rel-308 are taken over without deleting anything.** At its first start, the server makes
+  each RimWorld Together site record left by v1.4.0 its owner's quest-site record, under the same rules (the first
+  claim of a tile wins, at most 40 per player, the 30-day lapse). Each record is taken over once; a restart does not
+  repeat it. RimWorld Together's own records are not changed, so going back to rel-307 restores the old behaviour. The
+  server log says how many were taken over and why any were not.
+- **A login now receives only its own player's RimWorld Together site records**, so nobody gets an enterable, lootable
+  copy of another player's quest site any more; the owner still gets their own, so finishing one still clears it.
+- rel-307 clients are refused (see Builds), so every player on a rel-308 server reports and sees quest-site markers.
+- A quest-site list a game sends on its own during start-up or maintenance is refused without a notice to the player;
+  the game sends it again at its next change, at its next join, or within ten minutes of a long maintenance hold.
+- Turning the Quests feature off no longer turns shared quest sites off with it.
+- A game may send its list at most every 1.5 s, and `QuestSites.json` is written at most every 2 s (and at stop).
+- If `QuestSites.json` cannot be read, the take-over of v1.4.0 records does not run again, so records that ended long
+  ago do not come back. A record that lapses after 30 days is saved and sent to players like any other change.
+
+### Sites: workers and removal
+
+- When housing is demolished or a guild perk is lost, the newest workers above the new limit wait for a free place
+  instead of producing on. A revoked worker whose game reports them away stays paused until they are back.
+- Site output stops filling a player's owed deliveries at half of that list and goes to the vault instead, so the
+  player's own withdrawals are not blocked.
+- Removing a site with stored goods, or a guild site by a rank below officer, is refused before the client recalls
+  anyone.
+
+### Economy and treasuries
+
+- **A pending deposit is no longer undone by another colony's save.** Each deposit records the colony it left; only that
+  colony's reconcile, or the 30-day sweep, can revert it.
+- **An approved deposit whose vault write fails is held** and completed at the next start, instead of dropped while its
+  goods had already left the colony.
+- **A freeze undo no longer takes other members' silver.** Withdrawals from a guild vault (silver, items, escrow) now
+  net down the member's donation record and share, so a clawback counts only what the member really left in. A
+  refunded federation escrow restores the member's contribution credit; a withdrawal by another name of the same
+  Global account nets that account's "Silver donated"; contribution changes are saved at once, so a crash no longer
+  loses them. The silver itself was always correct; these are records and statistics. Still open: a different account
+  withdrawing a friend's donation leaves the donor's "Silver donated" credit (the vault does not track whose silver is
+  whose; statistic only, needs a redesign).
+- **Contract reputation needs two different verified accounts**, on every completion path; "Contracts posted" counts a
+  contract only once another verified player completes it. A second name or a free post-and-cancel farms nothing.
+- **A poster reset pays work already submitted** (Submitted or Pending review) from the contract's escrow; a claim not
+  yet submitted ends and its claimer is told. A frozen poster's escrow is burned, not paid.
+- Whoever a player reset costs a want-board lead or an auction is told once the purge is saved; a mail attachment
+  removed that way is marked as withdrawn, not "returned to sender".
+
+### Market, gifts and trades
+
+- **After an undone market payment, purchase, gift or trade, the player's next login loads the server's copy**: their
+  game would otherwise resume its own copy, which may already hold what was undone, and collect it twice. The mark is
+  cleared only by a save from the session that was sent that copy, so a refused, failed or interrupted load keeps it,
+  and a reason added after the copy went out waits for the next login. RimWorld Together's own save setting still
+  wins. A hold still open from an earlier session is decided against the copy about to be sent. The marks are kept in
+  `KMH-Data/Transfers/Rwt.json`.
+- A gift held for the sender's save, whose sender leaves without saving, marks the sender to load the server's copy,
+  which still has the things.
+- **A held gift is never delivered before the sender's save lands.** It used to go after 2 minutes without that save,
+  and a sender who then left before saving reloaded a save that still had the things. Now the log only warns at 2
+  minutes. A gift is held only where the server can see saves land; otherwise it goes at once, as before.
+- **Every delivery to a current game is announced by its id first** (new protocol v4 message
+  `kmh.rwt.transfer.announce`): the game confirms the ones its save already holds and asks for the rest, and the server
+  sends each one only after claiming it for that session. Two gifts with the same contents are two deliveries, so a
+  genuine second identical gift is never swallowed and a late re-offer is never placed twice. Confirmations name the
+  delivery; one sent to a session that ended is offered again at the next login.
+- **A confirmation drops the server's copy only behind the save that holds it.** The game's "placed" (or "returned",
+  or a trade's "traded") used to travel on the Colony Nexus link, apart from RimWorld Together's save upload, so it
+  could arrive first; a crash or disconnect during that upload then lost the gift. The game now sends it on RimWorld
+  Together's own connection, right after the save upload, and the server handles that connection's packets in order,
+  so the save is handled first. The server settles a confirmation only from that connection, and only if this
+  session's latest upload was written to disk after the delivery went out: an upload that starts clears the mark, so
+  an older save that lands late cannot stand in for a newer one that failed. Until then the confirmation waits for
+  that session's next save; if the session ends or the server stops first, the gift stays owed and the next load is
+  asked about it again. A confirmation on the Colony Nexus link is ignored ("held" still counts there, as it drops
+  nothing). Accepted on RimWorld Together's connection even where `AllowChatTransportFallback` is off. Protocol v4,
+  no new message kinds.
+- **Direct trades are paused by default** (`RwtDirectTrades` in `Config/Features.json`, off). RimWorld Together moves a
+  trade's items inside both games before the server can confirm anything, so a disconnect at the wrong moment could
+  lose or copy them. A trade request is answered "not available" with the items back and a notice; gifts and both
+  markets are unaffected. `status.json` reports the setting as `RwtDirectTrades`. With trades switched on, an answer
+  is forwarded only once it closes the open trade, the side it settles stays owed its items until that player's game
+  confirms the answer behind a save, and an unconfirmed one is owed back at their next load, which is the server's
+  copy.
+- **A counter-offer keeps the original offer**: if the one who countered leaves, the sender gets the offer back, and a
+  stale counter dialog is refused. A counter-offerer who leaves after their save is uploaded is owed their counter
+  items back on their own tile, and their next load uses the server's copy, so the items exist once.
+- **A player who leaves or crashes with an open offer has the trade closed by the server** and the items returned,
+  without depending on "Save game? Yes". Their next load uses the server's copy, so play since their last save upload
+  is lost. Trades open when the server stopped, or crashed, are closed at the next start with each side's items owed
+  back to them (the offerer's offer, and a counter-offerer's counter) and the server's copy at their next load.
+- **Stored copies are never dropped to make room.** The journal holds at most four thirds of the largest packet; a
+  new gift or trade that would not fit, or one sender holding over a quarter of it, is refused with the items back
+  and a notice, and a warning is logged from three quarters full. `kmh inspect transfers` shows the space used. Owed
+  gifts that still hold their things are never pruned by age. A gift never delivered to a receiver who never comes
+  back returns to its sender after 30 days; gifts already offered keep waiting. A gift or trade whose record cannot be
+  written to disk is refused the same way, items back, so none is accepted with nothing on disk to answer for it.
+- Still open, with trades switched on: if the other player accepts at the same moment the counter-offerer
+  disconnects, the counter items can end up with both (RimWorld Together places them before the server answers); if a
+  game's confirmation of a trade answer is lost after its save was uploaded, that side is owed the items a second time;
+  a counter-offerer's forced copy can predate the counter, so play since then is lost.
+
+### Guilds, seasons and rankings
+
+- `remove-player-guilds` works on a guild Owner: ownership passes to the next member, who is told.
+- Silver handed back on disband no longer counts as "Silver donated", and member shares and the vault-value board net
+  out what a member took back. The guild contribution ledger keeps 180 days and is cleared at a season reset.
+- After a season reset, players not seen since can be invited, mailed and protected from Discord name copies again.
+- Season archives count verified people once per account, as the live guild boards do.
+- A new guild's hall is never placed on a reserved quest-site tile; guild repair removes the stale member row it used
+  to leave behind; guild views are sent again to everyone after a wipe, reset or repair.
+- **Publishing leaderboards switched off now withdraws them from Global**: the server sends one empty set per run, so
+  the website stops showing names published before.
+
+### Sign-in and Global
+
+- A game that has no copy of this server's outage key (another PC, a reinstall) gets one at its next sign-in, instead
+  of up to a day later.
+- **A Colony Nexus Global database outage counts as Global offline**, so the outage key admits recent players; before,
+  a 503 from Global was read as a refusal and nobody could join.
+- A signed-out or expired Global sign-in is told to the player's game, which asks them to sign in again.
+- A server clock up to 120 s behind still accepts tickets (Global's own window); the owner is warned once when it is
+  more than 30 s behind.
+- The outage key's window is measured from the player's latest verified sign-in, not the file's daily mark.
+- Heartbeat refusals are warned once per reason and shown in the status line; a server that Global no longer knows
+  (for example after a Global restore) is relinked by setup with the same id and key.
+- HTTP connections to Global are renewed every 5 minutes, so a moved host is followed.
+
+### Chat, Discord and media
+
+- **Security: a re-signed Discord link must name the same attachment**, so a crafted request can no longer swap the
+  video or picture behind another player's link. Expired Discord pictures are re-signed too.
+- **`RelayInGame` skips players signed in to Global**, who post there themselves; carried under the server's name, a
+  Global Chat ban was walked around. A server whose server chat or world chat channel is the official Global Chat
+  channel runs no in-game relay, so no line arrives twice.
+- An unlinked Discord member can be blocked by the name a recent bridged line showed; other unknown names are refused,
+  so the block list cannot be filled by script.
+- Lines relayed to Global Chat are retried when Global does not answer, without posting twice.
+- The Discord bot's start is retried (15 s, 30 s, 60 s, up to every 5 minutes) unless the token is refused.
+- yt-dlp warnings are logged again, so "update yt-dlp" shows before playback breaks; `setup check` and each Docker start
+  replace a yt-dlp older than 14 days. Two conversions of one video no longer share a download, leftovers of an
+  interrupted download are swept, ffmpeg's error output is capped at 16 KB, an ffmpeg that cannot run is named as such,
+  and portrait thumbnails fit the client's limit. A video limit under a minute reads as m:ss, not "0 min".
+- The media URL guard also refuses IPv6 forms that carry a private IPv4 address.
+
+### Data, backups and operations
+
+- **The trade ledger (`ledger-yyyyMMdd.jsonl`) can now be limited** with `LedgerRetentionDays` in `Maintenance.json`
+  (default 0: every day is kept, as before; any other value is at least 92 days, as long as `kmh history` reads). The
+  ledger is dispute evidence only: open operations live in their own stores and are never deleted with it.
+- **Expired bans are removed 30 days after they end** (they hold an IP address); permanent and recent ones stay.
+  PRIVACY.md lists both.
+- **Setup backups (and so `setup update` and Docker auto-update) skip the media cache, debug logs and snapshot
+  archive**, as the server's own backups do; a restore carries them across from the data it moves aside.
+- A backup reads files while a store replaces one or a log appends, instead of failing on Windows.
+- Claim files older than a day are deleted; `kmh snapshot all` reads the ledger once, not once per player.
+- A store write that keeps failing is retried after 1, 2, 4, then every 5 minutes instead of on every pass.
+- **`kmh restart` exits with code 42.** A systemd unit written by setup from rel-308 has `SuccessExitStatus=42` and
+  `RestartForceExitStatus=42`; an older unit needs both added by hand (SETUP.txt, "Restarting under systemd").
+- After a downgrade and return, `DAMAGED.txt` and the console point to `import-legacy`, not to a backup restore that
+  would undo newer saves.
+- A server started from a folder with no server data (a shortcut or scheduled task starting in System32) uses the
+  program folder's `KMH-Data` instead of creating a new server there.
+- A `RimWorldVersion` of 1.7 left on a 1.6 RimWorld Together server is read as 1.6 and logged.
+- **A blank `BindAddress` in `Transport.json` stays local-only (127.0.0.1)** and now logs a warning once: remote players
+  then use the slower chat path. Set `0.0.0.0` for remote players.
+- A Colony Nexus transfer that declares far more than it sends is refused before its declared size is reserved.
+- Setup's package and backup unpacking refuses paths with a drive or stream name and never writes outside its folder.
+- Bans follow a Discord account into extension commands too.
+- SETUP.txt now lists the known gaps of `ResetEconomyOnNewSave` and says `Branding.EmbedColorHex` is unused; the
+  media-tools README says the linux-arm ffmpeg is checked against MD5 only.
+
+### Translations
+
+- The server still writes in English. rel-308 clients now translate most of its notices, letters and refusals into
+  German and Spanish. Not all: item names and amounts inside a sentence stay English, and a sentence the client does
+  not know is shown as written. The console and its logs stay English.
+
+### Vault and guild storage
+
+- Stacks of the same item that differed only in when or where they were made now merge into one entry. Items that
+  really differ (quality, material, ingredients, food poisoning, quest items) stay apart; wear is averaged.
+
+### Food in the economy windows
+
+- **Every food row carries its ingredients and freshness** in the Treasury, guild vault, Marketplace, auction and
+  mail views, read from the stored item state the way a delivery reads it. A row of several entries sends the range
+  from the freshest to the stalest, never an average. At most 24 ingredients per row. It is for display only: never
+  stored, and anything a client puts there is dropped on arrival. Gear rows carry nothing extra.
+- **No migration.** v1.4.0 vaults, listings, auctions and mail show it straight away; each stored item state is read
+  once and remembered. Protocol, settings and data formats are unchanged.
+
+### Discord: the official Global Chat channel
+
+- **The official Colony Nexus Global Chat channel on Discord belongs to Colony Nexus Global**, which relays it to and
+  from Global Chat itself. A server whose Discord settings name that channel still posts its own chat there, but takes
+  nothing from it into its chat, and runs no world chat or in-game relay there, so no line arrives twice and no relay
+  loops. The server log says so at start. Every other channel works as before, and no setting changes.
+- Global's relay (not part of this add-on) is paced to Discord's limits, sends each line with a nonce so a retry is
+  not posted twice, and after an outage carries across only the last 15 minutes in each direction. Discord pictures
+  and videos arrive in Global Chat as Discord links that stop working after about a day.
+
+### Servers that keep their address private
+
+- **Signed-in players can join a server that publishes no address through RimWorld Together's own Direct Connect,
+  verified and counted as through the browser.** Their game now tells Colony Nexus Global the address its connection
+  actually reached, read from the connection itself, so a server address typed as a name is matched too. Before, only
+  the bare IP the server's heartbeat came from matched, and everyone else was refused and told to use the browser,
+  which cannot join such a server.
+- **Addresses Global cannot match are checked by the server itself**: IPv6 (Global is reached over IPv4 only), a
+  second IP, a forwarded port with another number, or a tunnel. Global signs the address into the player's ticket and
+  this server accepts it only if it is one of its own network addresses on its own port, or listed in the new
+  `JoinAddresses` setting in `KMH-Data/Config/Global.json` (for example `["play.example.net:7777"]`). `JoinAddresses`
+  is never sent to Global and can be changed only in the file or the console. A server that only relays another
+  server's players is still refused: its address is not the real server's.
+- **The refusal no longer points to the browser.** A server that keeps its address private tells the player to ask
+  its owner which address to use; a listed one names its address. `kmh setup` and the Global check now treat a private
+  address as a choice, not a missing step.
+- Rankings and verified activity work the same for these servers: they come from verified sessions, which these joins
+  now are.
+- Connected Treasury withdrawals follow the same rule: Global grants one for an address it cannot match only to a server
+  that checks every sign-in's address itself.
+
 ## v1.4.0.1
 
 Mandatory Steam sign-in, player counts that show real players, and RimWorld Together synchronization fixes for v1.4.0
@@ -32,7 +340,12 @@ world-sync fixes need the v1.4.0.1 client as well.
   Docker image (`KMH_GLOBAL_IDENTITY=true`) now register privately by default; `setup update` and the boot log warn on a
   server that is not registered, and `kmh help` lists `kmh global private`.
 - **If Global cannot be reached**, players who recently signed in on this server can still join. Those sessions never
-  count as verified players.
+  count as verified players. The same holds for a player on the server's own network, whose local address Global cannot
+  confirm, once the server has checked that the connection really is local.
+- The owner's simulated accounts may send only Colony Nexus's control messages, and no longer bypass deposit limits.
+- The private registration works with Guild Federation and Guilds turned off.
+- The new heartbeat fields are sent only once Global's answer shows it reads them, so a server keeps reporting to an
+  older Global.
 - **Player counts and rankings show real players.** The server reports its live signed-in sessions to Global, signed,
   and passes on each session's check (game time and played time, never the save). A private server's numbers are never
   shown. [PRIVACY.md](PRIVACY.md) section 4 lists what is sent; section 8 is for server owners.
@@ -48,7 +361,9 @@ world-sync fixes need the v1.4.0.1 client as well.
   refuses to start.
 - **A sign-in must be for this session.** A join ticket without a session binding (from clients before v1.4.0) is
   refused once the server has given the session its own, so a ticket taken from another game cannot sign in as it.
-- Leaderboard rows need a signed-in player.
+- Leaderboard rows need a signed-in player. A player ranks only after this server has seen their game run; two names of
+  one Colony Nexus account rank once, under its primary verified name, count once in guild boards, and earn no
+  two-player statistics against each other. `ExcludeFromRankings=false` for a simulated account is ignored.
 
 ### Transfers
 
@@ -141,6 +456,9 @@ world-sync fixes need the v1.4.0.1 client as well.
   had signed in. The payout now waits until the login is admitted.
 - **PRIVACY.md did not say who sees a Discord link made with a code**: everyone on that server sees the Discord name
   beside the player's, and the server's Discord bot answers `!kmh-whois` for anyone. Unchanged behaviour, now stated.
+- **Licence:** a new Section 10 lets the v1.4.0.1 code listed in REUSE-MANIFEST.md be reused for non-commercial
+  projects, with credit and under the conditions it states; everything else stays under the KMH Project Proprietary
+  License. Every package and the Docker image include REUSE-MANIFEST.md; EXTENSIONS.md notes the exception.
 - **A stop or restart lost each online player's play since their last upload.** Before it stops, the server now asks
   every logged-in player for RimWorld Together's own save and waits up to 20 s for the uploads. The launcher's stop
   window grew by the same 20 s.

@@ -23,9 +23,9 @@ LABEL org.opencontainers.image.title="Colony Nexus Server" \
       org.opencontainers.image.authors="KNAPPE0 & Esa - World Splice Studios" \
       games.knappe0.colonynexus.package-sha256="${CN_PACKAGE_SHA256}"
 
-# tini forwards the stop signal to the server and reaps its relaunched child; unzip and jq serve the setup wizard.
+# tini forwards the stop signal and reaps the relaunched server; unzip and jq serve setup; curl and xz-utils fetch the media tools.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends tini unzip jq \
+ && apt-get install -y --no-install-recommends tini unzip jq curl xz-utils ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 10001 colonynexus \
  && useradd --uid 10001 --gid 10001 --home-dir /data --no-create-home --shell /usr/sbin/nologin colonynexus \

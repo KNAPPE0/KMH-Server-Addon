@@ -189,6 +189,45 @@ namespace KMHServerAddon.Features.Global
                               : $"unreachable={unreachable}, saysRetrying={saysRetrying}, refused={refused}");
             });
 
+            Check("Global: a refused heartbeat is told to the owner once per reason, and again after a beat is accepted", () =>
+            {
+                KmhGlobalRegistrar.Reset();
+                KmhGlobalRegistrar.NoteFailure(Refused("KMH-SRV-303"));
+                bool first = KmhGlobalRegistrar.TakeRefusalWarning();
+                KmhGlobalRegistrar.NoteFailure(Refused("KMH-SRV-303"));
+                bool repeat = KmhGlobalRegistrar.TakeRefusalWarning();
+                KmhGlobalRegistrar.NoteFailure(Refused("KMH-SRV-CLOCK-SKEW"));
+                bool other = KmhGlobalRegistrar.TakeRefusalWarning();
+                KmhGlobalRegistrar.NoteFailure(GlobalCallResult.Offline("dns"));
+                bool offline = KmhGlobalRegistrar.TakeRefusalWarning();
+                KmhGlobalRegistrar.NoteFailure(Refused(SequenceGap, ("last_accepted", "5")));
+                bool gap = KmhGlobalRegistrar.TakeRefusalWarning();
+                KmhGlobalRegistrar.NoteSuccess();
+                KmhGlobalRegistrar.NoteFailure(Refused("KMH-SRV-303"));
+                bool afterSuccess = KmhGlobalRegistrar.TakeRefusalWarning();
+                bool wired = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Global.KmhGlobalService", "OnBeatRefused")
+                                                    .Contains("TakeRefusalWarning");
+                bool ok = first && !repeat && other && !offline && !gap && afterSuccess && wired;
+                return (ok, $"first {first}, repeat {repeat}, new reason {other}, outage {offline}, sequence gap {gap}, after success {afterSuccess}, wired {wired}");
+            });
+
+            Check("Global: a server Global has forgotten (a restored directory) is linked again by setup, and the owner is told how", () =>
+            {
+                KmhGlobalRegistrar.Reset();
+                KmhGlobalRegistrar.NoteFailure(Refused("KMH-SRV-301"));
+                bool forgot = KmhGlobalRegistrar.GlobalForgotThisServer;
+                bool says = KmhGlobalRegistrar.OwnerDiagnostic().Contains("kmh global setup");
+                KmhGlobalRegistrar.NoteFailure(Refused("KMH-SRV-303"));
+                bool otherCode = !KmhGlobalRegistrar.GlobalForgotThisServer;
+                KmhGlobalRegistrar.NoteFailure(Refused("KMH-SRV-301"));
+                KmhGlobalRegistrar.NoteSuccess();
+                bool cleared = !KmhGlobalRegistrar.GlobalForgotThisServer;
+                bool wired = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.AdminCommands.KmhGlobalCommands", "Setup")
+                                                    .Contains("get_GlobalForgotThisServer");
+                bool ok = forgot && says && otherCode && cleared && wired;
+                return (ok, $"forgot {forgot}, says setup {says}, other code {otherCode}, cleared {cleared}, setup asks {wired}");
+            });
+
             return r;
         }
     }

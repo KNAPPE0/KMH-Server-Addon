@@ -8,6 +8,8 @@ namespace KMHServerAddon.Features.Global
     internal sealed class KmhJoinTicket
     {
         public const int Version2 = 2;
+        // Also names the address the player's game reached; when Global could not match it, this server must.
+        public const int Version3 = 3;
 
         public string PlayerGlobalId = "", Username = "", ServerId = "", Nonce = "", KeyFingerprint = "", Signature = "";
         public long IssuedAtUnix, ExpiresAtUnix;
@@ -17,8 +19,27 @@ namespace KMHServerAddon.Features.Global
         public bool DiscordLinked;
         public long DiscordLinkedAtUnix;
         public string SessionNonce = "";
+        public string Reached = "";
+        public bool ReachChecked;
 
-        public byte[] Canonical() => Version == Version2
+        // Bound to a session, as v2 and v3 are.
+        public bool SessionBound => Version == Version2 || Version == Version3;
+
+        public byte[] Canonical() => Version == Version3
+            ? KmhCanonicalPayload.For(KmhSigningDomains.JoinTicketV3)
+                .Add(PlayerGlobalId)
+                .Add(Username)
+                .Add(ServerId)
+                .Add(IssuedAtUnix)
+                .Add(ExpiresAtUnix)
+                .Add(Nonce)
+                .Add(DiscordLinked == true ? 1 : 0)
+                .Add(DiscordLinkedAtUnix)
+                .Add(SessionNonce)
+                .Add(Reached)
+                .Add(ReachChecked == true ? 1 : 0)
+                .Build()
+            : Version == Version2
             ? KmhCanonicalPayload.For(KmhSigningDomains.JoinTicketV2)
                 .Add(PlayerGlobalId)
                 .Add(Username)
@@ -58,6 +79,8 @@ namespace KMHServerAddon.Features.Global
                 DiscordLinked       = o["discord_linked"] is JValue b && b.Type == JTokenType.Boolean && (bool)b,
                 DiscordLinkedAtUnix = Num(o, "discord_linked_at"),
                 SessionNonce        = Str(o, "session_nonce"),
+                Reached             = Str(o, "reached"),
+                ReachChecked        = o["reach_checked"] is JValue r && r.Type == JTokenType.Boolean && (bool)r,
             };
         }
 
@@ -69,10 +92,12 @@ namespace KMHServerAddon.Features.Global
             try { return (long)v; } catch (OverflowException) { return 0; }
         }
 
-        // A v1 ticket carries none of the v2 fields, and a v2 one always names the session it was issued for.
+        // A v1 ticket carries none of the later fields, a v2 none of v3's, and both always name the session they were issued for.
         internal bool DiscordFieldsWellFormed()
         {
-            if (Version != Version2) return !DiscordLinked && DiscordLinkedAtUnix == 0 && SessionNonce.Length == 0;
+            if (!SessionBound) return !DiscordLinked && DiscordLinkedAtUnix == 0 && SessionNonce.Length == 0 && Reached.Length == 0 && !ReachChecked;
+            if (Version == Version2 && (Reached.Length > 0 || ReachChecked)) return false;
+            if (Version == Version3 && !ReachChecked && Reached.Length == 0) return false;
             if (SessionNonce.Length < 16 || SessionNonce.Length > 128) return false;
             foreach (char c in SessionNonce)
                 if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
@@ -80,7 +105,7 @@ namespace KMHServerAddon.Features.Global
         }
     }
 
-    internal enum TicketResult { Ok, NoKey, BadSignature, Expired, WrongAudience, Replayed, Malformed, WrongSession }
+    internal enum TicketResult { Ok, NoKey, BadSignature, Expired, WrongAudience, Replayed, Malformed, WrongSession, WrongAddress }
 
     // One place decides what "verified" means, so admission and later callers cannot disagree.
     internal static class KmhJoinTicketVerifier
@@ -92,8 +117,19 @@ namespace KMHServerAddon.Features.Global
         private static readonly HashSet<string> _seen = new HashSet<string>(StringComparer.Ordinal);
         private static readonly Queue<string> _order = new Queue<string>();
 
-        // Small, because it only has to cover clock skew between Global and this machine, not a retry window.
-        private const int SkewSeconds = 60;
+        // Global's own heartbeat window: a server it still lists must not refuse every ticket for a slow clock.
+        internal const int SkewSeconds = 120;
+        // A clock this far behind is told to the owner once, before it reaches the point of refusing everyone.
+        private const int SkewWarnSeconds = 30;
+        private static int _clockWarned;
+
+        // Only for a ticket Global really signed: a forged time must not send an owner chasing the clock.
+        private static void NoteClockBehind(long aheadSeconds)
+        {
+            if (System.Threading.Interlocked.Exchange(ref _clockWarned, 1) != 0) return;
+            Diagnostics.ServerLog.Warn($"Global: this server's clock is about {aheadSeconds} s behind Colony Nexus Global's. "
+                + $"Past {SkewSeconds} s every player's sign-in is refused as expired; check the system time service.");
+        }
 
         public static string Describe(TicketResult r)
         {
@@ -106,6 +142,7 @@ namespace KMHServerAddon.Features.Global
                 case TicketResult.Replayed:      return "KMH-CON-402 ticket already used";
                 case TicketResult.WrongAudience: return "KMH-CON-403 ticket is for another server";
                 case TicketResult.WrongSession:  return "KMH-CON-405 ticket is for another session";
+                case TicketResult.WrongAddress:  return "KMH-CON-406 ticket is for a connection to another address";
                 default:                         return "KMH-CON-400 malformed ticket";
             }
         }
@@ -113,17 +150,25 @@ namespace KMHServerAddon.Features.Global
         public static TicketResult Verify(KmhJoinTicket t, string myServerId, DateTimeOffset now) => Verify(t, myServerId, now, "");
 
         // sessionNonce is the one this server sent this session; a v2 ticket naming any other was asked for elsewhere.
-        public static TicketResult Verify(KmhJoinTicket t, string myServerId, DateTimeOffset now, string sessionNonce)
+        // reachedIsMine answers for a v3 address Global could not match; without it such a ticket is refused.
+        public static TicketResult Verify(KmhJoinTicket t, string myServerId, DateTimeOffset now, string sessionNonce,
+                                          Func<string, bool> reachedIsMine = null)
         {
             if (t == null || t.PlayerGlobalId.Length == 0 || t.Nonce.Length == 0 || t.Signature.Length == 0)
                 return TicketResult.Malformed;
-            if ((t.Version != 1 && t.Version != KmhJoinTicket.Version2) || !t.DiscordFieldsWellFormed()) return TicketResult.Malformed;
+            if ((t.Version != 1 && !t.SessionBound) || !t.DiscordFieldsWellFormed()) return TicketResult.Malformed;
 
             // Audience before signature, so a misconfigured server does not read as an attack.
             if (!string.Equals(t.ServerId, myServerId, StringComparison.Ordinal)) return TicketResult.WrongAudience;
 
             long unix = now.ToUnixTimeSeconds();
-            if (t.ExpiresAtUnix <= unix || t.IssuedAtUnix > unix + SkewSeconds) return TicketResult.Expired;
+            long ahead = t.IssuedAtUnix - unix;
+            if (t.ExpiresAtUnix <= unix || ahead > SkewSeconds)
+            {
+                if (ahead > SkewSeconds && KmhDirectoryKey.PublicKey.Length > 0
+                    && KmhGlobalSigning.Verify(KmhDirectoryKey.PublicKey, t.Canonical(), t.Signature)) NoteClockBehind(ahead);
+                return TicketResult.Expired;
+            }
 
             string key = KmhDirectoryKey.PublicKey;
             if (string.IsNullOrEmpty(key)) return TicketResult.NoKey;
@@ -135,13 +180,17 @@ namespace KMHServerAddon.Features.Global
             }
 
             if (!KmhGlobalSigning.Verify(key, t.Canonical(), t.Signature)) return TicketResult.BadSignature;
+            if (ahead > SkewWarnSeconds) NoteClockBehind(ahead);
 
-            if (t.Version == KmhJoinTicket.Version2 && (string.IsNullOrEmpty(sessionNonce)
+            if (t.SessionBound && (string.IsNullOrEmpty(sessionNonce)
                 || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
                        System.Text.Encoding.UTF8.GetBytes(t.SessionNonce), System.Text.Encoding.UTF8.GetBytes(sessionNonce))))
                 return TicketResult.WrongSession;
             // A session that was sent a nonce takes only a ticket bound to it; an unbound v1 one could come from another game.
-            if (t.Version != KmhJoinTicket.Version2 && !string.IsNullOrEmpty(sessionNonce)) return TicketResult.WrongSession;
+            if (!t.SessionBound && !string.IsNullOrEmpty(sessionNonce)) return TicketResult.WrongSession;
+            // A relaying server's address is not one of this server's, so a ticket asked for over it is refused here.
+            if (t.Version == KmhJoinTicket.Version3 && !t.ReachChecked && (reachedIsMine == null || !reachedIsMine(t.Reached)))
+                return TicketResult.WrongAddress;
 
             // Last, so a forged ticket cannot burn a nonce a real one would have used.
             lock (_lock)
@@ -156,6 +205,7 @@ namespace KMHServerAddon.Features.Global
         internal static void ResetForTest()
         {
             lock (_lock) { _seen.Clear(); _order.Clear(); }
+            System.Threading.Volatile.Write(ref _clockWarned, 0);
         }
     }
 }

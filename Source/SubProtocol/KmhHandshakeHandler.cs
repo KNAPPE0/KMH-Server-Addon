@@ -74,10 +74,13 @@ namespace KMHServerAddon.SubProtocol
             {
                 KmhRouter.SendTo(client, KmhProtocol.Kind.Hello, Features.Enforcement.EnforcementAdmission.Bind(client, new
                 {
-                    v = KmhProtocol.CurrentVersion, build = KmhProtocol.BuildVersion,
+                    v = KmhProtocol.CurrentVersion, build = KmhProtocol.BuildVersion, server_build = KmhVersion.Reported,
                     server_id = KmhServerIdentity.Id, server_name = KmhServerIdentity.Name,
                     capabilities = KmhCapabilities.Manifest, admission_required = true, api_enabled = false,
-                    enforcement_enabled = Features.Enforcement.EnforcementConfig.Current.Enabled,
+                    // A v1.4.0 client reads false as an incomplete handshake and leaves before its ack can be refused with
+                    // an update notice; settings_enforced carries the real setting for clients that know it.
+                    enforcement_enabled = true,
+                    settings_enforced = Features.Enforcement.EnforcementConfig.Current.Enabled,
                     client_release = ClientRelease,
                     identity_required = Features.Enforcement.EnforcementAdmission.AwaitingIdentity(client),
                     session_nonce = Features.Global.KmhVerifiedPlayers.SessionNonceFor(client)
@@ -105,6 +108,8 @@ namespace KMHServerAddon.SubProtocol
             {
                 v           = KmhProtocol.CurrentVersion,
                 build       = KmhProtocol.BuildVersion,
+                // Release and build tag; "build" stays the base version older clients compare.
+                server_build = KmhVersion.Reported,
                 server_name = KmhServerIdentity.Name,
                 // The identity this server already had; a browser-specific one would be a second truth to reconcile.
                 server_id   = KmhServerIdentity.Id,
@@ -144,10 +149,16 @@ namespace KMHServerAddon.SubProtocol
                 media_resolver     = Features.Media.MediaConfig.Current.Images.ResolverEnabled,
                 max_video_seconds  = Features.Media.MediaConfig.Current.Video.MaxSeconds,
                 // Not the setting alone: without the relay every Play here click fails, and older clients read only this.
-                yt_playback        = Features.Media.MediaConfig.Current.Watch.PagePlayback && Features.Media.KmhVideoRelay.Running,
+                yt_playback        = Features.Media.MediaConfig.Current.Watch.PagePlayback && Features.Media.KmhVideoRelay.Running
+                                     && Features.Media.KmhVideoHelper.Available,
                 yt_max_height      = Features.Media.MediaConfig.Current.Watch.MaxHeight,
                 yt_max_seconds     = Features.Media.MediaConfig.Current.Watch.MaxSeconds,
-                yt_server          = Features.Media.KmhVideoRelay.Running,
+                // The relay can now run for conversion alone, and an older client offers Play here on this flag.
+                yt_server          = Features.Media.KmhVideoRelay.Running && Features.Media.KmhVideoHelper.Available,
+                // Any video link is fetched, read and converted here; the client sends its game's profile with each ask.
+                video_any          = Features.Media.KmhVideoPrepare.Available,
+                video_yt           = Features.Media.KmhVideoPrepare.YouTubeAvailable,
+                video_webm         = Features.Media.KmhVideoPrepare.Available && Features.Media.KmhVideoTools.CanMakeWebm,
                 // "off", "local" or "global", so the client dialog states where a report goes before it is written.
                 reports            = Features.Reports.ReportHandler.Mode,
                 // An older client ignores it; a newer one sends destinations only to a server that reads them.
@@ -189,6 +200,8 @@ namespace KMHServerAddon.SubProtocol
             {
                 RecordClientCaps(client, env);
                 string build = ReportedBuild(env);
+                if (RefusesBuild(build)) { RefuseOldBuild(client, username, build); return; }
+                if (RefusesRelease(build)) { RefuseOldRelease(client, username, clientVersion, build); return; }
                 // Several acks per connection are normal (admission, full hello, API link); only the first logs at Info.
                 bool firstAck = !IsCompatible(client);
                 _compatible.AddOrUpdate(client, CompatMarker);   // unlocks feature traffic in the router gate
@@ -291,6 +304,56 @@ namespace KMHServerAddon.SubProtocol
             if (!m.Success) return null;
             int Part(int g) => m.Groups[g].Success ? int.Parse(m.Groups[g].Value) : 0;
             return new System.Version(Part(1), Part(2), Part(3), Part(4));
+        }
+
+        // Same release, older build: refused rather than half-served. Older releases are asked to update (and cannot sign in);
+        // newer ones judge this server themselves.
+        internal static bool RefusesBuild(string reported)
+        {
+            System.Version have = ReleaseOf(reported), want = ReleaseOf(ClientRelease);
+            return have != null && want != null && have == want && BuildNumberOf(reported) < KmhVersion.ClientBuild;
+        }
+
+        // The "rel-308" of "1.4.0.1+rel-308"; -1 when absent.
+        internal static int BuildNumberOf(string reported)
+        {
+            System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(reported ?? "", @"\+rel-(\d{1,6})$");
+            return m.Success ? int.Parse(m.Groups[1].Value) : -1;
+        }
+
+        // In all three languages: an older client cannot translate a sentence it does not know. Under 200 characters, its
+        // display limit.
+        internal static string OldBuildReason(string need)
+            => $"Needs Colony Nexus {need} or newer: restart RimWorld to update. / Braucht Colony Nexus {need} oder neuer: "
+             + $"RimWorld neu starten. / Requiere Colony Nexus {need} o posterior: reinicia RimWorld.";
+
+        internal static string NeededBuild => "rel-" + KmhVersion.ClientBuild;
+
+        // JoinVerified "refused" is what every signed-in client shows as "This server did not admit you".
+        private static void RefuseOldBuild(ServerClient client, string username, string build)
+        {
+            ServerLog.Warn($"{username} runs Colony Nexus {BuildForLog(build)}, older than this server's client build {ClientRelease}+{NeededBuild}"
+                         + " - refused and disconnected.");
+            KmhRouter.SendTo(client, KmhProtocol.Kind.JoinVerified, new { ok = false, reason = OldBuildReason(NeededBuild), refused = true });
+            Features.Enforcement.EnforcementAdmission.Fail(client, $"client build {BuildForLog(build)} is older than {NeededBuild}");
+        }
+
+        // An older release cannot sign in here; held, it would only time out with no reason it can show.
+        internal static bool RefusesRelease(string reported)
+        {
+            System.Version have = ReleaseOf(reported), want = ReleaseOf(ClientRelease);
+            return have != null && want != null && have < want;
+        }
+
+        // Same protocol, older release: a later v4 client release this server's client release has moved past.
+        private static void RefuseOldRelease(ServerClient client, string username, int clientVersion, string build)
+        {
+            ServerLog.Warn($"{username} runs Colony Nexus {BuildForLog(build)}, older than this server's client release {ClientRelease}"
+                         + " - refused and disconnected.");
+            KmhRouter.SendTo(client, KmhProtocol.Kind.Incompatible,
+                new { server_v = KmhProtocol.CurrentVersion, client_v = clientVersion,
+                      enforced = true, server_build = ClientRelease, reason = "client_outdated" });
+            Features.Enforcement.EnforcementAdmission.Fail(client, $"client release {BuildForLog(build)} is older than {ClientRelease}");
         }
 
         internal static bool ClientIsOutdated(string reported, string release)

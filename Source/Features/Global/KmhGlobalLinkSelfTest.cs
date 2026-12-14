@@ -156,6 +156,51 @@ namespace KMHServerAddon.Features.Global
                 finally { KmhGlobalClient.TransportForTest = priorTransport; KmhGlobalSafety.SelfTestOverride = priorSelfTest; }
             });
 
+            Check("Global link: Global answering that its database is down reads as an outage, so recent players keep their outage key", () =>
+            {
+                var priorTransport = KmhGlobalClient.TransportForTest;
+                bool? priorSelfTest = KmhGlobalSafety.SelfTestOverride;
+                try
+                {
+                    KmhGlobalSafety.SelfTestOverride = true;
+                    var status = System.Net.HttpStatusCode.ServiceUnavailable;
+                    string body = "{\"error\":{\"code\":\"KMH-GLB-001\"}}";
+                    KmhGlobalClient.TransportForTest = (req, ct) => System.Threading.Tasks.Task.FromResult(
+                        new System.Net.Http.HttpResponseMessage(status)
+                        { Content = new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, "application/json") });
+                    var client = new KmhGlobalClient("http://127.0.0.1:59999");
+                    GlobalCallResult dbDown = client.GetAsync("/api/v1/servers/selftest/registration", CancellationToken.None).GetAwaiter().GetResult();
+                    body = "{\"error\":{\"code\":\"KMH-SRV-323\"}}";
+                    GlobalCallResult paused = client.GetAsync("/api/v1/servers/selftest/registration", CancellationToken.None).GetAwaiter().GetResult();
+                    status = System.Net.HttpStatusCode.Forbidden;
+                    body = "{\"error\":{\"code\":\"KMH-GLB-001\"}}";
+                    GlobalCallResult forbidden = client.GetAsync("/api/v1/servers/selftest/registration", CancellationToken.None).GetAwaiter().GetResult();
+                    bool ok = dbDown.Unreachable && !paused.Unreachable && paused.ErrorCode == "KMH-SRV-323" && !forbidden.Unreachable;
+                    return (ok, $"503 GLB-001 unreachable={dbDown.Unreachable}; 503 SRV-323 unreachable={paused.Unreachable}; 403 GLB-001 unreachable={forbidden.Unreachable}");
+                }
+                finally { KmhGlobalClient.TransportForTest = priorTransport; KmhGlobalSafety.SelfTestOverride = priorSelfTest; }
+            });
+
+            Check("Global link: a setup left past the owner link with no grant (a restart) starts a new link instead of dead-ending", () =>
+            {
+                bool ok = AdminCommands.KmhGlobalCommands.NeedsNewLink(SetupStage.RegistrationPending, false)
+                       && AdminCommands.KmhGlobalCommands.NeedsNewLink(SetupStage.OwnerVerified, false)
+                       && !AdminCommands.KmhGlobalCommands.NeedsNewLink(SetupStage.RegistrationPending, true)
+                       && !AdminCommands.KmhGlobalCommands.NeedsNewLink(SetupStage.OwnerLinkPending, false)
+                       && !AdminCommands.KmhGlobalCommands.NeedsNewLink(SetupStage.Registered, false);
+                bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.AdminCommands.KmhGlobalCommands", "Setup").Contains("NeedsNewLink");
+                return (ok && wired, $"rules {ok}, setup asks {wired}");
+            });
+
+            Check("Global link: the Global and coordinator connections are recycled, so a moved host is followed", () =>
+            {
+                TimeSpan global = KmhGlobalClient.ConnectionLifetimeForTest;
+                TimeSpan coordinator = Discord.DiscordCoordinatorLink.ConnectionLifetimeForTest;
+                bool ok = global > TimeSpan.Zero && global <= TimeSpan.FromMinutes(10)
+                       && coordinator > TimeSpan.Zero && coordinator <= TimeSpan.FromMinutes(10);
+                return (ok, $"global {global}, coordinator {coordinator}");
+            });
+
             Check("Global link: a grant is held only while it can still authorise a registration", () =>
             {
                 // Even a spent grant should not linger: it can leak via a support bundle, log or crash dump.

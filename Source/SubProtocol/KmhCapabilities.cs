@@ -21,15 +21,21 @@ namespace KMHServerAddon.SubProtocol
         public const string WantDecimalPrices = "want_decimal_prices";
         // Verifies v2 join tickets, so a client asks Global for the one that carries the verified Discord link.
         public const string JoinTicketV2 = "join-ticket-v2";
+        // Checks the address a v3 ticket names when Global could not, so a player is verified on any address of this server.
+        public const string JoinTicketV3 = "join-ticket-v3";
         // Only while this server's Discord is on: only then does it ask a player to use their Discord link here.
         public const string DiscordLinks = "discord_links";
 
         // This server sends its FourthSpeed switch in the hello's disabled list; without it a client keeps RimWorld's rule.
         public const string FourthSpeed = "fourth_speed";
 
+        // Both ways: this server keeps quest-site records, and a client declaring it sends its list and draws the others'.
+        public const string QuestSites = "quest_sites";
+
         private static readonly List<string> _all = new List<string>
         {
             JoinTicketV2,
+            JoinTicketV3,
             FourthSpeed,
             ConfigEditor,
             Federation,
@@ -41,6 +47,7 @@ namespace KMHServerAddon.SubProtocol
             Roadworks,
             Frontier,
             SiteMeta,
+            QuestSites,
             Features.Enforcement.EnforcementAdmission.Capability,
         };
 

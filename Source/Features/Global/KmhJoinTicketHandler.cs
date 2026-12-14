@@ -17,11 +17,12 @@ namespace KMHServerAddon.Features.Global
 
         private static void OnTicket(ServerClient client, KmhEnvelope env)
             => Handle(client, env?.Data?["ticket"] as JObject, env?.GetString("unverified", "") ?? "",
-                      GlobalConfig.Current.RegisteredServerId ?? "", DateTimeOffset.UtcNow, resume: env?.GetString("resume", "") ?? "");
+                      GlobalConfig.Current.RegisteredServerId ?? "", DateTimeOffset.UtcNow, resume: env?.GetString("resume", "") ?? "",
+                      resumeHeld: env?.GetString("resume_held", null));
 
         // globalOut is this server's own link to Global, read live unless a test names it.
         internal static void Handle(ServerClient client, JObject raw, string declared, string myId, DateTimeOffset now, bool? globalOut = null,
-                                    string resume = "")
+                                    string resume = "", string resumeHeld = null)
         {
             bool outage = globalOut ?? KmhGlobalRegistrar.State == GlobalLinkState.Unreachable;
             // A declared no-ticket reason is kept for wording, never answered as a failed ticket.
@@ -33,15 +34,21 @@ namespace KMHServerAddon.Features.Global
             }
             KmhJoinTicket ticket = KmhJoinTicket.Parse(raw);
 
-            TicketResult result = KmhJoinTicketVerifier.Verify(ticket, myId, now, KmhVerifiedPlayers.SessionNonceIfSent(client));
+            TicketResult result = KmhJoinTicketVerifier.Verify(ticket, myId, now, KmhVerifiedPlayers.SessionNonceIfSent(client),
+                                                               reached => ReachedIsMine(client, reached));
             if (result != TicketResult.Ok)
             {
                 ServerLog.Verbose($"Global: join ticket not accepted for '{Name(client)}' - {KmhJoinTicketVerifier.Describe(result)}.");
+                if (result == TicketResult.WrongAddress)
+                    ServerLog.Info($"Global: '{Name(client)}' connected through {ticket.Reached}, which is neither this server's own address "
+                                 + "nor in JoinAddresses (KMH-Data/Config/Global.json). If that is your tunnel or forwarded port, list it there; "
+                                 + "if it is not yours, another server relayed this player's sign-in and was refused.");
                 KmhVerifiedPlayers.NoteUnverified(client, KmhVerifiedPlayers.TicketRefused);
                 if (Enforcement.EnforcementAdmission.AwaitingIdentity(client))
                     Enforcement.EnforcementAdmission.RefuseIdentity(client, myId.Length == 0 ? NotRegistered
+                        : result == TicketResult.WrongAddress ? AddressUnmatched
                         : "Colony Nexus could not confirm your sign-in: " + KmhJoinTicketVerifier.Describe(result));
-                else Reply(client, false, KmhJoinTicketVerifier.Describe(result));
+                else Reply(client, false, result == TicketResult.WrongAddress ? AddressUnmatched : KmhJoinTicketVerifier.Describe(result));
                 return;
             }
 
@@ -79,8 +86,11 @@ namespace KMHServerAddon.Features.Global
                 older.Listener?.MarkForDisconnect();
             }
             ServerLog.Verbose($"Global: '{Name(client)}' verified as {ticket.PlayerGlobalId}.");
+            if (ticket.Version == KmhJoinTicket.Version3 && !ticket.ReachChecked)
+                ServerLog.Info($"Global: '{Name(client)}' signed in through an address Global does not know; it is this server's own, so the sign-in counts.");
             if (!again) PlayerStats.KmhGameplayEvidence.Begin(client, now.UtcTicks, StoredClock(client));
-            Reply(client, true, "", KmhKnownIdentities.IssueResumeKey(Name(client), now.ToUnixTimeSeconds()));
+            Reply(client, true, "", KmhKnownIdentities.IssueResumeKey(Name(client), now.ToUnixTimeSeconds(),
+                                                                     resumeHeld != null && resumeHeld.Length <= 128 ? resumeHeld : null));
             Enforcement.EnforcementAdmission.IdentityProven(client);
             Federation.FederationService.OnVerifiedJoin(Name(client), ticket.PlayerGlobalId);
             // The RWT session's own account, never the ticket's name: the ticket says who plays it, not which account.
@@ -88,6 +98,20 @@ namespace KMHServerAddon.Features.Global
         }
 
         internal const string NotRegistered = "this server is not registered with Colony Nexus Global, so it cannot confirm anyone's sign-in";
+        internal const string AddressUnmatched = "Colony Nexus could not match the address you connected through to this server; ask its owner which address to use";
+        internal const string AddressListed = "connect through the address this server lists, {0}";
+
+        // Tests name the answer; a live server asks its own interfaces and the owner's JoinAddresses.
+        internal static Func<ServerClient, string, bool> ReachedIsMineHook;
+
+        private static bool ReachedIsMine(ServerClient client, string reached)
+            => ReachedIsMineHook?.Invoke(client, reached)
+               ?? KmhReachedAddress.IsMine(reached, RwtCompat.RemoteAddressOf(client), Master.ServerConfig?.Port ?? 0,
+                                           GlobalConfig.Current.JoinAddresses);
+
+        // A listed server names its address; one that keeps it private sends the player to its owner, never to the browser.
+        internal static string OtherAddressText(string publicHost, string endpoint)
+            => string.IsNullOrWhiteSpace(publicHost) ? AddressUnmatched : AddressListed.Replace("{0}", endpoint);
 
         // No ticket: refused, unless the server's own view backs the reason, this account was verified here recently, and
         // its game holds the key this server gave it then: an RWT login alone is replayable by any server it was sent to.
@@ -105,7 +129,7 @@ namespace KMHServerAddon.Features.Global
             }
             Enforcement.EnforcementAdmission.RefuseIdentity(client, !registered ? NotRegistered
                 : why == KmhVerifiedPlayers.SignedOut ? "sign in to Colony Nexus with Steam to play on this server"
-                : why == KmhVerifiedPlayers.OtherAddress ? "join through the address this server lists in the Colony Nexus browser"
+                : why == KmhVerifiedPlayers.OtherAddress ? OtherAddressText(GlobalConfig.Current.PublicHost, GlobalStatusProbe.Endpoint())
                 : "Colony Nexus could not confirm your sign-in (" + why + ")");
         }
 

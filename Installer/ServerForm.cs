@@ -39,7 +39,7 @@ namespace ColonyNexusSetup
         private readonly CheckBox _federation = new CheckBox { Text = "Register with Colony Nexus Global, unlisted (players sign in there; needed for anyone to join)", AutoSize = true, Checked = true };
         private readonly CheckBox _discord = new CheckBox { Text = "Connect a Discord bot (optional)", AutoSize = true };
         private readonly TextBox _token = new TextBox { UseSystemPasswordChar = true }, _guild = new TextBox(), _chat = new TextBox(), _news = new TextBox(), _admin = new TextBox();
-        private readonly CheckBox _media = new CheckBox { Text = "Install the chat video tools (downloads yt-dlp and ffmpeg from their publishers)", AutoSize = true };
+        private readonly CheckBox _media = new CheckBox { Text = "Install the chat video tools (downloads yt-dlp, ffmpeg and ffprobe from their publishers)", AutoSize = true };
         private PackagePanel _pkg;
         private readonly Label _rwNote = Theme.Muted(new Label { AutoSize = true, MaximumSize = new Size(470, 0), Margin = new Padding(0, 0, 0, 4) });
         private readonly Label _summary = new Label { AutoSize = true, MaximumSize = new Size(620, 0), Font = Ui.Bold, Margin = new Padding(0, 6, 0, 4) };
@@ -266,6 +266,7 @@ namespace ColonyNexusSetup
                 _dir.TextChanged += (s, e) => { if (_dir.Focused) _dirTouched = true; };
                 _rimworld.SelectedIndex = 0;
                 _economy.SelectedIndex = 0;
+                _media.Checked = true;
                 UpdatePackageNotes();
             }
             else

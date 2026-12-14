@@ -9,12 +9,18 @@ namespace KMHServerAddon.Maintenance
 
         private static readonly string[] Hotfix =
         {
-            "New in v1.4.0.1 (RimWorld Together sync hotfix; players should update the Colony Nexus mod too):",
-            "  - Before a stop or restart, every player online is asked to save, and the stop waits up to 20 s for those saves, so a restart no longer costs play since the last autosave.",
+            "New in v1.4.0.1 (build rel-308; players need build rel-308 or newer of the Colony Nexus mod):",
+            "  - Every player must be signed in with Steam, confirmed through Colony Nexus Global. A server that is not registered admits nobody: 'kmh global private' registers it unlisted (setup does this by default).",
+            "  - The wire protocol is now v4: players on v1.4.0 or rel-307 (v3) are refused with a message to update Colony Nexus through the Steam Workshop and restart RimWorld. Saves and player data are not affected.",
+            "  - Gifts, trades and market payments are kept in a journal until the games involved have saved them. 'setup rollback' stops while any is unsettled ('kmh inspect transfers').",
+            "  - Before a stop or restart, every player online is asked to save, and the stop waits up to 20 s for those saves.",
             "  - A player's save upload replaces the old save in one step: a full disk or a stop mid-write no longer leaves a cut-off save.",
             "  - Saves past RimWorld Together's 16 MiB limit (up to 64 MiB) go through for players on the 1.4.0.1 mod, and a long upload no longer times the connection out.",
             "  - Adding a map object on a tile that already has one, or removing one the server no longer has, no longer disconnects the player.",
             "  - A connection lost mid-packet ends after 90 s instead of holding a player slot, and gifts and payouts go to a player's newest session.",
+            "  - Quest sites show to every player as markers and their tiles are reserved; v1.4.0's quest-site records are taken over at the first start without deleting anything ('kmh quest-sites').",
+            "  - Videos in chat are converted for players' games with yt-dlp, ffmpeg and ffprobe; 'setup check' says whether they are installed, and it and each Docker start replace a yt-dlp older than 14 days.",
+            "  - 'kmh restart' exits with code 42: a systemd unit written before rel-308 needs SuccessExitStatus=42 and RestartForceExitStatus=42 (SETUP.txt).",
             "  - The quest-site, gravship and world-sync fixes are in the 1.4.0.1 mod: see the release notes.",
         };
 
@@ -27,7 +33,7 @@ namespace KMHServerAddon.Maintenance
         private static readonly string[] Release =
         {
             "New in v1.4.0:",
-            "  - Every v1.3.1 client still connects: the protocol stays at v3, so players can update the Colony Nexus mod at their own pace.",
+            "  - v1.4.0 kept protocol v3, so v1.3.1 clients still connected to it; v1.4.0.1 build rel-308 moves to v4 (above), so every player needs that build.",
             "  - Fourth game speed for every player with the 1.4.0 client, on by default. FourthSpeed=false in Config/Features.json keeps it for RimWorld Together admins in development mode; 'kmh reload features' applies a change live. Server timers run on real time, so a faster game earns nothing faster.",
             "  - Discord linking, redesigned: players link Discord once on their Colony Nexus account, and this server asks each of them in game before it uses that link. /kmh link codes keep working while LegacyCodeLinking is on. Discord Administrators are moderators only while Roles.TrustGuildAdministrators is true; an updated server keeps true, so nothing changes until you turn it off.",
             "  - 'kmh doctor' now checks the Discord bot and every Discord id, and warns when no owner is set or when Colony Nexus players never reach the API port; 'kmh discord test' posts a test line.",

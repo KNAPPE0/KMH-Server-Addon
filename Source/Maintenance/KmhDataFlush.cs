@@ -83,6 +83,7 @@ namespace KMHServerAddon.Maintenance
             yield return ("DiscordUserState", Features.Discord.DiscordUserState.SaveToDisk);
             yield return ("Ledger",         Persistence.TransactionLedger.Flush);
             yield return ("Roadworks",      Features.Roadworks.RoadworksStore.SaveToDisk);
+            yield return ("QuestSites",     Features.World.QuestSiteStore.SaveToDisk);
             yield return ("Frontier",       Features.Frontier.KmhWorldDirector.SaveToDisk);
             yield return ("Transactions",   Transactions.KmhTransactionRepository.SaveToDisk);
             yield return ("GuildContributions", Features.Guilds.Contributions.KmhGuildContributionLedger.SaveToDisk);

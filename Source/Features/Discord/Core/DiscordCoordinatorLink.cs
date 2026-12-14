@@ -17,7 +17,9 @@ namespace KMHServerAddon.Features.Discord
     // This process never opens a gateway; it dials out to the coordinator that holds the one connection.
     internal static class DiscordCoordinatorLink
     {
-        private static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+        private static readonly SocketsHttpHandler _handler = KmhGlobalClient.NewHandler();
+        internal static TimeSpan ConnectionLifetimeForTest => _handler.PooledConnectionLifetime;
+        private static readonly HttpClient Http = new HttpClient(_handler) { Timeout = TimeSpan.FromSeconds(60) };
 
         private static CancellationTokenSource _cts;
         private static string _baseUrl = "";

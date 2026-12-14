@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Container entrypoint: install or update the server in the data volume with the setup wizard, then run it with a
-# console FIFO, the layout the Linux systemd unit from setup uses.
+# Container entrypoint: install or update the server in the data volume with the setup wizard, fetch the media tools
+# once, then run the server with a console FIFO, the layout the Linux systemd unit from setup uses.
 set -euo pipefail
 # Without it a fail() inside $(...) only ends the subshell and setup would run on a half-written answers file.
 shopt -s inherit_errexit
@@ -134,14 +134,77 @@ install_or_update() {
     esac
 }
 
+# yt-dlp, ffmpeg and ffprobe for in-game video: fetched into the volume, never shipped in the image.
+missing_media_tools() { local f; for f in yt-dlp ffmpeg ffprobe; do [ -f "$DATA/Tools/$f" ] || printf '%s ' "$f"; done; }
+# YouTube changes often and an old yt-dlp stops fetching from it, so each start replaces one older than this.
+YT_DLP_MAX_DAYS=14
+stale_yt_dlp() { [ -n "$(find "$DATA/Tools/yt-dlp" -mtime +"$YT_DLP_MAX_DAYS" 2>/dev/null || true)" ]; }
+
+media_tools() {
+    local tools="$DATA/Tools" script="$RUN_DIR/get-media-tools.sh" tmp="$DATA/.media-tools-download" pid code=0 stop=0 missing refresh=""
+    rm -rf "$tmp" 2>/dev/null || true
+    missing="$(missing_media_tools)"
+    if [ -z "$missing" ] && stale_yt_dlp; then refresh=1; fi
+    if [ -z "$missing" ] && [ -z "$refresh" ]; then
+        # A Tools folder copied in can lose its execute bits.
+        chmod u+x "$tools/yt-dlp" "$tools/ffmpeg" "$tools/ffprobe" 2>/dev/null || true
+        return 0
+    fi
+    # The image's own copy from the verified package, not whatever the volume holds.
+    if ! unzip -p "$(package)" Tools/get-media-tools.sh > "$script" 2>/dev/null || [ ! -s "$script" ]; then
+        rm -f "$script"
+        say "Media tools: this image's package has no Tools/get-media-tools.sh, so they were not downloaded. The server starts without them."
+        return 0
+    fi
+    if [ -n "$refresh" ]; then
+        say "Media tools: yt-dlp is over $YT_DLP_MAX_DAYS days old, so the current release is fetched from its publisher on GitHub (ffmpeg is kept). KMH_MEDIA_TOOLS=false skips this."
+    else
+        say "Media tools: downloading yt-dlp, ffmpeg and ffprobe (the LGPL ffmpeg build, about 300 MB) from their publishers on GitHub into $tools, for in-game video. KMH_MEDIA_TOOLS=false skips this."
+    fi
+    mkdir -p "$tmp" "$tools"
+    # Unpacks in the volume (/tmp is a small tmpfs); a stalled connection gives up instead of holding the start.
+    printf '%s\n' 'connect-timeout = 30' 'speed-limit = 1024' 'speed-time = 60' > "$RUN_DIR/.curlrc"
+    # timeout puts the download in its own process group, which the stop signal tini forwards does not reach.
+    DEST="$tools" CURL_HOME="$RUN_DIR" TMPDIR="$tmp" YT_MAX_DAYS="$YT_DLP_MAX_DAYS" timeout -k 10 1800 bash "$script" &
+    pid=$!
+    trap 'stop=1; kill -TERM "$pid" 2>/dev/null || true' INT TERM
+    while :; do
+        code=0
+        wait "$pid" || code=$?
+        kill -0 "$pid" 2>/dev/null || break
+    done
+    trap - INT TERM
+    # A leftover is cleared at the next start; it must not decide whether the server starts.
+    rm -rf "$tmp" "$script" "$RUN_DIR/.curlrc" 2>/dev/null || true
+    if [ "$stop" = 1 ]; then say "Media tools: stopped during the download. The server was not started."; exit 0; fi
+    missing="$(missing_media_tools)"
+    if [ -n "$refresh" ]; then
+        chmod u+x "$tools/yt-dlp" "$tools/ffmpeg" "$tools/ffprobe" 2>/dev/null || true
+        if [ "$code" -eq 0 ]; then say "Media tools: yt-dlp is current again."
+        else say "Media tools: yt-dlp could not be refreshed (exit $code; the lines above say why). The server starts with the one it has; the next start tries again."; fi
+    elif [ "$code" -eq 0 ] && [ -z "$missing" ]; then
+        say "Media tools: installed in $tools. They stay in the volume, and the server uses them from this start."
+    else
+        [ "$code" -ne 124 ] || say "Media tools: the download was still running after 30 minutes, so it was stopped."
+        say "Media tools: the download did not finish (exit $code${missing:+, missing ${missing% }}; the lines above say why). The server starts without them, so videos play only when a player's game can decode them as posted. The next start tries again; KMH_MEDIA_TOOLS=false stops that."
+    fi
+}
+
 serve() {
     # The console FIFO marks this run's server for console and health; one left by an earlier run would vouch for setup.
     rm -f "$CONSOLE"
     read_secret KMH_SERVER_PASSWORD
     read_secret KMH_DISCORD_BOT_TOKEN
+    local media
+    media="$(flag "${KMH_MEDIA_TOOLS:-true}" KMH_MEDIA_TOOLS)"
     check_environment
     install_or_update
     unset KMH_SERVER_PASSWORD
+    if [ "$media" = true ]; then media_tools
+    else
+        rm -rf "$DATA/.media-tools-download" 2>/dev/null || true
+        [ -z "$(missing_media_tools)" ] || say "Media tools: not downloaded (KMH_MEDIA_TOOLS is off)."
+    fi
     mkfifo -m 600 "$CONSOLE"
     cd "$DATA"
     say "Starting Colony Nexus $(image_version). Console: docker exec <container> colony-nexus console kmh status"

@@ -153,6 +153,22 @@ namespace KMHServerAddon.AdminCommands
                 reply("Hand one on explicitly: 'kmh orphans rebind-site <tile> <guild>' or 'kmh orphans release-vault <vault> <player>'.");
         }
 
+        // A reservation the owner's game never ended (a lost save, a player who stopped playing) is released by hand.
+        private static void QuestSites(string[] args, Action<string> reply)
+        {
+            if (args.Length > 2 && args[1].Equals("release", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!IsConfirm(args)) { reply($"This releases every quest-site tile {args[2]} holds; their game sends any still running again at its next join. Add 'confirm'."); return; }
+                int gone = Features.World.QuestSiteStore.DropOwner(args[2]);
+                if (gone > 0) { Features.World.QuestSiteStore.SaveToDisk(); Features.World.QuestSiteHandler.BroadcastSnapshot(); }
+                reply($"Released {gone} quest-site tile(s) held by {args[2]}.");
+                return;
+            }
+            var owners = Features.World.QuestSiteStore.Owners();
+            reply($"=== Quest sites on other players' world maps ({Features.World.QuestSiteStore.Count}) ===  ('kmh quest-sites release <player> confirm' frees one player's tiles)");
+            foreach (var (owner, count) in owners) reply($"  {owner}: {count}");
+        }
+
         // fromConsole comes from the caller, never actorName: a player can register an account called "console".
         // Admin value moves are never refused (they end freezes) but are counted, so a backup or reset waits for one.
         private static readonly System.Collections.Generic.HashSet<string> CountedAdminCommands = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -234,6 +250,7 @@ namespace KMHServerAddon.AdminCommands
                 case "joins":          Admin(isAdmin, "joins", reply, () => SubProtocol.Patches.JoinDiagnostics.Command(args, reply)); break;
 #if RWT_RT
                 case "ghosts":         Admin(isAdmin, "ghosts", reply, () => SubProtocol.Patches.KmhRwtGhosts.Command(args, reply)); break;
+                case "quest-sites":    Admin(isAdmin, "quest-sites", reply, () => QuestSites(args, reply)); break;
 #endif
                 case "history":        Admin(isAdmin, "history", reply, () => History(args, reply));      break;
                 case "smoketest":      Admin(isAdmin, "smoketest", reply, () => Maintenance.KmhSmokeTest.Run(reply)); break;
@@ -621,7 +638,7 @@ namespace KMHServerAddon.AdminCommands
                 case "transfers":
                 {
                     var open = Features.Transfers.KmhRwtTransfers.Unsettled();
-                    reply($"=== Transfers ({open.Count} unsettled) ===");
+                    reply($"=== Transfers ({open.Count} unsettled) === stored copies {Features.Transfers.KmhRwtTransfers.StoredBytes() / 1024} of {Features.Transfers.KmhRwtTransfers.StoreCap / 1024} KiB");
                     for (int i = 0; i < open.Count && i < 50; i++)
                     {
                         var t = open[i];
@@ -831,13 +848,16 @@ namespace KMHServerAddon.AdminCommands
             string guild = args != null && args.Length > 1 ? string.Join(" ", args[1..]).Trim() : "";
             if (guild.Length == 0) { reply("Usage: kmh contributions <guild>"); return; }
             var players = Features.Guilds.Contributions.KmhGuildContributionLedger.PlayersIn(guild);
+            // Only this guild's records: an earlier guild of the same name is somebody else's history.
+            long since = Features.Guilds.GuildStore.EarliestJoinTicks(guild);
+            players.RemoveAll(p => Features.Guilds.Contributions.KmhGuildContributionLedger.SummaryFor(guild, p, since) is var s0 && s0.Count == 0 && s0.Returned == 0);
             if (players.Count == 0) { reply($"No recorded contributions for '{guild}'."); return; }
             reply($"=== Contributions: {guild} ===");
             foreach (string p in players)
             {
-                var s = Features.Guilds.Contributions.KmhGuildContributionLedger.SummaryFor(guild, p);
+                var s = Features.Guilds.Contributions.KmhGuildContributionLedger.SummaryFor(guild, p, since);
                 reply($"  {p}: {Util.SilverFmt.Format(s.Silver)} silver + {Util.SilverFmt.Format(s.ItemValue)} in items " +
-                      $"({s.Count} contribution(s){(s.Returned > 0 ? $", {Util.SilverFmt.Format(s.Returned)} returned" : "")})");
+                      $"({s.Count} contribution(s){(s.Returned > 0 ? $", {Util.SilverFmt.Format(s.Returned)} withdrawn or returned" : "")})");
             }
         }
 

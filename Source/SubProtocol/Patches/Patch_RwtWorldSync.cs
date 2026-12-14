@@ -120,6 +120,7 @@ namespace KMHServerAddon.SubProtocol.Patches
         {
             public string File;
             public int Tile;
+            public int Layer;
             public string Owner = "";
         }
 
@@ -137,7 +138,7 @@ namespace KMHServerAddon.SubProtocol.Patches
                     JObject o = JObject.Parse(File.ReadAllText(f));
                     JToken type = o["Type"];
                     bool site = type != null && (type.Type == JTokenType.Integer ? (int)type == 1 : string.Equals((string)type, "Site", StringComparison.OrdinalIgnoreCase));
-                    if (site) list.Add(new Record { File = f, Tile = (int?)o["Tile"] ?? int.MinValue, Owner = (string)o["Owner"] ?? "" });
+                    if (site) list.Add(new Record { File = f, Tile = (int?)o["Tile"] ?? int.MinValue, Layer = (int?)o["Layer"] ?? 0, Owner = (string)o["Owner"] ?? "" });
                 }
                 catch (Exception) { }
             }
@@ -172,7 +173,7 @@ namespace KMHServerAddon.SubProtocol.Patches
             string sub = args.Length > 1 ? args[1].ToLowerInvariant() : "";
             if (sub != "purge")
             {
-                reply($"=== Quest-site records: {sites.Count} (every player gets a lootable copy of each at login) ===");
+                reply($"=== Quest-site records: {sites.Count} (each is its owner's quest site; other players see a marker, never a copy) ===");
                 foreach (var g in sites.GroupBy(s => s.Owner.Length > 0 ? s.Owner : "(no owner)").OrderByDescending(g => g.Count()))
                     reply($"  {g.Key}: {g.Count()} - tiles {string.Join(", ", g.Select(s => s.Tile).OrderBy(t => t).Take(12))}{(g.Count() > 12 ? ", ..." : "")}");
                 reply("Nothing changed. 'kmh ghosts purge <player|all> confirm' moves them to WorldObjects/removed; the owners keep their own sites.");

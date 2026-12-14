@@ -205,7 +205,7 @@ namespace KMHServerAddon.Features.Media
                     // A live stream has no duration, and fetching one runs until the timeout and fills the cache.
                     else if (facts.Seconds <= 0) reason = "that looks like a live stream - it has no length to fetch";
                     else if (maxSeconds > 0 && facts.Seconds > maxSeconds)
-                        reason = $"too long to play here - {facts.Seconds / 60} min, and this server's limit is {maxSeconds / 60} min";
+                        reason = $"too long to play here - {KmhVideoConvert.Clock(facts.Seconds)}, and this server's limit is {KmhVideoConvert.Clock(maxSeconds)}";
                     else
                     {
                         KmhVideoCache.EnsureFolder();

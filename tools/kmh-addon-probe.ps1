@@ -49,6 +49,8 @@ function Get-KmhAddonProbe {
         (Join-Path $Repo "Source\KMH.Sdk.Server\bin\$Configuration\net8.0"))) {
         if (Test-Path $d) { $probe += $d }
     }
+    # A clean release build leaves no loose dependencies, and a bare RWT runtime brings none.
+    if ($env:KMH_EXTRA_PROBE -and (Test-Path $env:KMH_EXTRA_PROBE)) { $probe += $env:KMH_EXTRA_PROBE }
 
     $nugetJson = Join-Path $env:USERPROFILE ".nuget\packages\newtonsoft.json"
     $nj = Get-ChildItem -Path $nugetJson -Recurse -Filter "Newtonsoft.Json.dll" -File -ErrorAction SilentlyContinue |

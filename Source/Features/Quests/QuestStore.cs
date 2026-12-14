@@ -456,8 +456,7 @@ namespace KMHServerAddon.Features.Quests
             // Not unwound: the goods are the poster's now, and the quest completes on the next retry, sweep or boot.
             if (!done) return false;
 
-            if (PlayerStats.PlayerStatsStore.CountsBetween(claimerUsername, poster)) PlayerStats.PlayerStatsStore.RecordContractCompleted(claimerUsername, kind);
-            Reputation.ReputationStore.RecordCompleted(claimerUsername);
+            CountCompletion(claimerUsername, poster, kind);
             posterAffected = poster;
             Extensibility.KmhEventBus.Instance.RaiseQuestSubmitted(new KMH.Sdk.Server.Events.QuestSubmittedEvent { QuestId = questId, ClaimerUsername = claimerUsername, AutoCompleted = true });
             return true;
@@ -530,8 +529,7 @@ namespace KMHServerAddon.Features.Quests
             try { ok = CompleteDelivery(questId, claimer); }
             finally { lock (_lock) _submitting.Remove(questId); }
             if (!ok) return false;
-            if (PlayerStats.PlayerStatsStore.CountsBetween(claimer, poster)) PlayerStats.PlayerStatsStore.RecordContractCompleted(claimer, QuestEntry.KindDeliverItem);
-            Reputation.ReputationStore.RecordCompleted(claimer);
+            CountCompletion(claimer, poster, QuestEntry.KindDeliverItem);
             Diagnostics.ServerLog.Warn($"Quests: completed delivery #{questId} for {claimer} - its goods reached {poster} before an interruption.");
             return true;
         }
@@ -799,6 +797,16 @@ namespace KMHServerAddon.Features.Quests
             return expired;
         }
 
+        // Every completion path, and only between two different verified accounts: a second name or a free contract
+        // would otherwise farm reputation, the contract boards and the poster's "Contracts posted".
+        private static void CountCompletion(string claimer, string poster, string kind)
+        {
+            if (!PlayerStats.PlayerStatsStore.CountsBetween(claimer, poster)) return;
+            PlayerStats.PlayerStatsStore.RecordContractCompleted(claimer, kind);
+            Reputation.ReputationStore.RecordCompleted(claimer);
+            PlayerStats.PlayerStatsStore.BumpQuestsPosted(poster);
+        }
+
         internal const int MaxActiveClaims = 5;
 
         private static int ActiveClaimsLocked(string user)
@@ -877,8 +885,7 @@ namespace KMHServerAddon.Features.Quests
 
             if (!string.IsNullOrEmpty(claimer))
             {
-                if (PlayerStats.PlayerStatsStore.CountsBetween(claimer, callerUsername)) PlayerStats.PlayerStatsStore.RecordContractCompleted(claimer, kind);
-                Reputation.ReputationStore.RecordCompleted(claimer);
+                CountCompletion(claimer, callerUsername, kind);
             }
             claimerAffected = claimer;
             SaveToDisk();
@@ -990,8 +997,7 @@ namespace KMHServerAddon.Features.Quests
             _owed.Settle(owed);
 
             // As every other completion path: the streak and per-kind boards count it too.
-            if (PlayerStats.PlayerStatsStore.CountsBetween(claimerUsername, poster)) PlayerStats.PlayerStatsStore.RecordContractCompleted(claimerUsername, kind);
-            Reputation.ReputationStore.RecordCompleted(claimerUsername);
+            CountCompletion(claimerUsername, poster, kind);
             posterAffected = poster;
             Extensibility.KmhEventBus.Instance.RaiseQuestSubmitted(new KMH.Sdk.Server.Events.QuestSubmittedEvent { QuestId = questId, ClaimerUsername = claimerUsername, AutoCompleted = true });
             return true;
@@ -1118,8 +1124,7 @@ namespace KMHServerAddon.Features.Quests
                 _owed.Settle(owed);
                 if (!string.IsNullOrEmpty(claimer))
                 {
-                    if (PlayerStats.PlayerStatsStore.CountsBetween(claimer, posterUsername)) PlayerStats.PlayerStatsStore.RecordContractCompleted(claimer, kind);
-                    Reputation.ReputationStore.RecordCompleted(claimer);
+                    CountCompletion(claimer, posterUsername, kind);
                 }
                 Global.Federation.FederationService.RecordQuestCompletion(claimer, posterUsername);
                 Extensibility.KmhEventBus.Instance.RaiseQuestApproved(new KMH.Sdk.Server.Events.QuestApprovedEvent { QuestId = questId, PosterUsername = posterUsername, ClaimerUsername = claimer ?? "", BountyPaidSilver = bounty, Visibility = Guilds.GuildVisibility.Normalize(visibility) });
@@ -1185,15 +1190,40 @@ namespace KMHServerAddon.Features.Quests
                     if (q.Kind == QuestEntry.KindDeliverItem && q.State == QuestEntry.StateClaimed
                         && string.Equals(q.PosterUsername, user, StringComparison.OrdinalIgnoreCase)) delivered.Add(q.Id);
             foreach (long id in delivered) TryCompleteHandedOver(id);
+            // Work already submitted is paid from its own escrow, as an approval would; a frozen poster's escrow may be minted, so it burns.
+            var paid = new List<(long Id, string Title, string Claimer)>();
+            if (!Moderation.KmhEconomyGuard.IsFrozen(user))
+                foreach ((long id, string title, string claimer) in ReviewedClaimsOf(user))
+                    if (Approve(user, id, out _)) paid.Add((id, title, claimer));
             List<long> ids = new List<long>();
+            var withdrawn = new List<(long Id, string Title, string Claimer)>();
             lock (_lock)
             {
                 foreach (QuestEntry q in _byId.Values)
-                    if (HoldsEscrow(q) && string.Equals(q.PosterUsername, user, StringComparison.OrdinalIgnoreCase)) ids.Add(q.Id);
+                    if (HoldsEscrow(q) && string.Equals(q.PosterUsername, user, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ids.Add(q.Id);
+                        if (!string.IsNullOrEmpty(q.ClaimedByUsername)) withdrawn.Add((q.Id, q.Title, q.ClaimedByUsername));
+                    }
                 foreach (long id in ids) _byId.Remove(id);
             }
             if (ids.Count > 0) SaveToDisk();
+            QuestHandler.NoticePosterReset(paid, withdrawn);
+            if (paid.Count > 0) Diagnostics.ServerLog.Info($"Quests: {paid.Count} submitted claim(s) on {user}'s quests paid from their escrow before the reset.");
             return ids.Count;
+        }
+
+        // Submitted for review by someone other than the poster: what a poster reset pays rather than burns.
+        internal static List<(long Id, string Title, string Claimer)> ReviewedClaimsOf(string poster)
+        {
+            var list = new List<(long, string, string)>();
+            lock (_lock)
+                foreach (QuestEntry q in _byId.Values)
+                    if ((q.State == QuestEntry.StateSubmitted || q.State == QuestEntry.StatePendingReview) && !_submitting.Contains(q.Id)
+                        && string.Equals(q.PosterUsername, poster, StringComparison.OrdinalIgnoreCase)
+                        && !string.IsNullOrEmpty(q.ClaimedByUsername) && !string.Equals(q.ClaimedByUsername, poster, StringComparison.OrdinalIgnoreCase))
+                        list.Add((q.Id, q.Title ?? "", q.ClaimedByUsername));
+            return list;
         }
 
         internal static int OpenCountForTest(string posterUsername) { lock (_lock) return OpenCountLocked(posterUsername); }

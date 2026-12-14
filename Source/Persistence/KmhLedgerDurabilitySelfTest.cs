@@ -113,6 +113,44 @@ namespace KMHServerAddon.Persistence
                 finally { TreasuryStore.PurgeOwnerForTest(heir); TreasuryStore.PurgeOwnerForTest(other); TreasuryStore.PurgeOwnerForTest(guild); }
             });
 
+            Check("Ledger: 'snapshot all' reads the ledger once and gives each player the lines a per-player read gives", () =>
+            {
+                string u = "selftest_lb_" + Guid.NewGuid().ToString("N").Substring(0, 8), v = u + "_v";
+                TransactionLedger.RecordSaved("_personal:" + u, "someone", "deposit", 7, "", Tag());
+                TransactionLedger.RecordSaved("_house", u, "house_credit", 3, "", Tag());
+                TransactionLedger.RecordSaved("_personal:" + v, v, "withdraw", 2, "Steel", Tag());
+                List<string> one = TransactionLedger.ReadRecent(200, u);
+                Dictionary<string, List<string>> all = TransactionLedger.ReadRecentByUser(200);
+                List<string> grouped = all.TryGetValue(u, out List<string> g) ? g : new List<string>();
+                bool same = one.Count == 2 && grouped.Count == one.Count && string.Join("\n", grouped) == string.Join("\n", one);
+                bool once = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Persistence.KmhSnapshot", "SnapshotAll").Contains("ReadRecentByUser");
+                return (same && once, $"per-player {one.Count} line(s), grouped {grouped.Count}, same order {same}, snapshot all reads once {once}");
+            });
+
+            Check("Ledger: daily files older than the retention go, recent days and any other file stay, and the job is scheduled", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "kmh-ledger-prune-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                try
+                {
+                    Directory.CreateDirectory(dir);
+                    DateTime now = new DateTime(2026, 6, 1, 12, 0, 0, DateTimeKind.Utc);
+                    string F(string n) { string p = Path.Combine(dir, n); File.WriteAllText(p, "{}\n"); return p; }
+                    string old = F($"ledger-{now.AddDays(-TransactionLedger.KeepDays - 1):yyyyMMdd}.jsonl");
+                    string edge = F($"ledger-{now.AddDays(-TransactionLedger.KeepDays):yyyyMMdd}.jsonl");
+                    string today = F($"ledger-{now:yyyyMMdd}.jsonl");
+                    string other = F("ledger-19990101-selftest.jsonl"), notes = F("notes.txt");
+                    // Off until the owner sets a retention: nothing goes, and a shorter setting is raised to the minimum.
+                    int unset = TransactionLedger.PruneOld(dir, now, TransactionLedger.RetentionDays(0));
+                    bool floor = TransactionLedger.RetentionDays(30) == TransactionLedger.KeepDays && TransactionLedger.RetentionDays(-1) == 0;
+                    int removed = TransactionLedger.PruneOld(dir, now, TransactionLedger.RetentionDays(TransactionLedger.KeepDays));
+                    bool ok = unset == 0 && floor && removed == 1 && !File.Exists(old) && File.Exists(edge) && File.Exists(today) && File.Exists(other) && File.Exists(notes)
+                           && new Maintenance.MaintenanceConfig().LedgerRetentionDays == 0
+                           && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Persistence.TransactionLedger", "Start").Contains("Register");
+                    return (ok, $"unset removed={unset} floor={floor} removed={removed} old gone={!File.Exists(old)} edge kept={File.Exists(edge)} today kept={File.Exists(today)} others kept={File.Exists(other) && File.Exists(notes)}");
+                }
+                finally { try { Directory.Delete(dir, true); } catch (Exception) { } }
+            });
+
             return r;
         }
     }

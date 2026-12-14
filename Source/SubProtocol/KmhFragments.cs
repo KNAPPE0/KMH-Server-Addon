@@ -64,6 +64,7 @@ namespace KMHServerAddon.SubProtocol
                 public string Kind;
                 public byte[][] Parts;
                 public int Have;
+                public long Bytes;
                 public int TotalBytes;
                 public string Hash;
                 public DateTime StartedUtc;
@@ -104,6 +105,8 @@ namespace KMHServerAddon.SubProtocol
                 if (!_open.TryGetValue(tid, out Transfer t))
                 {
                     if (_open.Count >= MaxConcurrentPerPeer) { why = "too many transfers in flight"; return null; }
+                    // n chunks carry at least n bytes and at most n full chunks; a size outside that is never sent by Split.
+                    if (len < n || len > (long)n * RawChunkBytes) { why = $"declared size {len} does not fit {n} chunk(s)"; return null; }
                     t = new Transfer
                     {
                         Kind = kind, Parts = new byte[n][], TotalBytes = len, Hash = hash,
@@ -122,15 +125,16 @@ namespace KMHServerAddon.SubProtocol
                 try { piece = Convert.FromBase64String(data); }
                 catch { _open.Remove(tid); why = "undecodable chunk"; return null; }
 
-                long soFar = piece.LongLength;
-                foreach (byte[] p in t.Parts) if (p != null) soFar += p.LongLength;
-                if (soFar > t.TotalBytes) { _open.Remove(tid); why = "chunks exceed the declared size"; return null; }
+                if (t.Bytes + piece.LongLength > t.TotalBytes) { _open.Remove(tid); why = "chunks exceed the declared size"; return null; }
 
                 t.Parts[i] = piece;
+                t.Bytes += piece.LongLength;
                 t.Have++;
                 if (t.Have < t.Parts.Length) return null;
 
                 _open.Remove(tid);
+                // Checked before the buffer is allocated, so a short transfer cannot make the server reserve its declared size.
+                if (t.Bytes != t.TotalBytes) { why = "reassembled size mismatch"; return null; }
                 var full = new byte[t.TotalBytes];
                 int off = 0;
                 foreach (byte[] p in t.Parts)

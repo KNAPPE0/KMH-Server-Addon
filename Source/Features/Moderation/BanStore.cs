@@ -153,6 +153,24 @@ namespace KMHServerAddon.Features.Moderation
             }
         }
 
+        // A lapsed ban stays a month for staff weighing a repeat offence, then goes: it holds the player's IP address.
+        internal const int ExpiredGraceDays = 30;
+
+        public static int PruneExpired(long nowUnix)
+        {
+            long cutoff = nowUnix - (long)TimeSpan.FromDays(ExpiredGraceDays).TotalSeconds;
+            lock (_lock)
+            {
+                int removed = File_.Bans.RemoveAll(b => b == null || (b.ExpiresUnix != 0 && b.ExpiresUnix <= cutoff));
+                if (removed == 0) return 0;
+                // Pruning changes no admission, so a failed write is left to the periodic flush.
+                _dirty = true;
+                SaveLocked();
+                ServerLog.Info($"Bans: removed {removed} ban(s) that expired more than {ExpiredGraceDays} days ago.");
+                return removed;
+            }
+        }
+
         public static List<BanEntry> Active(long nowUnix)
         {
             lock (_lock) return File_.Bans.Where(b => b != null && !b.IsExpired_(nowUnix)).ToList();

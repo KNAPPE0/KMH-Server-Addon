@@ -44,6 +44,7 @@ namespace KMHServerAddon.Features.Marketplace
         private static MarketplaceListing CopyForWire(MarketplaceListing l)
         {
             MarketplaceListing c = l.ShallowClone();
+            c.ItemFacts = Items.KmhItemFacts.Of(l.EscrowPayloads);
             c.EscrowPayloads = null;
             c.PostTxId = null;
             return c;

@@ -256,10 +256,10 @@ namespace KMHServerAddon.Features.LinkedAccounts
             lock (_offerLock) { _offers.Remove(client); _linkedSessions.Remove(client); }
         }
 
-        // Only a verified v2 ticket arrives here; a v1 ticket says nothing about Discord, so it changes nothing.
+        // Only a verified v2 or v3 ticket arrives here; a v1 ticket says nothing about Discord, so it changes nothing.
         internal static void OnVerifiedTicket(ServerClient client, string username, KmhJoinTicket t, long now)
         {
-            if (client == null || string.IsNullOrEmpty(username) || t == null || t.Version != KmhJoinTicket.Version2) return;
+            if (client == null || string.IsNullOrEmpty(username) || t == null || !t.SessionBound) return;
             GlobalDiscordLink had = LinkedAccountsStore.GlobalLinkFor(username);
             if (!t.DiscordLinked)
             {

@@ -185,7 +185,7 @@ namespace KMHServerAddon.Extensibility
             => Posted(poster, KmhSdkGate.Run("quest post", poster, () => Features.Quests.QuestStore.Post(poster, Features.Quests.Dto.QuestEntry.KindBounty, visibility,
                 title, desc, bounty, targetItemDefName: "", targetItemQty: 0, expiresInHours: expiresHours)));
 
-        // Boards and the poster's vault refresh as for a player's post; QuestsPosted stays the extension's to bump, as in 1.3.1.1.
+        // Boards and the poster's vault refresh as for a player's post; QuestsPosted counts when another verified account completes it.
         private static long Posted(string poster, long id)
         {
             if (id <= 0) return id;

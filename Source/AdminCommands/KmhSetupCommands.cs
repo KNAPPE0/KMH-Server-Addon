@@ -79,17 +79,17 @@ namespace KMHServerAddon.AdminCommands
                        : "kmh federation status",
             });
 
-            // Invisible from in game: a listing with no address still shows its row, but nobody can join it.
+            // A private address is a choice: the listing shows no Join, and players come in by Direct Connect.
             if (g.Enabled && registered)
                 steps.Add(new SetupStep
                 {
                     Name   = "Join address",
-                    State  = string.IsNullOrWhiteSpace(g.PublicHost) ? SetupState.Todo : SetupState.Done,
+                    State  = string.IsNullOrWhiteSpace(g.PublicHost) ? SetupState.Optional : SetupState.Done,
                     Detail = string.IsNullOrWhiteSpace(g.PublicHost)
-                           ? "no public host - your listing publishes no address to join"
+                           ? "kept private - players join by Direct Connect with the address you give them"
                            : g.PublicHost,
                     Next   = string.IsNullOrWhiteSpace(g.PublicHost)
-                           ? "set PublicHost in KMH-Data/Config/Global.json, then: kmh reload global" : "",
+                           ? "to list it: set PublicHost in KMH-Data/Config/Global.json, then: kmh reload global" : "",
                 });
 
             Features.Discord.DiscordConfig d = Features.Discord.DiscordBridge.Config;

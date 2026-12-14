@@ -272,6 +272,33 @@ namespace KMHServerAddon.Features.Delivery
                 }
             });
 
+            Check("Delivery: site output that cannot land goes to the vault before it fills the owed list withdrawals need", () =>
+            {
+                string who = User();
+                var c = new ServerClient(null, null, createListener: false);
+                c.GetData<UserFile>(new UserFile { Username = who });
+                var hadOut = SubProtocol.KmhRouter.OutboundForTest;
+                try
+                {
+                    for (int i = 0; i < DeliveryStore.MaxOwedForSiteOutput; i++) DeliveryStore.Owe(who, 1, null, null, "");
+                    Sites.SiteStore.OnlineClientForTest = u => string.Equals(u, who, StringComparison.OrdinalIgnoreCase) ? c : null;
+                    SubProtocol.KmhRouter.OutboundForTest = (cl, kind, data) => { };
+                    int landed = Sites.SiteStore.DeliverForTest(who, 1235, "Steel", 25);
+                    int owed = DeliveryStore.OwedCountFor(who);
+                    int banked = Treasury.TreasuryStore.UnitsOfForTest(who, "Steel");
+                    bool ok = landed == 25 && owed == DeliveryStore.MaxOwedForSiteOutput && banked == 25
+                           && !DeliveryStore.TooManyOwed(who, out _);
+                    return (ok, $"landed={landed} owed={owed} (cap {DeliveryStore.MaxOwedForSiteOutput}) banked={banked}");
+                }
+                finally
+                {
+                    Sites.SiteStore.OnlineClientForTest = null;
+                    SubProtocol.KmhRouter.OutboundForTest = hadOut;
+                    DeliveryStore.PurgeUser(who);
+                    Treasury.TreasuryStore.PurgeOwnerForTest(who);
+                }
+            });
+
             Check("Delivery: one player cannot acknowledge another's", () =>
             {
                 string mine = User(), theirs = User();

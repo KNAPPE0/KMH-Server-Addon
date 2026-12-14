@@ -3,7 +3,7 @@ name: colony-nexus
 
 services:
   colony-nexus:
-    image: ghcr.io/knappe0/kmh-server-addon:${KMH_IMAGE_TAG:-1.4.0}
+    image: ghcr.io/knappe0/kmh-server-addon:${KMH_IMAGE_TAG:-1.4.0.1}
     container_name: ${KMH_CONTAINER_NAME:-colony-nexus}
     restart: unless-stopped
     env_file: .env

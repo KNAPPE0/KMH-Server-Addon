@@ -19,6 +19,45 @@ namespace KMHServerAddon.Features.Media
             return System.IO.Path.Combine(Folder, name);
         }
 
+        // Converted media: a hash of where it came from, so nothing the link contains becomes part of a path.
+        public static string PathForMedia(string identity, string profile, int height)
+            => System.IO.Path.Combine(Folder, "m_" + Hash(identity) + "_" + profile + "_" + Math.Max(0, height) + "."
+                                              + KmhVideoConvert.Extension(profile));
+
+        // One per job: two conversions of one video at once must not write or delete each other's download.
+        public static string SourcePathFor(string identity, string profile, int height)
+            => System.IO.Path.Combine(Folder, "src_" + Hash(identity) + "_" + profile + "_" + Math.Max(0, height) + ".bin");
+
+        public static string ThumbOf(string file) => file + ".jpg";
+        public static string FactsOf(string file) => file + ".json";
+
+        internal static string Hash(string identity)
+        {
+            using var sha = System.Security.Cryptography.SHA256.Create();
+            byte[] h = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(identity ?? ""));
+            return Convert.ToHexStringLower(h, 0, 12);
+        }
+
+        // Discord re-signs the same attachment under a new query every day; the path names the file, the query does not.
+        internal static string IdentityOf(string url)
+        {
+            if (!Uri.TryCreate(url ?? "", UriKind.Absolute, out Uri u) || u == null) return url ?? "";
+            string host = u.Host.ToLowerInvariant();
+            if (host == "cdn.discordapp.com" || host == "media.discordapp.net") return "discord:" + u.AbsolutePath;
+            return u.GetLeftPart(UriPartial.Query);
+        }
+
+        // Every file a video leaves beside itself goes with it.
+        private static readonly string[] Sidecars = { ".title", ".jpg", ".json" };
+        internal static readonly string[] Leftovers = { "*.part", "*.ytdl", "*.m4a", "*.temp.*" };
+
+        private static List<FileInfo> Held(DirectoryInfo dir)
+        {
+            var files = new List<FileInfo>(dir.GetFiles("*.mp4"));
+            files.AddRange(dir.GetFiles("*.webm"));
+            return files;
+        }
+
         public static void EnsureFolder()
         {
             try { Directory.CreateDirectory(Folder); } catch (Exception ex) { ServerLog.Warn($"Video cache: {ex.Message}"); }
@@ -53,12 +92,12 @@ namespace KMHServerAddon.Features.Media
             try
             {
                 if (!Directory.Exists(Folder)) return;
-                FileInfo[] held = new DirectoryInfo(Folder).GetFiles("*.mp4");
-                if (held.Length == 0) return;
+                List<FileInfo> held = Held(new DirectoryInfo(Folder));
+                if (held.Count == 0) return;
                 long bytes = 0;
                 foreach (FileInfo f in held) bytes += f.Length;
                 MediaConfig cfg = MediaConfig.Current;
-                ServerLog.Info($"Video cache: {held.Length} file(s), {bytes / (1024 * 1024)}MB of "
+                ServerLog.Info($"Video cache: {held.Count} file(s), {bytes / (1024 * 1024)}MB of "
                              + $"{cfg.Video.CacheMaxMegabytes}MB, kept {cfg.Video.CacheHours}h.");
             }
             catch { }
@@ -74,7 +113,7 @@ namespace KMHServerAddon.Features.Media
             try
             {
                 if (!Directory.Exists(Folder)) return;
-                var files = new List<FileInfo>(new DirectoryInfo(Folder).GetFiles("*.mp4"));
+                var files = Held(new DirectoryInfo(Folder));
                 files.Sort((a, b) => a.LastWriteTimeUtc.CompareTo(b.LastWriteTimeUtc));
 
                 int gone = 0;
@@ -90,14 +129,21 @@ namespace KMHServerAddon.Features.Media
                     try
                     {
                         f.Delete();
-                        try { File.Delete(f.FullName + ".title"); } catch { }
+                        foreach (string side in Sidecars) { try { File.Delete(f.FullName + side); } catch { } }
                         total -= size; freed += size; gone++;
                     }
                     catch (Exception ex) { ServerLog.Verbose($"Video cache: could not evict {f.Name} - {ex.Message}"); }
                 }
 
-                // A part-file with no fetch behind it is a download that died with the process.
-                foreach (FileInfo f in new DirectoryInfo(Folder).GetFiles("*.part"))
+                // A part-file, or a stream yt-dlp had not merged yet, with no fetch behind it is a download that died with the process.
+                foreach (string leftover in Leftovers)
+                    foreach (FileInfo f in new DirectoryInfo(Folder).GetFiles(leftover))
+                    {
+                        if (f.LastWriteTimeUtc > DateTime.UtcNow.AddHours(-2)) continue;
+                        try { f.Delete(); gone++; } catch { }
+                    }
+                // Sources are deleted once converted; one left behind is from a job that died.
+                foreach (FileInfo f in new DirectoryInfo(Folder).GetFiles("src_*"))
                 {
                     if (f.LastWriteTimeUtc > DateTime.UtcNow.AddHours(-2)) continue;
                     try { f.Delete(); gone++; } catch { }

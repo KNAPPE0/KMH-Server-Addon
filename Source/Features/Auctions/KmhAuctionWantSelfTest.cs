@@ -119,6 +119,34 @@ namespace KMHServerAddon.Features.Auctions
                               : $"held={firstBefore - afterFirst}, backTo={afterOutbid - afterFirst}, outbid={b2.OutbidUser}");
             });
 
+            // I-128: whoever a player reset costs a lead or an auction hears it, once the purge is saved.
+            Check("Auction: a player reset tells the refunded bidder and the seller who lost the lead", () =>
+            {
+                string reset = User("ar"), bidder = User("ab"), seller = User("ao");
+                try
+                {
+                    if (!TreasuryStore.DepositItem(reset, Steel, 2, "seed") || !TreasuryStore.DepositItem(seller, Steel, 2, "seed")
+                        || !TreasuryStore.DepositSilver(bidder, 3000, "seed") || !TreasuryStore.DepositSilver(reset, 3000, "seed")) return (false, "seed");
+                    (long voided, string w1) = AuctionStore.Post(reset, Steel, "", 0, 2, 100, 10, 0, 24, "public");
+                    (long kept, string w2) = AuctionStore.Post(seller, Steel, "", 0, 2, 100, 10, 0, 24, "public");
+                    if (voided == 0 || kept == 0) return (false, "post: " + w1 + w2);
+                    if (!AuctionStore.Bid(bidder, voided, 150).Ok || !AuctionStore.Bid(reset, kept, 150).Ok) return (false, "bids");
+                    long bidderBefore = SilverOf(bidder);
+                    AuctionStore.PurgeUser(reset);
+                    bool refunded = SilverOf(bidder) - bidderBefore == 150;
+                    bool toldBidder = Notifications.NotificationStore.PeekForUser(bidder).Exists(n => n.Body.Contains("seller's data was reset"));
+                    bool toldSeller = Notifications.NotificationStore.PeekForUser(seller).Exists(n => n.Body.Contains("bidder's data was reset"));
+                    bool ok = refunded && toldBidder && toldSeller;
+                    return (ok, $"refunded={refunded} told bidder={toldBidder} told seller={toldSeller}");
+                }
+                finally
+                {
+                    foreach (string u in new[] { bidder, seller }) Notifications.NotificationStore.ClearUser(u);
+                    AuctionStore.PurgeUser(seller);
+                    Cleanup(reset, bidder, seller);
+                }
+            });
+
             Check("Auction: a seller cannot bid on their own auction, and a closed one takes no bid", () =>
             {
                 string seller = User("as"), buyer = User("ab");

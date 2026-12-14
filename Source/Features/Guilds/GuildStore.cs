@@ -115,6 +115,12 @@ namespace KMHServerAddon.Features.Guilds
                 return false;
             }
             if (!GuildHallRules.CanCreate(hallTile, out errorReason)) return false;
+            if (hallTile >= 0 && World.QuestSiteStore.ReservedBy(hallTile) != null)
+            {
+                // Required hall: refuse, as SetGuildHall does. Otherwise the guild is founded without one.
+                if (Economy.EconomyConfig.Current.GuildHall.RequireToCreateGuild) { errorReason = "A quest site holds that tile."; return false; }
+                hallTile = -1;
+            }
             // The name is the treasury key too, so it goes through the one rule that keeps it off a personal vault.
             if (!GuildNames.TryNormalize(guildName, out guildName, out errorReason)) return false;
             bool ok = false;
@@ -170,6 +176,7 @@ namespace KMHServerAddon.Features.Guilds
         {
             if (string.IsNullOrEmpty(actor)) return (false, "No user.");
             if (tile < 0) return (false, "Pick a valid world tile for the Guild Hall.");
+            if (World.QuestSiteStore.ReservedBy(tile) != null) return (false, "A quest site holds that tile.");
             string guildName;
             lock (_lock)
             {
@@ -409,7 +416,7 @@ namespace KMHServerAddon.Features.Guilds
                 if (callerM != null && string.Equals(callerM.Rank, GuildMemberDto.RankOwner, StringComparison.OrdinalIgnoreCase)
                     && g.Members.Count > 1)
                 {
-                    errorReason = "The guild Owner must transfer ownership or disband the guild before leaving.";
+                    errorReason = "The guild Owner must hand ownership to another member before leaving.";
                     return false;
                 }
 
@@ -456,6 +463,8 @@ namespace KMHServerAddon.Features.Guilds
                     }
                     finally { lock (_lock) _disbanding.Remove(gname); }
                     AfterVaultHandBackForTest?.Invoke(gname);
+                    // Silver handed back is no longer donated, or create-donate-leave would farm the stat.
+                    if (moved > 0) NetDonatedStat(gname, username, moved);
                     if (moved > 0) Diagnostics.ServerLog.Info($"Guild '{gname}' disbanded - {moved}s vault returned to {username}");
                     int orphaned = Sites.SiteStore.CountGuildSites(gname);
                     if (orphaned > 0)
@@ -749,6 +758,16 @@ namespace KMHServerAddon.Features.Guilds
         }
 
         // The guild now holding this name existed no later than its earliest member joined; 0 when that is unknown.
+        // The reset empties every vault, so last season's donations stop weighting this season's shares.
+        public static void ClearForNewSeason()
+        {
+            lock (_lock)
+                foreach (GuildSnapshot g in _guilds.Values)
+                    foreach (GuildMemberDto m in g?.Members ?? new List<GuildMemberDto>())
+                        if (m != null) m.SilverContributed = 0;
+            SaveToDisk();
+        }
+
         internal static long EarliestJoinTicks(string guildName)
         {
             if (string.IsNullOrEmpty(guildName)) return 0;
@@ -1060,19 +1079,42 @@ namespace KMHServerAddon.Features.Guilds
         {
             notes = new System.Collections.Generic.List<string>();
             int changed = 0;
+            bool saved = true;
             lock (_lock)
             {
+                AuthorityPoint before = AuthorityPointLocked();
                 foreach (KeyValuePair<string, GuildSnapshot> okv in _guilds) RepairOwnerLocked(okv.Value);
-                var rebuilt = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                // Who lists each name, so a duplicate keeps the guild the player is mapped to now.
+                var listedBy = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
                 foreach (KeyValuePair<string, GuildSnapshot> kv in _guilds)
                 {
                     if (kv.Value?.Members == null) continue;
                     foreach (Dto.GuildMemberDto m in kv.Value.Members)
                     {
                         if (m == null || string.IsNullOrEmpty(m.Username)) continue;
-                        if (rebuilt.TryGetValue(m.Username, out string other) && !string.Equals(other, kv.Key, StringComparison.OrdinalIgnoreCase))
-                        { notes.Add($"'{m.Username}' is listed by both '{other}' and '{kv.Key}' - kept '{other}'"); continue; }
-                        rebuilt[m.Username] = kv.Key;
+                        if (!listedBy.TryGetValue(m.Username, out List<string> gs)) listedBy[m.Username] = gs = new List<string>();
+                        if (!gs.Exists(x => string.Equals(x, kv.Key, StringComparison.OrdinalIgnoreCase))) gs.Add(kv.Key);
+                    }
+                }
+                var rebuilt = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (KeyValuePair<string, List<string>> kv in listedBy)
+                {
+                    string keep = _userToGuild.TryGetValue(kv.Key, out string mapped) && kv.Value.Exists(x => string.Equals(x, mapped, StringComparison.OrdinalIgnoreCase))
+                        ? kv.Value.Find(x => string.Equals(x, mapped, StringComparison.OrdinalIgnoreCase)) : kv.Value[0];
+                    rebuilt[kv.Key] = keep;
+                    foreach (string other in kv.Value)
+                    {
+                        if (string.Equals(other, keep, StringComparison.OrdinalIgnoreCase)) continue;
+                        GuildSnapshot og = _guilds[other];
+                        // A stale row can be neither kicked nor handed ownership, and blocks its guild's Owner from leaving.
+                        if (og.Members.Exists(x => x != null && !string.Equals(x.Username, kv.Key, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            og.Members.RemoveAll(x => x != null && string.Equals(x.Username, kv.Key, StringComparison.OrdinalIgnoreCase));
+                            RepairOwnerLocked(og);
+                            notes.Add($"'{kv.Key}' was listed by both '{keep}' and '{other}' - kept '{keep}', removed the stale row from '{other}'");
+                            changed++;
+                        }
+                        else notes.Add($"'{kv.Key}' is listed by both '{keep}' and '{other}' - kept '{keep}'; '{other}' has nobody else, so its row stays for review");
                     }
                 }
                 foreach (KeyValuePair<string, string> kv in _userToGuild)
@@ -1080,10 +1122,28 @@ namespace KMHServerAddon.Features.Guilds
                 foreach (KeyValuePair<string, string> kv in rebuilt)
                     if (!_userToGuild.TryGetValue(kv.Key, out string cur) || !string.Equals(cur, kv.Value, StringComparison.OrdinalIgnoreCase))
                     { notes.Add($"fixed membership: '{kv.Key}' -> '{kv.Value}'"); changed++; }
-                if (changed > 0) { _userToGuild.Clear(); foreach (KeyValuePair<string, string> kv in rebuilt) _userToGuild[kv.Key] = kv.Value; }
+                if (changed > 0)
+                {
+                    _userToGuild.Clear(); foreach (KeyValuePair<string, string> kv in rebuilt) _userToGuild[kv.Key] = kv.Value;
+                    saved = CommitAuthorityLocked(before);
+                }
             }
-            if (changed > 0) SaveToDisk();
+            if (!saved) { notes.Add("the repair could not be saved - nothing was changed"); return 0; }
             return changed;
+        }
+
+        // A row a corrupted file left behind, without the reverse map that a real join writes.
+        internal static void InjectMemberRowForTest(string guild, string user, string rank)
+        {
+            lock (_lock)
+                if (_guilds.TryGetValue(guild ?? "", out GuildSnapshot g)) g.Members.Add(NewMember(user, rank));
+        }
+
+        internal static bool ListsMemberForTest(string guild, string user)
+        {
+            lock (_lock)
+                return _guilds.TryGetValue(guild ?? "", out GuildSnapshot g)
+                    && g.Members.Exists(m => m != null && string.Equals(m.Username, user, StringComparison.OrdinalIgnoreCase));
         }
 
         // Priced under the lock and charged outside it, so a lost race refunds rather than burning silver.
@@ -1405,9 +1465,58 @@ namespace KMHServerAddon.Features.Guilds
                 return false;
             }
             // Netted back down (floored at 0), or contribute-and-withdraw cycling would inflate the donation stat.
-            PlayerStats.PlayerStatsStore.AddSilverDonated(actor, -amount);
+            NetDonatedStat(guildName, actor, amount);
+            NoteWithdrawal(guildName, actor, amount);
             RaiseChanged(guildName, "treasury", actor);
             return true;
+        }
+
+        // What a member takes out nets their tally and ledger down, so neither a vault share nor a freeze clawback
+        // credits them with silver they already took back from the other members.
+        private static void NoteWithdrawal(string guildName, string actor, long value)
+        {
+            if (string.IsNullOrEmpty(guildName) || string.IsNullOrEmpty(actor) || value <= 0) return;
+            AdjustTally(guildName, actor, -value);
+            Contributions.KmhGuildContributionLedger.RecordReturn(guildName, actor, value, "", "withdrawn by the member");
+        }
+
+        // A refunded escrow never left the guild after all, so the withdrawal noted for it is taken back.
+        private static void NoteReturned(string guildName, string actor, long value)
+        {
+            if (string.IsNullOrEmpty(guildName) || string.IsNullOrEmpty(actor) || value <= 0) return;
+            AdjustTally(guildName, actor, value);
+            Contributions.KmhGuildContributionLedger.RecordRecredit(guildName, actor, value, "", "escrow refunded to the vault");
+        }
+
+        // Saved at once: the silver move is already durable, and a crash must not hand back a share already taken.
+        private static void AdjustTally(string guildName, string actor, long delta)
+        {
+            bool changed = false;
+            lock (_lock)
+                if (_guilds.TryGetValue(guildName, out GuildSnapshot g)
+                    && g.Members.Find(x => string.Equals(x.Username, actor, StringComparison.OrdinalIgnoreCase)) is GuildMemberDto m)
+                {
+                    long next = Math.Max(0, m.SilverContributed + delta);
+                    changed = next != m.SilverContributed;
+                    m.SilverContributed = next;
+                }
+            if (changed) SaveToDisk();
+        }
+
+        // What the withdrawer's own name cannot cover comes off the other names of the same Global account that donated
+        // here, so one person cannot donate under one name and take it back under another.
+        private static void NetDonatedStat(string guildName, string actor, long amount)
+        {
+            long rest = PlayerStats.PlayerStatsStore.NetSilverDonated(actor, amount);
+            if (rest <= 0) return;
+            string id = Global.KmhKnownIdentities.IdFor(actor);
+            if (id.Length == 0) return;
+            foreach (string twin in Contributions.KmhGuildContributionLedger.PlayersIn(guildName))
+            {
+                if (rest <= 0) break;
+                if (string.Equals(twin, actor, StringComparison.OrdinalIgnoreCase) || !string.Equals(Global.KmhKnownIdentities.IdFor(twin), id, StringComparison.Ordinal)) continue;
+                rest = PlayerStats.PlayerStatsStore.NetSilverDonated(twin, rest);
+            }
         }
 
         internal enum ItemWithdrawOutcome { Delivered, Refused, Unrecorded, Compensated }
@@ -1541,6 +1650,7 @@ namespace KMHServerAddon.Features.Guilds
                 return ItemWithdrawOutcome.Compensated;
             }
             Diagnostics.ServerLog.Info($"Guild: {actor} withdrew {what} from '{guildName}' - delivery {delivery.Id} owed.");
+            NoteWithdrawal(guildName, actor, value);
             RaiseChanged(guildName, "treasury", actor);
             return ItemWithdrawOutcome.Delivered;
         }
@@ -1623,6 +1733,7 @@ namespace KMHServerAddon.Features.Guilds
                 errorReason = "The server couldn't record that - the vault was untouched. Try again shortly.";
                 return false;
             }
+            NoteWithdrawal(guildName, actor, amount);
             RaiseChanged(guildName, "treasury", actor);
             return true;
         }
@@ -1636,6 +1747,7 @@ namespace KMHServerAddon.Features.Guilds
                                                                      note: $"connected treasury refund for {actor}");
             // The escrow counted against the cap of the day it was taken; returning it gives that day's back, once.
             if (ok && !replay) ReleaseWithdrawTally(guildName, actor, amount, new DateTime(escrowedUtcTicks, DateTimeKind.Utc).Date.Ticks);
+            if (ok && !replay) NoteReturned(guildName, actor, amount);
             if (ok) RaiseChanged(guildName, "treasury", actor);
             return ok;
         }

@@ -4,16 +4,24 @@
 param(
     [string]$ReleaseDir = (Join-Path $PSScriptRoot "Releases"),
     [string]$Version,
-    [string]$BaseUrl = "https://github.com/KNAPPE0/KMH-Server-Addon/releases/download"
+    [string]$BaseUrl = "https://github.com/KNAPPE0/KMH-Server-Addon/releases/download",
+    [string]$Tag
 )
 
 $ErrorActionPreference = "Stop"
 
+$csproj = Join-Path $PSScriptRoot "Source\KMHServerAddon.csproj"
 if (-not $Version) {
-    $m = Select-String -Path (Join-Path $PSScriptRoot "Source\KMHServerAddon.csproj") -Pattern "<Version>([^<]+)</Version>" -List
+    $m = Select-String -Path $csproj -Pattern "<Version>([^<]+)</Version>" -List
     if (-not $m) { throw "No <Version> in KMHServerAddon.csproj; pass -Version." }
     $Version = $m.Matches[0].Groups[1].Value
 }
+if (-not $Tag) {
+    $t = Select-String -Path $csproj -Pattern "<ReleaseTag>([^<]+)</ReleaseTag>" -List
+    $Tag = if ($t) { $t.Matches[0].Groups[1].Value } else { "v$Version" }
+}
+# Only this version's own release: a later build of it lives under v<version>-rel<n>, and the scripts must fetch from there.
+if ($Tag -cnotmatch "^v$([regex]::Escape($Version))(-rel[0-9]+)?$") { throw "Release tag '$Tag' is not v$Version or v$Version-rel<n>." }
 if ($BaseUrl -notmatch '^https://') { throw "The download address must be https: $BaseUrl" }
 
 function Get-ZipSha256([string]$Rid) {
@@ -24,7 +32,7 @@ function Get-ZipSha256([string]$Rid) {
 
 function Write-Bootstrap([string]$Name, [string]$Sha, [string]$Token, [string]$NewLine) {
     $text = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "Templates\setup\$Name")) -replace "`r`n", "`n"
-    $text = $text.Replace("__VERSION__", $Version).Replace("__BASE_URL__", $BaseUrl.TrimEnd('/')).Replace($Token, $Sha)
+    $text = $text.Replace("__VERSION__", $Version).Replace("__BASE_URL__", $BaseUrl.TrimEnd('/')).Replace("__TAG__", $Tag).Replace($Token, $Sha)
     if ($text -match '__[A-Z0-9_]+__') { throw "$Name still has a placeholder ($($Matches[0]))." }
     $out = Join-Path $ReleaseDir $Name
     [System.IO.File]::WriteAllText($out, $text.Replace("`n", $NewLine), (New-Object System.Text.UTF8Encoding $false))
@@ -33,7 +41,7 @@ function Write-Bootstrap([string]$Name, [string]$Sha, [string]$Token, [string]$N
 
 $winSha = Write-Bootstrap "colony-nexus-setup.ps1" (Get-ZipSha256 "win-x64") "__SHA256_WIN__" "`r`n"
 $linuxSha = Write-Bootstrap "colony-nexus-setup.sh" (Get-ZipSha256 "linux-x64") "__SHA256_LINUX__" "`n"
-$base = "$($BaseUrl.TrimEnd('/'))/v$Version"
+$base = "$($BaseUrl.TrimEnd('/'))/$Tag"
 
 Write-Host "[setup] colony-nexus-setup.ps1  $winSha"
 Write-Host "[setup] colony-nexus-setup.sh   $linuxSha"

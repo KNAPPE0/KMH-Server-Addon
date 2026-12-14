@@ -234,15 +234,24 @@ namespace KMHServerAddon.Features.Delivery
         // A client that never acknowledges keeps every withdrawal owed: each one is replayed on every join and
         // rewritten with the ledger, so a player's own withdrawals stop here until the earlier ones land.
         internal const int MaxOwedPerPlayer = 32;
+        // Site output stops at half, so the rest stays free for withdrawals.
+        internal const int MaxOwedForSiteOutput = MaxOwedPerPlayer / 2;
+
+        public static int OwedCountFor(string player)
+        {
+            if (string.IsNullOrEmpty(player)) return 0;
+            int owed = 0;
+            lock (_lock)
+                foreach (OutboundDelivery d in _all)
+                    if (!d.Acked && string.Equals(d.Player, player, StringComparison.OrdinalIgnoreCase)) owed++;
+            return owed;
+        }
 
         public static bool TooManyOwed(string player, out string reason)
         {
             reason = null;
             if (string.IsNullOrEmpty(player)) return false;
-            int owed = 0;
-            lock (_lock)
-                foreach (OutboundDelivery d in _all)
-                    if (!d.Acked && string.Equals(d.Player, player, StringComparison.OrdinalIgnoreCase)) owed++;
+            int owed = OwedCountFor(player);
             if (owed < MaxOwedPerPlayer) return false;
             reason = $"{owed} deliveries are still on their way to you - load your colony so they land, then withdraw again.";
             return true;

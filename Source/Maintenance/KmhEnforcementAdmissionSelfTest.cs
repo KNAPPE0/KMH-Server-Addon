@@ -189,7 +189,7 @@ namespace KMHServerAddon.Maintenance
                 finally { harmony.UnpatchAll(id); }
                 bool shape = dispatch != null && dispatch.GetParameters().Select(p => p.ParameterType)
                     .SequenceEqual(new[] { typeof(PacketHeader), typeof(byte[]), typeof(ServerClient) });
-                bool required = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Enforcement.EnforcementAdmission", "Install").Contains("InstallInboundGate");
+                bool required = KmhIlReader.InstallHooksNotRequired(typeof(EnforcementAdmission)).Count == 0;
                 string[] world = { "Settlement", "Save", "Transfer", "WorldObject", "Market", "Map", "Event", "Raid", "Aid", "Site", "Road", "River", "Mod" };
                 string[] login = { "Handshake", "KeepAlive", "Version", "Login", "ServerPassword", "ServerBrowserTelemetry" };
                 byte[] Chat(string user, string text, bool command = false)
@@ -253,7 +253,7 @@ namespace KMHServerAddon.Maintenance
                     Features.Enforcement.EnforcementConfig.Current.Enabled = hadEnforce;
                     Features.Simulation.SimulatedColonyGate.InstalledForTest(hadGate);
                 }
-                bool required = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Enforcement.EnforcementAdmission", "Install").Contains("InstallOldSessionHold");
+                bool required = KmhIlReader.InstallHooksNotRequired(typeof(EnforcementAdmission)).Count == 0;
                 Check("AccountsOtherGamesCloseOnlyWhenTheNewLoginIsLetThrough", hooked && required && heldKept && simClosed && refusedKept && admittedClosed);
             }
             foreach (bool enabled in new[] { false, true })

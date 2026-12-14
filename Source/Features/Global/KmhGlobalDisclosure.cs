@@ -40,7 +40,10 @@ namespace KMHServerAddon.Features.Global
 
         // Nothing leaves unless Connected Worlds is on or a private federation identity is allowed, and registration
         // finished; enforced in the client because a guard every caller must remember is one the next caller forgets.
-        public static bool MayPublish(string path, out string why)
+        public static bool MayPublish(string path, out string why) => MayPublish(path, null, out why);
+
+        // An empty standings set withdraws what Global shows and names nobody, so it alone leaves with the switch off.
+        public static bool MayPublish(string path, object body, out string why)
         {
             why = "";
             if (IsSetupPath(path)) return true;
@@ -59,9 +62,12 @@ namespace KMHServerAddon.Features.Global
             // A private identity sends only what Federation and join tickets need.
             if (backend && !BackendMayUse(path)) { why = "a private identity sends nothing for a listing"; return false; }
             // Standings name players, so they go only on the owner's own switch, whatever else is on.
-            if (IsLeaderboardsPath(path) && !cfg.PublishLeaderboards) { why = "Global.PublishLeaderboards is off"; return false; }
+            if (IsLeaderboardsPath(path) && !cfg.PublishLeaderboards && !IsWithdrawal(body)) { why = "Global.PublishLeaderboards is off"; return false; }
             return true;
         }
+
+        internal static bool IsWithdrawal(object body)
+            => body is LeaderboardPublishBody lb && lb.Boards != null && lb.Boards.Count == 0;
 
         internal static bool IsLeaderboardsPath(string path)
             => path != null && path.StartsWith("/api/v1/servers/", StringComparison.Ordinal) && path.EndsWith("/leaderboards", StringComparison.Ordinal);

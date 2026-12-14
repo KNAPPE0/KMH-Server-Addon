@@ -70,8 +70,12 @@ the first start and check the result. Later they update, repair, back up, restor
 server can run as a service that starts with Windows and saves on shutdown. The setup program is not code-signed, so
 SmartScreen may ask you to confirm; compare its SHA-256 with the release's `SHA256SUMS` first.
 
-**RimWorld Together:** 26.11.21.1 (tested with v1.4.0.1, what the official servers run), 26.11.2.1 or 26.10.20.1 for
-RimWorld 1.7, and 26.10.15.1 for RimWorld 1.6. Players need the same release as the server.
+**RimWorld Together:** for RimWorld 1.7, 26.11.21.1 (tested with v1.4.0.1 rel-308 in real games and the in-process
+checks; what the official servers run) and 26.11.2.1 (in-process checks), with 26.10.20.1 supported but not tested for
+this build; for RimWorld 1.6, 26.10.15.1 (tested). Players need the same release as the server.
+
+**Protocol v4:** Colony Nexus v1.4.0.1 (exact build rel-308) admits only rel-308 clients and newer. Update the server
+add-on and tell your players to update the Colony Nexus mod; saves and `KMH-Data` stay compatible both ways.
 
 **Players connect** on the game port (TCP 25555 by default) and Colony Nexus's own port (TCP 5099). For players on the
 internet, forward both on your router. Managed hosting panels are covered in *Managed / panel hosts* in
@@ -138,8 +142,9 @@ The full guide is in the [client mod's README](https://github.com/KNAPPE0/KMH-Pa
   refused until it is sorted out.
 - **Extensions:** add community DLLs to `kmh-extensions/` through the SDK ([EXTENSIONS.md](EXTENSIONS.md)).
 
-**In-game video** stays off until you add `yt-dlp` and `ffmpeg`, which belong to others and are fetched rather than
-shipped: run `Tools/get-media-tools.ps1` (or `.sh`), also published as `KMH-MediaTools-v1.4.0.1.zip`.
+**In-game video** (links, and videos posted in any chat, converted into a format every game plays) needs `yt-dlp`,
+`ffmpeg` and `ffprobe`, which belong to others and are fetched rather than shipped. Setup fetches them unless you say no;
+otherwise run `Tools/get-media-tools.ps1` (or `.sh`), also published as `KMH-MediaTools-v1.4.0.1.zip`.
 
 ## Documentation and support
 

@@ -142,14 +142,27 @@ namespace KMHServerAddon.Maintenance
             }
         }
 
+        // Until this upload lands the session's latest save is not on disk, so an older one cannot back a confirmation.
+        [HarmonyPrefix]
+        private static void Prefix(ServerClient client)
+        {
+            KmhPlayerSaves.TakeWrittenClocks(out _, out _);
+#if RWT_RT
+            Features.Transfers.KmhRwtTransfers.UploadStarted(client);
+#endif
+        }
+
         [HarmonyPostfix]
         private static void Postfix(ServerClient client)
         {
             string user = client?.GetData<UserFile>()?.Username;
             KmhPlayerSaves.NoteUpload(user);
-            if (KmhPlayerSaves.TakeWrittenClocks(out var replaced, out var written))
-                Features.PlayerStats.KmhGameplayEvidence.NoteSave(client, replaced, written, DateTime.UtcNow.Ticks);
+            bool landed = KmhPlayerSaves.TakeWrittenClocks(out var replaced, out var written);
+            if (landed) Features.PlayerStats.KmhGameplayEvidence.NoteSave(client, replaced, written, DateTime.UtcNow.Ticks);
 #if RWT_RT
+            // Only a save on disk backs a confirmation; without the swapped write there is no telling, so any counts.
+            if (landed || Replaced == 0) Features.Transfers.KmhRwtTransfers.OnSaved(user, client);
+            Features.Transfers.KmhRwtTransfers.ServerCopyLoaded(user, client);
             SubProtocol.Patches.Patch_PM_Transfers_Journal.OnSenderSaved(client);
             SubProtocol.Patches.KmhRwtMarket.OnSaved(client);
 #endif

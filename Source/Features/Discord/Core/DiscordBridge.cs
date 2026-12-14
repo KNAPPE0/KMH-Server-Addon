@@ -180,18 +180,31 @@ namespace KMHServerAddon.Features.Discord
                 _client.SlashCommandExecuted += DiscordDirectSlash.HandleAsync;
                 _client.Disconnected       += DiscordHealth.OnDisconnected;
 
-                // Fire-and-forget, so a Discord outage never stops the server from starting.
+                // Fire-and-forget, so a Discord outage never stops the server from starting; one at start is retried,
+                // a refused token is not. A reload replaces the client, which ends this loop.
+                DiscordSocketClient client = _client;
+                DiscordConfig cfg = _config;
                 Task.Run(async () =>
                 {
-                    try
+                    ServerLog.Info($"Discord: token source: {DiscordTokenSource.Describe(cfg.Bot?.Token)}");
+                    for (int attempt = 1; ReferenceEquals(client, _client); attempt++)
                     {
-                        ServerLog.Info($"Discord: token source: {DiscordTokenSource.Describe(_config.Bot?.Token)}");
-                        await _client.LoginAsync(TokenType.Bot, _config.BotToken).ConfigureAwait(false);
-                        await _client.StartAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception ex)
-                    {
-                        ServerLog.Error("Discord: bot start failed", ex);
+                        try
+                        {
+                            await client.LoginAsync(TokenType.Bot, cfg.BotToken).ConfigureAwait(false);
+                            await client.StartAsync().ConfigureAwait(false);
+                            if (attempt > 1) ServerLog.Info($"Discord: bot started on attempt {attempt}.");
+                            return;
+                        }
+                        catch (Exception ex)
+                        {
+                            if (!ReferenceEquals(client, _client)) return;   // reloaded meanwhile; the new client starts itself
+                            if (!RetriesStart(ex)) { ServerLog.Error("Discord: bot start failed", ex); return; }
+                            TimeSpan wait = StartRetryDelay(attempt);
+                            if (attempt == 1 || attempt % 10 == 0)
+                                ServerLog.Warn($"Discord: bot start failed ({ex.GetType().Name}: {ex.Message}) - retrying in {wait.TotalSeconds:0} s.");
+                            await Task.Delay(wait).ConfigureAwait(false);
+                        }
                     }
                 });
             }
@@ -200,6 +213,18 @@ namespace KMHServerAddon.Features.Discord
                 ServerLog.Error("Discord: bridge bootstrap threw", ex);
             }
         }
+
+        // A refused or malformed token fails the same way every time; anything else may be an outage that ends.
+        internal static bool RetriesStart(Exception ex)
+        {
+            if (ex is ArgumentException || ex is ObjectDisposedException) return false;
+            if (ex is global::Discord.Net.HttpException h
+                && (h.HttpCode == System.Net.HttpStatusCode.Unauthorized || h.HttpCode == System.Net.HttpStatusCode.Forbidden)) return false;
+            return true;
+        }
+
+        internal static TimeSpan StartRetryDelay(int attempt)
+            => TimeSpan.FromSeconds(Math.Min(300, 15 * Math.Pow(2, Math.Max(0, Math.Min(attempt - 1, 10)))));
 
         private static Task OnDiscordLog(LogMessage msg)
         {
@@ -338,6 +363,10 @@ namespace KMHServerAddon.Features.Discord
         }
 
         // What world chat will not carry stays with KMH chat, or on a shared channel it reaches nobody.
+        // Global brings the official channel to every player through Global Chat; relayed into a world as well, a line
+        // would arrive twice, and Global Chat's own posts would come back as server chat.
+        internal static bool RelaysInbound(ulong chId) => !KmhOfficialRelay.Is(chId);
+
         internal static bool WorldCarries(DiscordConfig cfg, ulong chId, bool hasText, bool fromBot, bool relayUp)
             => hasText && cfg.WorldChatChannelId != 0 && chId == cfg.WorldChatChannelId && cfg.WorldChatFromDiscordOn
             && relayUp && (!fromBot || cfg.WorldChatRelayBotsOn);
@@ -987,7 +1016,8 @@ namespace KMHServerAddon.Features.Discord
 
                 // The RWT bridge relays a line of text and has nowhere to put a picture.
                 bool rwtTookIt = false;
-                if (hasText && _config.ChatBridgeChannelId != 0 && chId == _config.ChatBridgeChannelId)
+                bool inbound = RelaysInbound(chId);
+                if (inbound && hasText && _config.ChatBridgeChannelId != 0 && chId == _config.ChatBridgeChannelId)
                 {
                     DiscordChatBridge.RelayDiscordToInGame(message.Author.Display, text);
                     rwtTookIt = true;
@@ -998,7 +1028,7 @@ namespace KMHServerAddon.Features.Discord
                 bool worldOwnsChannel = WorldCarries(_config, chId, hasText, fromBot, KmhWorldChatDiscordBridge.InboundEnabled);
 
                 // A line the RWT bridge carried already reached every client; a picture it cannot carry is still ingested.
-                if (relayable && !worldOwnsChannel && !rwtTookIt
+                if (inbound && relayable && !worldOwnsChannel && !rwtTookIt
                     && _config.KmhChatChannelId != 0 && chId == _config.KmhChatChannelId)
                 {
                     if (fromBot && !_config.KmhChatRelayBotsOn)

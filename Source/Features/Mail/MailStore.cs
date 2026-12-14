@@ -722,6 +722,7 @@ namespace KMHServerAddon.Features.Mail
                     if (p == null) continue;
                     Items.KmhThingPayload shown = Items.KmhItemService.CloneWithoutBlob(p);
                     shown.DisplayLabel = Items.KmhItemSafety.LabelForNote(p.DisplayLabel);
+                    shown.Facts = Items.KmhItemFacts.Of(new[] { p });
                     c.AttachedPayloads.Add(shown);
                 }
             }

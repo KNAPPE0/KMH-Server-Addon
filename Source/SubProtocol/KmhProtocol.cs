@@ -4,7 +4,8 @@
     internal static class KmhProtocol
     {
         // A mismatch gates KMH off entirely, so a client can never half-use economy semantics it does not implement.
-        public const int CurrentVersion = 3;
+        // v4 (rel-308): mandatory sign-in and the new admission; v3 peers (v1.4.0, rel-307) are refused with update text.
+        public const int CurrentVersion = 4;
 
         // Detects a version gap to nudge the player; unlike CurrentVersion it never gates the connection.
         public const string BuildVersion = KmhVersion.Build;
@@ -33,8 +34,12 @@
 
             // Carries no amounts: the client's save-state proof of a delivery discharges value, never creates it.
             public const string DeliveryAck  = "kmh.delivery.ack";            // client -> server
+            // Payload { i, h, o }: what the game did with delivery i, behind a save that holds it; o "traded" names a trade answer by h.
             public const string RwtTransferAck   = "kmh.rwt.transfer.ack";    // client -> server
+            // Payload { }: the game loaded, so announce what is owed; { i }: the game lacks delivery i, so send it.
             public const string RwtTransferReady = "kmh.rwt.transfer.ready";  // client -> server
+            // Payload { i, h }: delivery i is owed; the game answers ack (it has it) or ready { i }. { i, n: true }: i is not coming.
+            public const string RwtTransferAnnounce = "kmh.rwt.transfer.announce"; // server -> client
             public const string RwtMarketPlacing = "kmh.rwt.market.placing";  // client -> server, always on the RWT connection
 
             public const string NotifyQueued = "kmh.notify.queued";           // server -> client
@@ -175,6 +180,10 @@
             public const string RoadworksStart         = "kmh.roadworks.start";         // client -> server (route + tier, charges silver)
             public const string RoadworksCancel        = "kmh.roadworks.cancel";        // client -> server (refunds unbuilt segments)
 
+            public const string QuestSiteRequest       = "kmh.questsite.request";       // client -> server
+            public const string QuestSiteSnapshot      = "kmh.questsite.snapshot";      // server -> client (owner + layer + tile, nothing more)
+            public const string QuestSiteSync          = "kmh.questsite.sync";          // client -> server (the owner's whole list)
+
             public const string ItemLabels              = "kmh.item_labels";              // client -> server
             public const string SiteMetaPush            = "kmh.site_meta";                // client -> server
             // A separate envelope from the labels push, which is already near the frame cap.
@@ -273,6 +282,9 @@
             public const string ChatRoster       = "kmh.chat.roster";          // server -> client (online, offline)
             public const string VideoResolve       = "kmh.chat.video.resolve";        // client -> server (watch_url, height)
             public const string VideoResolved      = "kmh.chat.video.resolved";       // server -> client (watch_url, port, video, audio, reason)
+            public const string VideoPrepare       = "kmh.chat.video.prepare";        // client -> server (link, ref, profile, height)
+            public const string VideoPrepared      = "kmh.chat.video.prepared";       // server -> client (link, port, video, thumb, ext, seconds, width, height, audio, title, reason)
+            public const string VideoProgress      = "kmh.chat.video.progress";       // server -> client (link, stage, percent)
         }
     }
 }

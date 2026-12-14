@@ -7,7 +7,7 @@ set -euo pipefail
 
 VERSION='__VERSION__'
 PACKAGE_NAME="KMH-ColonyNexus-ServerAddon-v${VERSION}-linux-x64-selfcontained.zip"
-PACKAGE_URL="__BASE_URL__/v${VERSION}/${PACKAGE_NAME}"
+PACKAGE_URL="__BASE_URL__/__TAG__/${PACKAGE_NAME}"
 PACKAGE_SHA256='__SHA256_LINUX__'
 
 target="${HOME}/colony-nexus-server"

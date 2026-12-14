@@ -33,7 +33,7 @@
     "discord_announcements_channel": "",
     "discord_admin_channel": ""
   },
-  "media": { "install": false },
+  "media": { "install": true, "refresh_ytdlp": true },
   "update": { "package": null, "confirm": true, "downgrade": false },
   "restore": { "backup": null, "confirm": false },
   "rollback": { "confirm": false, "data": false, "unsettled": false },

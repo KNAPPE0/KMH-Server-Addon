@@ -173,12 +173,15 @@ namespace KMHServerAddon.Maintenance
                 (Patch_PM_Settlements_OwnReAdd.Target() != null, Patch_PM_Settlements_OwnReAdd.Target()?.Name ?? "MISSING - the guard would be skipped"));
 
             // Unpatched, RWT calls the add illegal and drops the player; a connection with no listener throws there instead.
-            Check("Connections: adding a settlement on a tile the server has, the player's own or another's, keeps the player and changes nothing; a free tile still goes to RimWorld Together", () =>
+            Check("Connections: adding a settlement on a tile the server has, the player's own or another's, or on another player's quest site, keeps the player and changes nothing; a free tile and the player's own quest site still go to RimWorld Together", () =>
             {
                 var h = new HarmonyLib.Harmony("kmh.selftest.own-settlement");
                 var client = new ServerClient(null, null, createListener: false);
                 client.GetData<UserFile>(new UserFile { Username = "selftest_settle" });
                 const int own = 987654331, other = 987654332, free = 987654333;
+                // Quest sites only on real world tiles: the store refuses anything past MaxTileId, which left nothing reserved.
+                const int quest = Features.World.QuestSiteStore.MaxTileId - 4331, ownQuest = Features.World.QuestSiteStore.MaxTileId - 4332;
+                const string questOwner = "selftest_settle_quest";
                 string ownFile = Path.Combine(Master.SettlementsPath, own + ".json"), otherFile = Path.Combine(Master.SettlementsPath, other + ".json");
                 object Packet(int tile)
                 {
@@ -198,15 +201,25 @@ namespace KMHServerAddon.Maintenance
                     File.WriteAllText(otherFile, "{\"Tile\":" + other + ",\"IconID\":0,\"IconColor\":0,\"Username\":\"selftest_settle_other\"}");
                     Patch_PM_Settlements_OwnReAdd.Target().Invoke(null, new object[] { client, Packet(own) });
                     Patch_PM_Settlements_OwnReAdd.Target().Invoke(null, new object[] { client, Packet(other) });
-                    List<JoinDiagnostics.Event> seen = JoinDiagnostics.Snapshot(2);
+                    bool reserved = Features.World.QuestSiteStore.Replace(questOwner, new[] { quest }, null, null, DateTime.UtcNow).Kept == 1
+                                  & Features.World.QuestSiteStore.Replace("selftest_settle", new[] { ownQuest }, null, null, DateTime.UtcNow).Kept == 1;
+                    bool questToRwt = Patch_PM_Settlements_OwnReAdd.PrefixForTest(client, Packet(quest));
+                    List<JoinDiagnostics.Event> seen = JoinDiagnostics.Snapshot(3);
                     bool otherKept = File.ReadAllText(otherFile).Contains("\"selftest_settle_other\"");
                     bool freeToRwt = Patch_PM_Settlements_OwnReAdd.PrefixForTest(client, Packet(free));
-                    bool ok = atBoot && seen.Count == 2 && seen[0].What == "kept connected: re-added its own settlement" && seen[0].Detail == "tile " + own
-                           && seen[1].What == "kept connected: did not add a settlement on another player's tile" && seen[1].Detail == "tile " + other && otherKept && freeToRwt;
-                    return (ok, $"applied at boot={atBoot}; {string.Join(" | ", seen.Select(e => e.What + " (" + e.Detail + ")"))}; other's owner kept={otherKept}; a free tile goes to RWT={freeToRwt}");
+                    bool ownQuestToRwt = Patch_PM_Settlements_OwnReAdd.PrefixForTest(client, Packet(ownQuest));
+                    bool ok = atBoot && seen.Count == 3 && seen[0].What == "kept connected: re-added its own settlement" && seen[0].Detail == "tile " + own
+                           && seen[1].What == "kept connected: did not add a settlement on another player's tile" && seen[1].Detail == "tile " + other && otherKept && freeToRwt
+                           && !questToRwt && seen[2].What == "kept connected: did not add a settlement on another player's quest site" && seen[2].Detail == "tile " + quest && ownQuestToRwt && reserved;
+                    return (ok, $"applied at boot={atBoot}; {string.Join(" | ", seen.Select(e => e.What + " (" + e.Detail + ")"))}; other's owner kept={otherKept}; a free tile goes to RWT={freeToRwt}; another's quest site refused={!questToRwt}; own quest site goes to RWT={ownQuestToRwt}; both quest sites reserved={reserved}");
                 }
                 catch (TargetInvocationException e) { return (false, $"RWT threw {e.InnerException?.GetType().Name}: {e.InnerException?.Message}"); }
-                finally { try { File.Delete(ownFile); File.Delete(otherFile); } catch { } h.UnpatchAll(h.Id); }
+                finally
+                {
+                    try { File.Delete(ownFile); File.Delete(otherFile); } catch { }
+                    Features.World.QuestSiteStore.ClearForTest(questOwner); Features.World.QuestSiteStore.ClearForTest("selftest_settle");
+                    h.UnpatchAll(h.Id);
+                }
             });
 
             Check("Connections: RimWorld Together's map upload exists in this generation", () =>
@@ -746,8 +759,23 @@ namespace KMHServerAddon.Maintenance
                         bool arrived = written != null && File.Exists(written) && File.ReadAllBytes(written).SequenceEqual(new byte[] { 7, 7, 7 });
                         bool noTemp = !Directory.GetFiles(dir).Any(f => f.EndsWith(".kmh-upload", StringComparison.Ordinal));
                         bool noted = KmhPlayerSaves.UploadedSince("selftest_upload", asked);
-                        live = atBoot && swapped && arrived && noTemp && noted;
-                        detail = $"; applied at boot={atBoot}, RWT's write swapped={swapped}, upload landed={arrived} as {Path.GetFileName(written ?? "?")}, no temp left={noTemp}, upload noted for the stop={noted}";
+                        // Only an upload that reached the disk backs a transfer confirmation.
+                        var unwritten = new ServerClient(null, null, createListener: false);
+                        unwritten.GetData<UserFile>(new UserFile { Username = "selftest_upload" });
+                        typeof(Patch_PM_Saves_ReceiveSave).GetMethod("Postfix", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { unwritten });
+                        bool backs = Features.Transfers.KmhRwtTransfers.SavedAt(c) > 0 && Features.Transfers.KmhRwtTransfers.SavedAt(unwritten) == 0;
+                        // A newer upload that fails leaves none backing it, though an older one landed; the same bytes again, as a paused game saves, land and back.
+                        Master.SavesPath = Path.Combine(dir, "missing");
+                        bool threw = false;
+                        try { receive.Invoke(null, new object[] { c, pkt }); }
+                        catch (TargetInvocationException) { threw = true; }
+                        bool failedBacksNone = threw && Features.Transfers.KmhRwtTransfers.SavedAt(c) == 0;
+                        Master.SavesPath = dir;
+                        receive.Invoke(null, new object[] { c, pkt });
+                        bool sameAgain = Features.Transfers.KmhRwtTransfers.SavedAt(c) > 0 && File.ReadAllBytes(written).SequenceEqual(new byte[] { 7, 7, 7 });
+                        live = atBoot && swapped && arrived && noTemp && noted && backs && failedBacksNone && sameAgain;
+                        detail = $"; applied at boot={atBoot}, RWT's write swapped={swapped}, upload landed={arrived} as {Path.GetFileName(written ?? "?")}, no temp left={noTemp}, upload noted for the stop={noted}, "
+                               + $"only a landed upload backs a transfer confirmation={backs}, a failed newer upload unbacks the older one={failedBacksNone}, the same save again backs={sameAgain}";
                     }
                     catch (TargetInvocationException e) { return (false, $"RWT threw {e.InnerException?.GetType().Name}: {e.InnerException?.Message} at {string.Join(" < ", (e.InnerException?.StackTrace ?? "").Split((char)10).Take(3).Select(l => l.Trim()))}"); }
                     finally { Master.SavesPath = s0; h.UnpatchAll(h.Id); }
@@ -959,7 +987,7 @@ namespace KMHServerAddon.Maintenance
                 return (ok, $"two things one pawn {a}, empty {empty}, a thing moved to pawns {moved}");
             });
 
-            Check("Transfers: a relayed gift stays owed until it is placed or returned, a closed record no longer matches, and old closed records go after a week", () =>
+            Check("Transfers: a relayed gift stays owed until it is placed or returned, a closed record no longer matches, old closed records go after a week, open ones without their things after a month, and a record holding things stays, even over the size limit", () =>
             {
                 var T = typeof(Features.Transfers.KmhRwtTransfers);
                 long now = DateTime.UtcNow.Ticks;
@@ -967,15 +995,39 @@ namespace KMHServerAddon.Maintenance
                 Features.Transfers.KmhRwtTransfers.NowForTest = () => now;
                 try
                 {
-                    var gift = Features.Transfers.KmhRwtTransfers.Open("gift", "selftest_a", "selftest_b", "h1", 2, 0, new byte[] { 1, 2, 3 }, Features.Transfers.KmhRwtTransfers.Relayed);
+                    Features.Transfers.KmhRwtTransfers.Open("gift", "selftest_a", "selftest_c", "h0", 1, 0, new byte[] { 4 }, Features.Transfers.KmhRwtTransfers.Undelivered);
+                    Features.Transfers.KmhRwtTransfers.Open("gift", "selftest_a", "selftest_c", "h4", 1, 0, new byte[] { 5 }, Features.Transfers.KmhRwtTransfers.Relayed);
+                    Features.Transfers.KmhRwtTransfers.Move(x => x.Hash == "h4", Features.Transfers.KmhRwtTransfers.Undelivered, false);
+                    Features.Transfers.KmhRwtTransfers.Open("gift", "selftest_a", "selftest_c", "h5", 1, 0, new byte[] { 6 }, Features.Transfers.KmhRwtTransfers.Undelivered);
+                    Features.Transfers.KmhRwtTransfers.Move(x => x.Hash == "h5", Features.Transfers.KmhRwtTransfers.Undelivered, false, x => x.Offered = null);
+                    var gift =Features.Transfers.KmhRwtTransfers.Open("gift", "selftest_a", "selftest_b", "h1", 2, 0, new byte[] { 1, 2, 3 }, Features.Transfers.KmhRwtTransfers.Relayed);
                     bool owed = Features.Transfers.KmhRwtTransfers.IsOwedGift(gift) && Features.Transfers.KmhRwtTransfers.Take(x => x.To == "selftest_b").Count == 1;
                     var placed = Features.Transfers.KmhRwtTransfers.Move(x => x.Hash == "h1", Features.Transfers.KmhRwtTransfers.Placed, true);
                     bool closed = placed != null && placed.Payload == null && Features.Transfers.KmhRwtTransfers.Take(x => x.Hash == "h1").Count == 0
                                   && Features.Transfers.KmhRwtTransfers.Move(x => x.Hash == "h1", Features.Transfers.KmhRwtTransfers.Returned, true) == null;
                     now += TimeSpan.FromDays(8).Ticks;
                     Features.Transfers.KmhRwtTransfers.Open("trade", "selftest_a", "selftest_b", "h2", 1, 0, null, Features.Transfers.KmhRwtTransfers.Asked);
+                    Features.Transfers.KmhRwtTransfers.Open("trade", "selftest_a", "selftest_b", "h6", 1, 0, new byte[] { 7, 8 }, Features.Transfers.KmhRwtTransfers.Asked);
                     bool pruned = Features.Transfers.KmhRwtTransfers.Count(x => x.Hash == "h1") == 0 && Features.Transfers.KmhRwtTransfers.Count(x => x.Hash == "h2") == 1;
-                    return (owed && closed && pruned, $"owed while relayed {owed}, closed once placed {closed}, week-old closed record pruned {pruned}");
+                    now += TimeSpan.FromDays(31).Ticks;
+                    // Over the limit nothing holding things is dropped to make room: new ones are refused instead.
+                    Features.Transfers.KmhRwtTransfers.CapForTest = 4;
+                    Features.Transfers.KmhRwtTransfers.Open("trade", "selftest_a", "selftest_b", "h3", 1, 0, null, Features.Transfers.KmhRwtTransfers.Asked);
+                    bool owedKept = Features.Transfers.KmhRwtTransfers.Count(x => x.Hash == "h0" && x.Payload != null) == 1 && Features.Transfers.KmhRwtTransfers.Count(x => x.Hash == "h2") == 0
+                                    && Features.Transfers.KmhRwtTransfers.Count(x => x.Hash == "h6" && x.Payload != null) == 1
+                                    && Features.Transfers.KmhRwtTransfers.Count(x => (x.Hash == "h4" || x.Hash == "h5") && x.Payload != null) == 2
+                                    && !Features.Transfers.KmhRwtTransfers.HasRoomFor("selftest_d", 1);
+                    Features.Transfers.KmhRwtTransfers.CapForTest = 0;
+                    // Never sent to a receiver who stayed away a month: back to its sender. Once sent, or of unknown history, it may be in their save, so it waits.
+                    bool sentBack = Features.Transfers.KmhRwtTransfers.Count(x => x.Hash == "h0" && x.To == "selftest_a" && x.ToSender && x.State == Features.Transfers.KmhRwtTransfers.Undelivered) == 1
+                                    && Features.Transfers.KmhRwtTransfers.Count(x => (x.Hash == "h4" || x.Hash == "h5") && x.To == "selftest_c" && !x.ToSender && x.Payload != null) == 2;
+                    // Room is counted as stored: all of it, and a quarter of it for one sender.
+                    Features.Transfers.KmhRwtTransfers.Open("gift", "selftest_e", "selftest_f", "h7", 1, 0, new byte[3000], Features.Transfers.KmhRwtTransfers.Relayed);
+                    Features.Transfers.KmhRwtTransfers.CapForTest = Features.Transfers.KmhRwtTransfers.StoredBytes() + 400;
+                    bool room = Features.Transfers.KmhRwtTransfers.HasRoomFor("selftest_d", 300) && !Features.Transfers.KmhRwtTransfers.HasRoomFor("selftest_d", 303)
+                                && !Features.Transfers.KmhRwtTransfers.HasRoomFor("selftest_e", 3);
+                    Features.Transfers.KmhRwtTransfers.CapForTest = 0;
+                    return (owed && closed && pruned && owedKept && sentBack && room, $"owed while relayed {owed}, closed once placed {closed}, week-old closed record pruned {pruned}, month-old empty trade pruned, records holding things kept over the limit and new ones refused {owedKept}, never-offered gift back to its sender, offered ones wait {sentBack}, room counted in total and per sender {room}");
                 }
                 finally { Features.Transfers.KmhRwtTransfers.NowForTest = null; Features.Transfers.KmhRwtTransfers.ResetForTest(); }
             });
@@ -1107,12 +1159,22 @@ namespace KMHServerAddon.Maintenance
                     return c;
                 }
                 string an = "selftest_hold_a_" + Guid.NewGuid().ToString("N").Substring(0, 6), bn = "selftest_hold_b_" + Guid.NewGuid().ToString("N").Substring(0, 6);
-                ServerClient a = Fake(an), a2 = Fake(an), b = Fake(bn);
+                ServerClient a = Fake(an), a2 = Fake(an), b = Fake(bn), a3 = Fake(an), a4 = Fake(an);
                 string saveAfter = Path.Combine(Path.GetTempPath(), "kmh-selftest-save-" + Guid.NewGuid().ToString("N") + ".json"), saveBefore = saveAfter + ".old";
                 Features.Transfers.KmhRwtTransfers.ResetForTest();
+                bool hooked0 = Patch_PM_Saves_ServerCopy.Hooked, trades0 = Features.FeaturesConfig.Current.RwtDirectTrades;
+                var kmh = new List<(string kind, object data)>();
+                object Field(object data, string name) => data?.GetType().GetProperty(name)?.GetValue(data);
+                bool Announced(string id) => kmh.Any(k => k.kind == SubProtocol.KmhProtocol.Kind.RwtTransferAnnounce && Field(k.data, "i") as string == id && Field(k.data, "n") == null);
+                bool NotComing(string id) => kmh.Any(k => k.kind == SubProtocol.KmhProtocol.Kind.RwtTransferAnnounce && Field(k.data, "i") as string == id && Field(k.data, "n") is true);
+                bool Noticed(string text) => kmh.Any(k => k.kind == SubProtocol.KmhProtocol.Kind.Notice && Field(k.data, "text") as string == text);
                 try
                 {
+                    SubProtocol.KmhRouter.OutboundForTest = (c, kind, data) => kmh.Add((kind, data));
                     typeof(Patch_PM_Transfers_Journal).GetMethod("Prepare", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, null);
+                    // The runner applies no patches: hook the save step as boot does, so a returned trade is tried against the real RWT method.
+                    ((IEnumerable<HarmonyLib.CodeInstruction>)typeof(Patch_PM_Saves_ServerCopy).GetMethod("Transpiler", BindingFlags.NonPublic | BindingFlags.Static)
+                        .Invoke(null, new object[] { HarmonyLib.PatchProcessor.GetOriginalInstructions(Patch_PM_Saves_ServerCopy.Target()) })).ToList();
                     SubProtocol.KmhHandshakeHandler.StoreClientCaps(a, new[] { SubProtocol.KmhClientCapabilities.RwtTransfers });
                     foreach (ServerClient c in new[] { a, b }) Network.ServerClients.TryAdd(c, -1);
                     Patch_PM_Transfers_Journal.SentForTest = (to, step) => sent.Add((to.GetData<UserFile>()?.Username, step));
@@ -1127,7 +1189,8 @@ namespace KMHServerAddon.Maintenance
                                     && sent.Count == 1 && sent[0] == (bn, Features.Transfers.KmhRwtTransfers.Request);
                     var r2 = Features.Transfers.KmhRwtTransfers.Open("gift", an, bn, "h2", 1, 0, payload, W, sa);
                     Patch_PM_Transfers_Journal.OnSessionEnd(a);
-                    bool dropped = Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.Id == r2.Id && x.State == Features.Transfers.KmhRwtTransfers.SenderUnsaved && x.Payload == null) && sent.Count == 1;
+                    bool dropped = Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.Id == r2.Id && x.State == Features.Transfers.KmhRwtTransfers.SenderUnsaved && x.Payload == null) && sent.Count == 1
+                                   && Features.Transfers.KmhRwtTransfers.TakeServerCopy(an) && !Features.Transfers.KmhRwtTransfers.ForcesServerCopy(an);
                     File.WriteAllText(saveAfter, "after"); File.WriteAllText(saveBefore, "before");
                     var r5 = Features.Transfers.KmhRwtTransfers.Open("gift", an, bn, "h5", 1, 0, payload, W, sa, saveAfter);
                     var r6 = Features.Transfers.KmhRwtTransfers.Open("gift", an, bn, "h6", 1, 0, payload, W, sa, saveBefore);
@@ -1139,16 +1202,54 @@ namespace KMHServerAddon.Maintenance
                     Network.ServerClients.TryRemove(b, out _);
                     var r3 = Features.Transfers.KmhRwtTransfers.Open("gift", an, bn, "h3", 1, 0, payload, W, sa);
                     Patch_PM_Transfers_Journal.OnSenderSaved(a);
-                    bool back = Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.Id == r3.Id && x.State == Features.Transfers.KmhRwtTransfers.Relayed && x.To == an && x.ToSender)
-                                && sent.Count == 3 && sent[2] == (an, Features.Transfers.KmhRwtTransfers.Request);
+                    // The sender's game is current, so the gift is announced to it by id first, not sent.
+                    bool back = Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.Id == r3.Id && x.State == Features.Transfers.KmhRwtTransfers.Undelivered && x.To == an && x.ToSender)
+                                && sent.Count == 2 && Announced(r3.Id);
                     var r4 = Features.Transfers.KmhRwtTransfers.Open("gift", an, bn, "h4", 1, 0, payload, W, 987654);
                     var r7 = Features.Transfers.KmhRwtTransfers.Open("gift", an, bn, "h7", 1, 0, payload, W, 987654, saveAfter);
+                    Features.Transfers.KmhRwtTransfers.TakeServerCopy(an);
                     var expired = Features.Transfers.KmhRwtTransfers.ExpireHeldForSave();
                     bool restart = expired == (1, 1) && Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.Id == r4.Id && x.State == Features.Transfers.KmhRwtTransfers.SenderUnsaved)
-                                   && Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.Id == r7.Id && x.State == Features.Transfers.KmhRwtTransfers.Undelivered && x.Payload != null);
+                                   && Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.Id == r7.Id && x.State == Features.Transfers.KmhRwtTransfers.Undelivered && x.Payload != null)
+                                   && Features.Transfers.KmhRwtTransfers.TakeServerCopy(an);
+
+                    // A login before the old session's end is noticed: that session's hold is decided by the copy about to be sent, which then loads.
+                    var r8 = Features.Transfers.KmhRwtTransfers.Open("gift", an, bn, "h8", 1, 0, payload, W, sa);
+                    var r9 = Features.Transfers.KmhRwtTransfers.Open("gift", an, bn, "h9", 1, 0, payload, W, Patch_ServerNetwork_SkipUnloggedPeers.SessionId(a2));
+                    bool forcedNow = Patch_PM_Saves_ServerCopy.ForceFor(false, a2), forcedAgain = Patch_PM_Saves_ServerCopy.ForceFor(false, a2);
+                    // Only a save from the session that was sent the copy ends it: another session's, or none at all (a failed,
+                    // refused or interrupted load), leaves the next login forced again.
+                    bool otherKept = !Features.Transfers.KmhRwtTransfers.ServerCopyLoaded(an, a) && Features.Transfers.KmhRwtTransfers.ForcesServerCopy(an);
+                    bool loaded = Features.Transfers.KmhRwtTransfers.ServerCopyLoaded(an, a2) && !Features.Transfers.KmhRwtTransfers.ForcesServerCopy(an)
+                                  && !Patch_PM_Saves_ServerCopy.ForceFor(false, a2);
+                    // A reason added after the copy went out outlives that session's save.
+                    Features.Transfers.KmhRwtTransfers.MarkServerCopy(an);
+                    Patch_PM_Saves_ServerCopy.ForceFor(false, a2);
+                    Features.Transfers.KmhRwtTransfers.MarkServerCopy(an);
+                    bool newer = !Features.Transfers.KmhRwtTransfers.ServerCopyLoaded(an, a2) && Features.Transfers.KmhRwtTransfers.TakeServerCopy(an);
+                    bool atLoad = forcedNow && forcedAgain && otherKept && loaded && newer && Patch_PM_Saves_ServerCopy.ForceFor(true, a2)
+                                  && Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.Id == r8.Id && x.State == Features.Transfers.KmhRwtTransfers.SenderUnsaved)
+                                  && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == r9.Id && x.State == W) == 1;
+
+                    // A stop ends every open trade: each side is owed back what it had out, and loads the server's copy next.
+                    Features.Transfers.KmhRwtTransfers.TakeServerCopy(an);
+                    Features.Transfers.KmhRwtTransfers.TakeServerCopy(bn);
+                    var t1 = Features.Transfers.KmhRwtTransfers.Open("trade", an, bn, "t1", 1, 0, payload, Features.Transfers.KmhRwtTransfers.Asked);
+                    var t2 = Features.Transfers.KmhRwtTransfers.Open("trade", bn, an, "t2", 1, 0, payload, Features.Transfers.KmhRwtTransfers.Asked);
+                    Features.Transfers.KmhRwtTransfers.Move(x => x.Id == t2.Id, Features.Transfers.KmhRwtTransfers.Countered, false,
+                                                            x => { x.Offer = x.Payload; x.CounterAt = DateTime.UtcNow.Ticks; x.CounterSave = saveAfter; });
+                    var t3 = Features.Transfers.KmhRwtTransfers.Open("trade", an, bn, "t3", 1, 0, payload, Features.Transfers.KmhRwtTransfers.Asked, 0, saveAfter);
+                    string giftHash = Patch_PM_Transfers_Journal.Hash(Patch_PM_Transfers_Journal.Decode(payload));
+                    int endedTrades = Features.Transfers.KmhRwtTransfers.EndTradesFromLastRun();
+                    var owedAtStart = Features.Transfers.KmhRwtTransfers.Snapshot().Where(x => x.Kind == "gift" && x.From == an && x.To == an && x.ToSender
+                                                                                               && x.State == Features.Transfers.KmhRwtTransfers.Undelivered && x.Hash == giftHash && x.Payload != null).ToList();
+                    bool tradesEnded = endedTrades == 3 && Features.Transfers.KmhRwtTransfers.Snapshot().Count(x => (x.Id == t1.Id || x.Id == t2.Id || x.Id == t3.Id)
+                                       && x.State == Features.Transfers.KmhRwtTransfers.Abandoned && x.Payload == null && x.Offer == null) == 3
+                                       && owedAtStart.Count == 2 && Features.Transfers.KmhRwtTransfers.TakeServerCopy(an) && Features.Transfers.KmhRwtTransfers.TakeServerCopy(bn);
+                    foreach (var o in owedAtStart) Features.Transfers.KmhRwtTransfers.Move(x => x.Id == o.Id, Features.Transfers.KmhRwtTransfers.Placed, true);
                     string s0 = Master.SavesPath, st0 = Master.SettlementsPath;
                     string settlements = Path.Combine(Path.GetTempPath(), "kmh-selftest-settlements-" + Guid.NewGuid().ToString("N"));
-                    bool path, relayed;
+                    bool path, relayed, countered, counterLeft, ownBack, claimFirst, paused, full, unwritten, unsavedWaits;
                     string mine;
                     try
                     {
@@ -1169,23 +1270,297 @@ namespace KMHServerAddon.Maintenance
                         typeof(Patch_PM_Transfers_Journal).GetMethod("Relay", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { a, gift, payload });
                         relayed = Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.State == W && x.From == an && x.To == bn && x.SenderSave == mine)
                                   && sent.Last() == (an, Features.Transfers.KmhRwtTransfers.Accept);
+
+                        // A counter-offer keeps the original offer; if the one who countered leaves, the sender gets that offer back.
+                        object homeA = Activator.CreateInstance(RwtFile("FL_Settlement"));
+                        HarmonyLib.Traverse.Create(homeA).Property("Tile").SetValue(4343);
+                        HarmonyLib.Traverse.Create(homeA).Property("Username").SetValue(an);
+                        File.WriteAllText(Path.Combine(settlements, "4343.json"), Newtonsoft.Json.JsonConvert.SerializeObject(homeA));
+                        byte[] offer = Patch_PM_Transfers_Journal.PacketBytesForTest(Features.Transfers.KmhRwtTransfers.Trade, Features.Transfers.KmhRwtTransfers.Request, new List<string> { "selftest-offer" });
+                        byte[] counterBytes = Patch_PM_Transfers_Journal.PacketBytesForTest(Features.Transfers.KmhRwtTransfers.Trade, Features.Transfers.KmhRwtTransfers.ReRequest, new List<string> { "selftest-counter" });
+                        var tr = Features.Transfers.KmhRwtTransfers.Open("trade", an, bn, Patch_PM_Transfers_Journal.Hash(Patch_PM_Transfers_Journal.Decode(offer)), 1, 0, offer, Features.Transfers.KmhRwtTransfers.Asked);
+                        object counterPacket = Patch_PM_Transfers_Journal.Decode(counterBytes);
+                        HarmonyLib.AccessTools.Property(counterPacket.GetType(), "ToTile").SetValue(counterPacket, 4343);
+                        typeof(Patch_PM_Transfers_Journal).GetMethod("Answer", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { b, counterPacket, counterBytes });
+                        countered = Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.Id == tr.Id && x.State == Features.Transfers.KmhRwtTransfers.Countered
+                                    && x.Offer == Convert.ToBase64String(offer) && x.Payload == Convert.ToBase64String(counterBytes))
+                                    && sent.Last() == (an, Features.Transfers.KmhRwtTransfers.ReRequest);
+                        // A second counter finds no open request to claim: it goes back to its sender, never on to the offerer.
+                        int sentC = sent.Count;
+                        typeof(Patch_PM_Transfers_Journal).GetMethod("Answer", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { b, counterPacket, counterBytes });
+                        countered = countered && sent.Count == sentC + 1 && sent.Last() == (bn, Features.Transfers.KmhRwtTransfers.ReReject)
+                                    && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == tr.Id && x.State == Features.Transfers.KmhRwtTransfers.Countered) == 1;
+                        Features.Transfers.KmhRwtTransfers.TakeServerCopy(bn);
+                        Features.Transfers.KmhRwtTransfers.OnSaved(an, a);
+                        Patch_PM_Transfers_Journal.OnSessionEnd(b);
+                        // The offer stays owed to the offerer until their game confirms the answer after a save.
+                        counterLeft = Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.Id == tr.Id && x.State == Features.Transfers.KmhRwtTransfers.Settling && x.SettleTo == an
+                                          && x.SettleOwn && x.SettleFinal == Features.Transfers.KmhRwtTransfers.BackToSender && x.SettleHash == tr.Hash
+                                          && x.Payload == Convert.ToBase64String(offer) && x.Offer == null)
+                                      && sent.Last() == (an, Features.Transfers.KmhRwtTransfers.Reject)
+                                      && Features.Transfers.KmhRwtTransfers.TakeServerCopy(bn) && !Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.To == bn && x.ToSender);
+                        Features.Transfers.KmhRwtTransfers.OnAck(b, SubProtocol.KmhEnvelope.ParseForTest(new { h = tr.Hash, o = "traded" }), true);
+                        bool otherAck = Features.Transfers.KmhRwtTransfers.Count(x => x.Id == tr.Id && x.State == Features.Transfers.KmhRwtTransfers.Settling && x.AckAs == null) == 1;
+                        // A save that landed before the answer went out does not back it: the confirmation waits for the next one.
+                        Features.Transfers.KmhRwtTransfers.OnAck(a, SubProtocol.KmhEnvelope.ParseForTest(new { h = tr.Hash, o = "traded" }), true);
+                        bool tradeWaits = Features.Transfers.KmhRwtTransfers.Count(x => x.Id == tr.Id && x.State == Features.Transfers.KmhRwtTransfers.Settling
+                                                                                     && x.AckAs == Features.Transfers.KmhRwtTransfers.BackToSender && x.Payload != null) == 1;
+                        Features.Transfers.KmhRwtTransfers.OnSaved(an, a);
+                        counterLeft = counterLeft && otherAck && tradeWaits
+                                      && Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.Id == tr.Id && x.State == Features.Transfers.KmhRwtTransfers.BackToSender && x.Payload == null);
+
+                        // Only an answer that claims the open counter-offer is forwarded; once forwarded, an answer its player never
+                        // confirmed is owed to them as a gift, and their next load is the server's copy.
+                        byte[] reAccept = Patch_PM_Transfers_Journal.PacketBytesForTest(Features.Transfers.KmhRwtTransfers.Trade, Features.Transfers.KmhRwtTransfers.ReAccept, new List<string> { "selftest-counter" });
+                        byte[] strayAccept = Patch_PM_Transfers_Journal.PacketBytesForTest(Features.Transfers.KmhRwtTransfers.Trade, Features.Transfers.KmhRwtTransfers.ReAccept, new List<string> { "selftest-other" });
+                        object Toward(byte[] bytes) { object x = Patch_PM_Transfers_Journal.Decode(bytes); HarmonyLib.AccessTools.Property(x.GetType(), "FromTile").SetValue(x, 4242); return x; }
+                        var tc = Features.Transfers.KmhRwtTransfers.Open("trade", an, bn, tr.Hash, 1, 0, offer, Features.Transfers.KmhRwtTransfers.Asked);
+                        string counterHash = Patch_PM_Transfers_Journal.Hash(Patch_PM_Transfers_Journal.Decode(counterBytes));
+                        Features.Transfers.KmhRwtTransfers.Move(x => x.Id == tc.Id, Features.Transfers.KmhRwtTransfers.Countered, false,
+                            x => { x.Offer = x.Payload; x.Payload = Convert.ToBase64String(counterBytes); x.CounterHash = counterHash; });
+                        MethodInfo answer = typeof(Patch_PM_Transfers_Journal).GetMethod("Answer", BindingFlags.NonPublic | BindingFlags.Static);
+                        SubProtocol.KmhHandshakeHandler.StoreClientCaps(b, new[] { SubProtocol.KmhClientCapabilities.RwtTransfers });
+                        int sent0 = sent.Count;
+                        answer.Invoke(null, new object[] { a, Toward(strayAccept), strayAccept });
+                        bool strayHeld = sent.Count == sent0 && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == tc.Id && x.State == Features.Transfers.KmhRwtTransfers.Countered) == 1;
+                        answer.Invoke(null, new object[] { a, Toward(reAccept), reAccept });
+                        answer.Invoke(null, new object[] { a, Toward(reAccept), reAccept });
+                        bool claimedOnce = sent.Count == sent0 + 1 && sent.Last() == (bn, Features.Transfers.KmhRwtTransfers.ReAccept)
+                                           && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == tc.Id && x.State == Features.Transfers.KmhRwtTransfers.Settling && x.SettleTo == bn
+                                                                                       && !x.SettleOwn && x.Payload == Convert.ToBase64String(offer)) == 1;
+                        // An answer read before another claimed the trade loses the claim and sends nothing.
+                        typeof(Patch_PM_Transfers_Journal).GetMethod("Answered", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] {
+                            tc, Features.Transfers.KmhRwtTransfers.Countered, bn, Toward(reAccept), Features.Transfers.KmhRwtTransfers.ReAccept,
+                            Features.Transfers.KmhRwtTransfers.Completed, false, Convert.ToBase64String(offer), null, 0L, null, null });
+                        claimedOnce = claimedOnce && sent.Count == sent0 + 1
+                                      && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == tc.Id && x.State == Features.Transfers.KmhRwtTransfers.Settling) == 1;
+                        Patch_PM_Transfers_Journal.OnSessionEnd(b);
+                        claimFirst = strayHeld && claimedOnce
+                                     && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == tc.Id && x.State == Features.Transfers.KmhRwtTransfers.Completed && x.Payload == null) == 1
+                                     && Features.Transfers.KmhRwtTransfers.Count(x => x.Kind == "gift" && x.To == bn && x.From == bn && x.ToSender && x.Hash == tr.Hash
+                                                                                 && x.State == Features.Transfers.KmhRwtTransfers.Undelivered && x.Payload != null) == 1
+                                     && Features.Transfers.KmhRwtTransfers.TakeServerCopy(bn);
+                        // A game that cannot confirm is given RWT's answer and the trade closed, never owed it a second time.
+                        SubProtocol.KmhHandshakeHandler.StoreClientCaps(b, new string[0]);
+                        var tc2 = Features.Transfers.KmhRwtTransfers.Open("trade", an, bn, tr.Hash, 1, 0, offer, Features.Transfers.KmhRwtTransfers.Asked);
+                        Features.Transfers.KmhRwtTransfers.Move(x => x.Id == tc2.Id, Features.Transfers.KmhRwtTransfers.Countered, false,
+                            x => { x.Offer = x.Payload; x.Payload = Convert.ToBase64String(counterBytes); x.CounterHash = counterHash; });
+                        answer.Invoke(null, new object[] { a, Toward(reAccept), reAccept });
+                        Patch_PM_Transfers_Journal.OnSessionEnd(b);
+                        claimFirst = claimFirst && sent.Last() == (bn, Features.Transfers.KmhRwtTransfers.ReAccept)
+                                     && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == tc2.Id && x.State == Features.Transfers.KmhRwtTransfers.Completed && x.Payload == null) == 1
+                                     && Features.Transfers.KmhRwtTransfers.Count(x => x.Kind == "gift" && x.To == bn && x.ToSender && x.State == Features.Transfers.KmhRwtTransfers.Undelivered) == 1
+                                     && !Features.Transfers.KmhRwtTransfers.ForcesServerCopy(bn);
+
+                        // A sender who leaves with an offer out after their last save is owed it back as a gift to their own colony.
+                        object offerTiles = Patch_PM_Transfers_Journal.Decode(offer);
+                        HarmonyLib.AccessTools.Property(offerTiles.GetType(), "FromTile").SetValue(offerTiles, 4343);
+                        HarmonyLib.AccessTools.Property(offerTiles.GetType(), "ToTile").SetValue(offerTiles, 4242);
+                        byte[] offerOut = Patch_PM_Transfers_Journal.Encode(offerTiles);
+                        File.SetLastWriteTimeUtc(saveAfter, DateTime.UtcNow.AddMinutes(5));
+                        var ta = Features.Transfers.KmhRwtTransfers.Open("trade", an, bn, Patch_PM_Transfers_Journal.Hash(offerTiles), 1, 0, offerOut, Features.Transfers.KmhRwtTransfers.Asked, 0, saveAfter);
+                        Features.Transfers.KmhRwtTransfers.TakeServerCopy(an);
+                        Patch_PM_Transfers_Journal.OnSessionEnd(a);
+                        var own =Features.Transfers.KmhRwtTransfers.Snapshot().FirstOrDefault(x => x.Kind == "gift" && x.From == an && x.To == an && x.ToSender
+                                                && x.State == Features.Transfers.KmhRwtTransfers.Undelivered && x.Hash == ta.Hash && x.Payload != null);
+                        object ownPacket = own == null ? null : Patch_PM_Transfers_Journal.Decode(Convert.FromBase64String(own.Payload));
+                        ownBack = Patch_PM_Saves_ServerCopy.Hooked && ownPacket != null
+                                  && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == ta.Id && x.State == Features.Transfers.KmhRwtTransfers.Abandoned && x.Payload == null) == 1
+                                  && Patch_PM_Transfers_Journal.Mode(ownPacket) == Features.Transfers.KmhRwtTransfers.Gift
+                                  && Convert.ToInt32(HarmonyLib.AccessTools.Property(ownPacket.GetType(), "ToTile").GetValue(ownPacket)) == 4343
+                                  && Features.Transfers.KmhRwtTransfers.TakeServerCopy(an);
+
+                        // With direct trades off, or the journal full, a request is answered "not available" with a notice, and nothing is opened.
+                        MethodInfo relay = typeof(Patch_PM_Transfers_Journal).GetMethod("Relay", BindingFlags.NonPublic | BindingFlags.Static);
+                        Network.ServerClients.TryAdd(a, -1);
+                        int records = Features.Transfers.KmhRwtTransfers.Count(_ => true), sent1 = sent.Count;
+                        Features.FeaturesConfig.Current.RwtDirectTrades = false;
+                        object tradeAsk = Patch_PM_Transfers_Journal.Decode(offer);
+                        HarmonyLib.AccessTools.Property(tradeAsk.GetType(), "ToTile").SetValue(tradeAsk, 4242);
+                        relay.Invoke(null, new object[] { a, tradeAsk, offer });
+                        paused = sent.Count == sent1 + 1 && sent.Last() == (an, Features.Transfers.KmhRwtTransfers.Recover)
+                                 && Features.Transfers.KmhRwtTransfers.Count(_ => true) == records && Noticed(Patch_PM_Transfers_Journal.TradesPaused);
+                        Features.FeaturesConfig.Current.RwtDirectTrades = true;
+                        relay.Invoke(null, new object[] { a, tradeAsk, offer });
+                        paused = paused && Features.Transfers.KmhRwtTransfers.Count(x => x.Kind == "trade" && x.State == Features.Transfers.KmhRwtTransfers.Asked && x.From == an) == 1;
+                        Features.Transfers.KmhRwtTransfers.CapForTest = Features.Transfers.KmhRwtTransfers.StoredBytes() + 4;
+                        object giftAsk = Patch_PM_Transfers_Journal.Decode(payload);
+                        HarmonyLib.AccessTools.Property(giftAsk.GetType(), "ToTile").SetValue(giftAsk, 4242);
+                        int records2 = Features.Transfers.KmhRwtTransfers.Count(_ => true), sent2 = sent.Count;
+                        relay.Invoke(null, new object[] { a, giftAsk, payload });
+                        full = sent.Count == sent2 + 1 && sent.Last() == (an, Features.Transfers.KmhRwtTransfers.Recover)
+                               && Features.Transfers.KmhRwtTransfers.Count(_ => true) == records2 && Noticed(Patch_PM_Transfers_Journal.JournalFull);
+                        Features.Transfers.KmhRwtTransfers.CapForTest = 0;
+                        // A journal that cannot be written: refused the same way, nothing kept, so nothing is accepted that a crash would lose.
+                        int Notices(string text) => kmh.Count(k => k.kind == SubProtocol.KmhProtocol.Kind.Notice && Field(k.data, "text") as string == text);
+                        int records3 = Features.Transfers.KmhRwtTransfers.Count(_ => true), sent3 = sent.Count, full3 = Notices(Patch_PM_Transfers_Journal.JournalFull);
+                        using (Persistence.JsonFileStore.FailWritesForTest(f => f == Persistence.KmhDataPaths.RwtTransfersFile ? "selftest: disk full" : null))
+                            relay.Invoke(null, new object[] { a, giftAsk, payload });
+                        unwritten = sent.Count == sent3 + 1 && sent.Last() == (an, Features.Transfers.KmhRwtTransfers.Recover)
+                                    && Features.Transfers.KmhRwtTransfers.Count(_ => true) == records3 && Notices(Patch_PM_Transfers_Journal.JournalFull) == full3 + 1;
+                        Features.Transfers.KmhRwtTransfers.SaveToDisk();
+                        // Two minutes without the sender's save deliver nothing: the hold waits for that save or the sender's leaving.
+                        var wh = Features.Transfers.KmhRwtTransfers.Open("gift", an, bn, Patch_PM_Transfers_Journal.Hash(giftAsk), 1, 0, payload,
+                                                                         Features.Transfers.KmhRwtTransfers.AwaitingSave);
+                        int sent4 = sent.Count;
+                        Patch_PM_Transfers_Journal.StillUnsaved(a, wh.Id);
+                        unsavedWaits = sent.Count == sent4 &&Features.Transfers.KmhRwtTransfers.Count(x => x.Id == wh.Id && x.State == Features.Transfers.KmhRwtTransfers.AwaitingSave && x.Payload != null) == 1;
+                        Features.Transfers.KmhRwtTransfers.Move(x => x.Id == wh.Id, Features.Transfers.KmhRwtTransfers.Abandoned, true);
                     }
                     finally
                     {
                         Master.SavesPath = s0; Master.SettlementsPath = st0;
                         try { Directory.Delete(settlements, true); } catch (Exception) { }
                     }
-                    bool holds = Patch_PM_Transfers_Journal.HoldsForSave(Features.Transfers.KmhRwtTransfers.Gift, a) && Patch_PM_Transfers_Journal.HoldsForSave(Features.Transfers.KmhRwtTransfers.Pod, a)
+                    // Every delivery to a current game is announced by its id and sent only once that game says its save lacks that id;
+                    // its confirmation closes that copy alone, so of two identical gifts neither is taken for the other.
+                    MethodInfo ready = typeof(Features.Transfers.KmhRwtTransfers).GetMethod("OnReady", BindingFlags.NonPublic | BindingFlags.Static);
+                    void ReadyAs(ServerClient who, object data) => ready.Invoke(null, new object[] { who, SubProtocol.KmhEnvelope.ParseForTest(data) });
+                    void Ready(object data) => ReadyAs(a, data);
+                    string gh = Patch_PM_Transfers_Journal.Hash(Patch_PM_Transfers_Journal.Decode(payload));
+                    void Ack(ServerClient who, string id, string outcome, bool onRwt = true)
+                        => Features.Transfers.KmhRwtTransfers.OnAck(who, SubProtocol.KmhEnvelope.ParseForTest(new { i = id, h = gh, o = outcome }), onRwt);
+                    var og = Features.Transfers.KmhRwtTransfers.Open("gift", bn, an, gh, 1, 0, payload, Features.Transfers.KmhRwtTransfers.Undelivered);
+                    var twin = Features.Transfers.KmhRwtTransfers.Open("gift", bn, an, gh, 1, 0, payload, Features.Transfers.KmhRwtTransfers.Undelivered);
+                    var stale = Features.Transfers.KmhRwtTransfers.Open("gift", bn, an, "staleh", 1, 0, payload, Features.Transfers.KmhRwtTransfers.Undelivered);
+                    Features.Transfers.KmhRwtTransfers.Move(x => x.Id == stale.Id, Features.Transfers.KmhRwtTransfers.Relayed, false, x => x.SentSession = 4242);
+                    int before = sent.Count;
+                    kmh.Clear();
+                    Ready(new { });
+                    bool announcedFirst = Announced(og.Id) && Announced(twin.Id) && Announced(stale.Id) && sent.Count == before
+                                          && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == stale.Id && x.State == Features.Transfers.KmhRwtTransfers.Undelivered) == 1;
+                    Ready(new { i = og.Id });
+                    bool askedSent = sent.Count == before + 1 && sent.Last() == (an, Features.Transfers.KmhRwtTransfers.Request)
+                                     && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == og.Id && x.State == Features.Transfers.KmhRwtTransfers.Relayed && x.Tries == 1) == 1
+                                     && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == twin.Id && x.State == Features.Transfers.KmhRwtTransfers.Undelivered) == 1;
+                    Ready(new { i = og.Id });
+                    Ready(new { i = "selftest:none" });
+                    bool onceOnly = sent.Count == before + 1 && !NotComing(og.Id) && NotComing("selftest:none");
+                    // Confirmed before any save of this session landed since it went out: kept until one does, and only this session's counts.
+                    Ack(a, og.Id, "placed");
+                    bool waits = Features.Transfers.KmhRwtTransfers.Count(x => x.Id == og.Id && x.State == Features.Transfers.KmhRwtTransfers.Relayed && x.Payload != null
+                                                                            && x.AckAs == Features.Transfers.KmhRwtTransfers.Placed) == 1;
+                    Features.Transfers.KmhRwtTransfers.OnSaved(an, a2);
+                    waits = waits && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == og.Id && x.State == Features.Transfers.KmhRwtTransfers.Relayed && x.Payload != null) == 1;
+                    Features.Transfers.KmhRwtTransfers.OnSaved(an, a);
+                    bool byId = waits && Features.Transfers.KmhRwtTransfers.Snapshot().Any(x => x.Id == og.Id && x.State == Features.Transfers.KmhRwtTransfers.Placed && x.Payload == null)
+                                && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == twin.Id && x.State == Features.Transfers.KmhRwtTransfers.Undelivered) == 1;
+                    Ack(a, twin.Id, "held", onRwt: false);
+                    bool held = Features.Transfers.KmhRwtTransfers.Count(x => x.Id == twin.Id && x.State == Features.Transfers.KmhRwtTransfers.Held && x.Payload != null) == 1;
+                    Ready(new { i = twin.Id });
+                    bool heldNotSent = sent.Count == before + 1 && NotComing(twin.Id);
+                    bool reoffered = announcedFirst && askedSent && onceOnly && byId && held && heldNotSent;
+                    // A save landed since the copy went out backs a confirmation at once; one left waiting when its session ends, or the
+                    // server restarts, is dropped and the gift stays owed, so the next load is asked about it again.
+                    var og2 = Features.Transfers.KmhRwtTransfers.Open("gift", bn, an, gh, 1, 0, payload, Features.Transfers.KmhRwtTransfers.Undelivered);
+                    Ready(new { i = og2.Id });
+                    Features.Transfers.KmhRwtTransfers.OnSaved(an, a);
+                    Ack(a, og2.Id, "placed");
+                    bool atOnce = Features.Transfers.KmhRwtTransfers.Count(x => x.Id == og2.Id && x.State == Features.Transfers.KmhRwtTransfers.Placed && x.Payload == null) == 1;
+                    var og3 = Features.Transfers.KmhRwtTransfers.Open("gift", bn, an, gh, 1, 0, payload, Features.Transfers.KmhRwtTransfers.Undelivered);
+                    Ready(new { i = og3.Id });
+                    Features.Transfers.KmhRwtTransfers.Move(x => x.Id == og3.Id, Features.Transfers.KmhRwtTransfers.Undelivered, false);
+                    Ack(a2, og3.Id, "placed");
+                    bool pended = Features.Transfers.KmhRwtTransfers.Count(x => x.Id == og3.Id && x.AckAs == Features.Transfers.KmhRwtTransfers.Placed) == 1;
+                    Patch_PM_Transfers_Journal.OnSessionEnd(a2);
+                    Features.Transfers.KmhRwtTransfers.OnSaved(an, a2);
+                    bool sessionGone = pended && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == og3.Id && x.State == Features.Transfers.KmhRwtTransfers.Undelivered
+                                                                                                  && x.AckAs == null && x.Payload != null) == 1;
+                    var og4 = Features.Transfers.KmhRwtTransfers.Open("gift", bn, an, gh, 1, 0, payload, Features.Transfers.KmhRwtTransfers.Undelivered);
+                    Ready(new { i = og4.Id });
+                    Ack(a, og4.Id, "placed");
+                    bool pended4 = Features.Transfers.KmhRwtTransfers.Count(x => x.Id == og4.Id && x.AckAs == Features.Transfers.KmhRwtTransfers.Placed) == 1;
+                    Features.Transfers.KmhRwtTransfers.LoadFromDisk();
+                    bool restartGone = pended4 && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == og4.Id && x.AckAs == null && x.Payload != null) == 1;
+                    // Only RWT's own connection settles, behind the uploads before it: on the Colony Nexus link, or behind a newer
+                    // upload that failed after an older one landed, the gift stays owed, and the next session's load recovers it.
+                    foreach (ServerClient c in new[] { a3, a4 })
+                    {
+                        SubProtocol.KmhHandshakeHandler.StoreClientCaps(c, new[] { SubProtocol.KmhClientCapabilities.RwtTransfers });
+                        Network.ServerClients.TryAdd(c, -1);
+                    }
+                    var og5 = Features.Transfers.KmhRwtTransfers.Open("gift", bn, an, gh, 1, 0, payload, Features.Transfers.KmhRwtTransfers.Undelivered);
+                    ReadyAs(a3, new { i = og5.Id });
+                    Features.Transfers.KmhRwtTransfers.OnSaved(an, a3);
+                    Ack(a3, og5.Id, "placed", onRwt: false);
+                    bool linkIgnored = Features.Transfers.KmhRwtTransfers.Count(x => x.Id == og5.Id && x.State == Features.Transfers.KmhRwtTransfers.Relayed && x.AckAs == null && x.Payload != null) == 1;
+                    Features.Transfers.KmhRwtTransfers.UploadStarted(a3);
+                    Ack(a3, og5.Id, "placed");
+                    bool newerFailed = Features.Transfers.KmhRwtTransfers.SavedAt(a3) == 0
+                                       && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == og5.Id && x.State == Features.Transfers.KmhRwtTransfers.Relayed
+                                                                                   && x.AckAs == Features.Transfers.KmhRwtTransfers.Placed && x.Payload != null) == 1;
+                    Patch_PM_Transfers_Journal.OnSessionEnd(a3);
+                    int sent5 = sent.Count;
+                    ReadyAs(a4, new { });
+                    ReadyAs(a4, new { i = og5.Id });
+                    bool redelivered = sent.Count == sent5 + 1 && sent.Last() == (an, Features.Transfers.KmhRwtTransfers.Request)
+                                       && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == og5.Id && x.State == Features.Transfers.KmhRwtTransfers.Relayed && x.AckAs == null && x.Tries == 2) == 1;
+                    Features.Transfers.KmhRwtTransfers.UploadStarted(a4);
+                    Features.Transfers.KmhRwtTransfers.OnSaved(an, a4);
+                    Ack(a4, og5.Id, "placed");
+                    bool recovered = Features.Transfers.KmhRwtTransfers.Count(x => x.Id == og5.Id && x.State == Features.Transfers.KmhRwtTransfers.Placed && x.Payload == null) == 1;
+                    int records5 = Features.Transfers.KmhRwtTransfers.Count(_ => true), sentDup = sent.Count;
+                    Ack(a4, og5.Id, "placed");
+                    Ack(a4, og5.Id, "placed", onRwt: false);
+                    bool repeatQuiet = recovered && Features.Transfers.KmhRwtTransfers.Count(_ => true) == records5 && sent.Count == sentDup
+                                       && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == og5.Id && x.State == Features.Transfers.KmhRwtTransfers.Placed && x.Payload == null) == 1;
+                    // Through the router: RWT's connection carries a confirmation even where feature traffic over its chat is off, and
+                    // only there does it settle; the same envelope on the Colony Nexus link is heard and settles nothing.
+                    KmhReadyState ready0 = KmhReadiness.State;
+                    var enforcement = Features.Enforcement.EnforcementConfig.Current;
+                    bool enforced0 = enforcement.Enabled, viaRouter;
+                    var transport0 = Features.Transport.TransportConfig.ApplyForTest(new Features.Transport.TransportConfig { AllowChatTransportFallback = false });
+                    try
+                    {
+                        enforcement.Enabled = false;
+                        KmhReadiness.ResetForTest(KmhReadyState.Ready);
+                        if (!SubProtocol.KmhRouter.IsRegistered(SubProtocol.KmhProtocol.Kind.RwtTransferAck)) Features.Transfers.KmhRwtTransfers.Register();
+                        SubProtocol.KmhHandshakeHandler.MarkCompatible(a4);
+                        Features.Enforcement.EnforcementAdmission.AdmitUnheldForTest(a4);
+                        var og6 = Features.Transfers.KmhRwtTransfers.Open("gift", bn, an, gh, 1, 0, payload, Features.Transfers.KmhRwtTransfers.Undelivered);
+                        ReadyAs(a4, new { i = og6.Id });
+                        Features.Transfers.KmhRwtTransfers.UploadStarted(a4);
+                        Features.Transfers.KmhRwtTransfers.OnSaved(an, a4);
+                        string wire = new SubProtocol.KmhEnvelope(SubProtocol.KmhProtocol.Kind.RwtTransferAck, new { i = og6.Id, h = gh, o = "placed" }).Serialize();
+                        SubProtocol.KmhRouter.HandleInbound(a4, SubProtocol.KmhEnvelope.TryParse(wire));
+                        bool linkOpen = Features.Transfers.KmhRwtTransfers.Count(x => x.Id == og6.Id && x.State == Features.Transfers.KmhRwtTransfers.Relayed && x.AckAs == null && x.Payload != null) == 1;
+                        SubProtocol.KmhRouter.HandleInbound(a4, SubProtocol.KmhEnvelope.TryParse(wire), overChat: true);
+                        viaRouter = linkOpen && !SubProtocol.KmhRouter.OnRwtConnection
+                                    && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == og6.Id && x.State == Features.Transfers.KmhRwtTransfers.Placed && x.Payload == null) == 1;
+                    }
+                    finally
+                    {
+                        Features.Transport.TransportConfig.ApplyForTest(transport0);
+                        enforcement.Enabled = enforced0;
+                        KmhReadiness.ResetForTest(ready0);
+                    }
+                    bool ordered = linkIgnored && newerFailed && redelivered && recovered && repeatQuiet && viaRouter;
+                    bool backed = atOnce && sessionGone && restartGone && ordered;
+                    bool holds = Patch_PM_Transfers_Journal.HoldsForSave(Features.Transfers.KmhRwtTransfers.Gift, a) &&Patch_PM_Transfers_Journal.HoldsForSave(Features.Transfers.KmhRwtTransfers.Pod, a)
                                  && !Patch_PM_Transfers_Journal.HoldsForSave(Features.Transfers.KmhRwtTransfers.Trade, a) && !Patch_PM_Transfers_Journal.HoldsForSave(Features.Transfers.KmhRwtTransfers.Gift, b);
-                    bool ok = Patch_PM_Transfers_Journal.Applied && holds && path && relayed && otherSession && released && dropped && savedThenLeft && back && restart;
-                    return (ok, $"applied {Patch_PM_Transfers_Journal.Applied}; held only for a gift from a current client {holds}; sender's save file named {path}, recorded by the relay {relayed}; another session's save kept it {otherSession}; own save released it {released}; ended unsaved delivered nothing {dropped}; "
-                              + $"ended after a save written since the hold delivered it {savedThenLeft}; receiver gone sent it back {back}; restart (unsaved, saved) {expired}; sent {string.Join(",", sent.Select(s => s.to?.Substring(0, 14) + ":" + s.step))}");
+                    // Where RWT's save write is not found, nothing could release a hold: the gift goes at once.
+                    string key0 = Patch_PM_Transfers_Journal.SaveKey;
+                    Patch_PM_Transfers_Journal._saveKey = "";
+                    bool unhooked = !Patch_PM_Transfers_Journal.HoldsForSave(Features.Transfers.KmhRwtTransfers.Gift, a);
+                    Patch_PM_Transfers_Journal._saveKey = key0;
+                    bool ok = Patch_PM_Transfers_Journal.Applied && holds && unhooked && path && relayed && otherSession && released && dropped && savedThenLeft && back && restart
+                              && atLoad && tradesEnded && countered && counterLeft && claimFirst && ownBack && paused && full && unwritten && unsavedWaits && reoffered && backed;
+                    return (ok, $"applied {Patch_PM_Transfers_Journal.Applied}; held only for a gift from a current client {holds}, and only where saves can be seen to land {unhooked}; sender's save file named {path}, recorded by the relay {relayed}; another session's save kept it {otherSession}; own save released it {released}; two minutes unsaved deliver nothing {unsavedWaits}; ended unsaved delivered nothing and the sender loads the server's copy {dropped}; "
+                              + $"ended after a save written since the hold delivered it {savedThenLeft}; receiver gone, announced back to the sender {back}; restart (unsaved, saved) {expired}, sender loads the server's copy {restart}; "
+                              + $"a login decides an earlier session's hold, and the server's copy is loaded until that session saves, a newer reason outliving it {atLoad}; trades from the last run owed back to both sides {tradesEnded}; counter keeps the offer {countered}, counter-offerer left so the offer is owed back until the offerer confirms {counterLeft}; "
+                              + $"answers forwarded only on a claim, unconfirmed one owed {claimFirst}; sender left after saving with an offer out, owed it back to their own colony {ownBack}; trades off refused with a notice {paused}; journal full refused with a notice {full}; journal unwritable refused with a notice, nothing kept {unwritten}; "
+                              + $"deliveries announced by id, sent once when asked, confirmed by id {reoffered}; a confirmation closes only behind a save from its session landed since the copy went out "
+                              + $"(at once {atOnce}, dropped when its session ends {sessionGone}, dropped at a restart {restartGone}); only on RWT's connection behind this session's latest upload, landed "
+                              + $"(link ignored {linkIgnored}, an older save then a failed newer one keeps it owed {newerFailed}, offered again to the next session {redelivered}, closed behind its landed save {recovered}, repeats change nothing {repeatQuiet}, through the router only RWT's connection settles {viaRouter}); sent {string.Join(",", sent.Select(s => s.to?.Substring(0, 14) + ":" + s.step))}");
                 }
                 finally
                 {
                     Patch_PM_Transfers_Journal.SentForTest = null;
+                    SubProtocol.KmhRouter.OutboundForTest = null;
+                    Features.FeaturesConfig.Current.RwtDirectTrades = trades0;
+                    Patch_PM_Saves_ServerCopy.Hooked = hooked0;
                     foreach (string f in new[] { saveAfter, saveBefore }) try { File.Delete(f); } catch (Exception) { }
-                    foreach (ServerClient c in new[] { a, a2, b }) Network.ServerClients.TryRemove(c, out _);
+                    foreach (ServerClient c in new[] { a, a2, b, a3, a4 }) Network.ServerClients.TryRemove(c, out _);
                     Features.Transfers.KmhRwtTransfers.ResetForTest();
                 }
             });
@@ -1330,7 +1705,26 @@ namespace KMHServerAddon.Maintenance
                     marketPath?.SetValue(null, listings);
                     bool inMemory = Patch_PM_Market_Lock.Entries().Any(e => HarmonyLib.Traverse.Create(e).Property("Identifier").GetValue() as string == "L4" + tag);
                     bool keptOpen = !inMemory && Features.Transfers.KmhRwtTransfers.Count(x => x.Kind == "market-sale" && x.Hash == "L4" + tag && x.State == W) == 1;
-                    var namePass = (Func<IEnumerable<HarmonyLib.CodeInstruction>, IEnumerable<HarmonyLib.CodeInstruction>>)Delegate.CreateDelegate(
+
+                    // Undone by the server's copy, so that copy is what the payer and the buyer load next, until a save from it arrives; RWT's own setting still wins.
+                    bool forcedOnce = Features.Transfers.KmhRwtTransfers.ForcesServerCopy(pn) && Features.Transfers.KmhRwtTransfers.ForcesServerCopy(bn)
+                                      && Patch_PM_Saves_ServerCopy.ForceFor(false, back) && Patch_PM_Saves_ServerCopy.ForceFor(false, back)
+                                      && Features.Transfers.KmhRwtTransfers.ServerCopyLoaded(pn, back) && !Patch_PM_Saves_ServerCopy.ForceFor(false, back) && Patch_PM_Saves_ServerCopy.ForceFor(true, back);
+                    string qn = "selftest_mkt_q_" + tag, qh = "hq" + tag;
+                    ServerClient q = Fake(qn, qh), q2 = Fake(qn, qh);
+                    KmhRwtMarket.OpenPayment(q, 150);
+                    bool atLoad = Patch_PM_Saves_ServerCopy.ForceFor(false, q2) && Owed(qh) == 150
+                                  && Features.Transfers.KmhRwtTransfers.Count(x => x.Kind == "market-pay" && x.To == qn && x.State == "restored") == 1;
+                    Ended(q);
+                    atLoad &= Owed(qh) == 150;
+                    var savePass = (Func<IEnumerable<HarmonyLib.CodeInstruction>, IEnumerable<HarmonyLib.CodeInstruction>>)Delegate.CreateDelegate(
+                        typeof(Func<IEnumerable<HarmonyLib.CodeInstruction>, IEnumerable<HarmonyLib.CodeInstruction>>), typeof(Patch_PM_Saves_ServerCopy).GetMethod("Transpiler", BindingFlags.NonPublic | BindingFlags.Static));
+                    var sendSave = savePass(savePass(HarmonyLib.PatchProcessor.GetOriginalInstructions(Patch_PM_Saves_ServerCopy.Target())).ToList()).ToList();
+                    int setForce = sendSave.FindIndex(ci => ci.operand is MethodInfo mi && mi.Name == "set_ForceUseSave");
+                    bool loadsServerCopy = Patch_PM_Saves_ServerCopy.Hooked && setForce > 1 && sendSave.Count(ci => ci.operand as MethodInfo == Patch_PM_Saves_ServerCopy.Force) == 1
+                                           && sendSave[setForce - 1].operand as MethodInfo == Patch_PM_Saves_ServerCopy.Force && sendSave[setForce - 2].opcode == System.Reflection.Emit.OpCodes.Ldarg_0;
+
+                    var namePass =(Func<IEnumerable<HarmonyLib.CodeInstruction>, IEnumerable<HarmonyLib.CodeInstruction>>)Delegate.CreateDelegate(
                         typeof(Func<IEnumerable<HarmonyLib.CodeInstruction>, IEnumerable<HarmonyLib.CodeInstruction>>), typeof(Patch_PM_Market_UniqueId).GetMethod("Transpiler", BindingFlags.NonPublic | BindingFlags.Static));
                     MethodInfo unique = typeof(Patch_PM_Market_UniqueId).GetMethod(nameof(Patch_PM_Market_UniqueId.UniqueId), BindingFlags.NonPublic | BindingFlags.Static);
                     var onAdd = namePass(namePass(HarmonyLib.PatchProcessor.GetOriginalInstructions(Patch_PM_Market_UniqueId.Target())).ToList()).ToList();
@@ -1342,10 +1736,12 @@ namespace KMHServerAddon.Maintenance
                     string next = Patch_PM_Market_UniqueId.UniqueId(stamp, true);
                     entries.Remove(twin);
                     bool distinct = named && !string.IsNullOrEmpty(next) && next != taken && Patch_PM_Market_UniqueId.UniqueId(stamp, true) == taken;
-                    bool ok = Patch_PM_Market_Payout.Hooked && rerunKeeps && holds && paySettled && payBack && savedThenLeft && collected && ledger && deferred && sold && unmarkedKept && relisted && keptOpen && distinct;
+                    bool ok = Patch_PM_Market_Payout.Hooked && rerunKeeps && holds && paySettled && payBack && savedThenLeft && collected && ledger && deferred && sold && unmarkedKept && relisted && keptOpen && distinct
+                              && forcedOnce && atLoad && loadsServerCopy;
                     return (ok, $"offline payout redirected={Patch_PM_Market_Payout.Hooked}, still after a second pass={rerunKeeps}; held only for a client that marks={holds}; payment settled by the save after its mark={paySettled}; owed back when the session ended first={payBack}; settled by a save written before the end={savedThenLeft}; "
                               + $"kept owed while the login was held={heldKept}, paid out once admitted={collected};offline seller owed {Owed(sh)} via the ledger, file left at {fileAfter}={ledger}; "
-                              + $"sale held for the buyer's save={deferred}, then paid={sold}; an unmarked sale outlives the buyer's save={unmarkedKept}; listings back unpaid when the buyer left={relisted}; a listing RWT could not save stays owed to the market={keptOpen}; a listing made in a taken millisecond gets its own name={distinct} (RWT's naming replaced={named})");
+                              + $"sale held for the buyer's save={deferred}, then paid={sold}; an unmarked sale outlives the buyer's save={unmarkedKept}; listings back unpaid when the buyer left={relisted}; a listing RWT could not save stays owed to the market={keptOpen}; a listing made in a taken millisecond gets its own name={distinct} (RWT's naming replaced={named}); "
+                              + $"payer and buyer load the server's copy after an undo until a save from it arrives={forcedOnce}; a login decides an earlier session's payment before its save goes out={atLoad}; RWT's save step asks Colony Nexus={loadsServerCopy}");
                 }
                 finally
                 {

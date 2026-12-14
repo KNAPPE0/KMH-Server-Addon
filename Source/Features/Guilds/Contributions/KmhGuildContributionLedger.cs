@@ -14,11 +14,31 @@ namespace KMHServerAddon.Features.Guilds.Contributions
         private static readonly object _lock = new object();
         private static State _state = new State();
 
+        // Every append rewrites the file, so history is bounded; a clawback looks back one season at most.
+        internal static readonly TimeSpan KeepFor = TimeSpan.FromDays(180);
+
         public static void LoadFromDisk()
         {
+            int dropped;
             lock (_lock)
+            {
                 _state = JsonFileStore.TryLoad(KmhDataPaths.GuildContributionsFile, out State s) && s?.Records != null
                     ? s : new State();
+                dropped = PruneLocked(DateTime.UtcNow.Ticks - KeepFor.Ticks);
+            }
+            if (dropped > 0) ServerLog.Info($"Guild contributions: dropped {dropped} record(s) older than {KeepFor.TotalDays:0} days.");
+        }
+
+        // An undated record is kept: losing a donation would shrink a clawback no one can explain.
+        private static int PruneLocked(long cutoffTicks)
+            => _state.Records.RemoveAll(c => c == null || (TicksOf(c) > 0 && TicksOf(c) < cutoffTicks));
+
+        // The reset empties every vault, so last season's donations no longer stand for anything to take back.
+        public static void ClearForNewSeason()
+        {
+            long seq;
+            lock (_lock) { _state = new State(); seq = JsonFileStore.NextSequence(); }
+            Save(new State(), seq);
         }
 
         // A copy taken under the lock is serialized outside it, so an append racing the write cannot tear it.
@@ -44,6 +64,10 @@ namespace KMHServerAddon.Features.Guilds.Contributions
         public static void RecordReturn(string guild, string player, long amount, string txId, string reason)
             => Record(guild, player, KmhContributionType.Return, amount, txId, reason);
 
+        // Undoes a recorded withdrawal whose silver came back to the vault.
+        public static void RecordRecredit(string guild, string player, long amount, string txId, string reason)
+            => Record(guild, player, KmhContributionType.Adjustment, amount, txId, reason);
+
         private static void Record(string guild, string player, KmhContributionType type, long silver, string txId, string reason)
         {
             if (string.IsNullOrEmpty(guild) || string.IsNullOrEmpty(player) || silver <= 0) return;
@@ -65,6 +89,13 @@ namespace KMHServerAddon.Features.Guilds.Contributions
         }
 
         internal static Action AppendedForTest;
+
+        internal static void RecordAtForTest(string guild, string player, long silver, DateTime utc)
+            => Append(new KmhGuildContribution
+            {
+                Id = Guid.NewGuid().ToString("N"), GuildId = guild, PlayerId = player, Type = KmhContributionType.Silver,
+                SilverValue = silver, TimestampUtc = utc.ToString("o"),
+            });
 
         public static List<KmhGuildContribution> ForPlayer(string guild, string player)
         {

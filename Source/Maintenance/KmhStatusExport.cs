@@ -45,6 +45,7 @@ namespace KMHServerAddon.Maintenance
 
             public long MailUnclaimedEscrowSilver { get; set; }
             public int  RecoveryHeldRecords       { get; set; }
+            public bool RwtDirectTrades           { get; set; }
 
             public int          Season           { get; set; }
             public List<string> DisabledFeatures { get; set; } = new List<string>();
@@ -108,6 +109,7 @@ namespace KMHServerAddon.Maintenance
             Try(() => s.ReportsAwaitingForward = Features.Reports.ReportStore.PendingCount);
             Try(() => s.MailUnclaimedEscrowSilver = Features.Mail.MailStore.UnclaimedEscrowSilver);
             Try(() => s.RecoveryHeldRecords       = Features.Recovery.RecoveryStore.HeldCount);
+            Try(() => s.RwtDirectTrades           = Features.FeaturesConfig.Current.RwtDirectTrades);
             Try(() => s.HousePoolSilver = Features.Marketplace.MarketplaceStore.HousePoolBalance());
             Try(() => s.ReportedWealth  = Features.PlayerStats.PlayerStatsStore.TotalReportedWealth());
             Try(() => s.Season          = Features.Seasons.SeasonStore.CurrentSeason);

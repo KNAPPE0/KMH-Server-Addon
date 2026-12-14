@@ -79,6 +79,9 @@ namespace KMHServerAddon.AdminCommands
             reply(KmhGlobalService.Running
                 ? $"  Heartbeat    running every {cfg.HeartbeatSeconds}s"
                 : "  Heartbeat    not running");
+            // Running is not listed: the last beat's answer says whether Global still takes them.
+            if (KmhGlobalService.Running && (KmhGlobalRegistrar.State == GlobalLinkState.Refused || KmhGlobalRegistrar.State == GlobalLinkState.Unreachable))
+                reply($"  Last beat    {KmhGlobalRegistrar.OwnerDiagnostic()}");
 
             foreach (GlobalFinding f in GlobalConfigCheck.Inspect(cfg, state.IsRegistered))
                 reply($"  {(f.Level == GlobalFindingLevel.Blocker ? "!" : "-")} {f}");
@@ -127,9 +130,18 @@ namespace KMHServerAddon.AdminCommands
             }
 
             GlobalSetupState state = GlobalSetupState.Current_;
-            if (state.IsOwnerRegistered)
+            // Global restored from before this registration refuses every beat; only a new owner link registers it again.
+            bool forgotten = state.IsOwnerRegistered && KmhGlobalRegistrar.GlobalForgotThisServer;
+            if (state.IsOwnerRegistered && !forgotten)
             {
                 reply($"Already registered as {GlobalConfig.Current.RegisteredServerId}. Use 'kmh global status'.");
+                return;
+            }
+            if (forgotten)
+            {
+                reply("Colony Nexus Global no longer knows this server (KMH-SRV-301), so setup links it to your account again. "
+                    + "Its server id and signing key are kept.");
+                Begin(reply);
                 return;
             }
             // Setup is the owner opting in again, so a server that was told to keep quiet may speak once more.
@@ -157,6 +169,13 @@ namespace KMHServerAddon.AdminCommands
                 return;
             }
 
+            if (NeedsNewLink(state.Current, KmhGlobalRegistration.HasGrant))
+            {
+                reply("The owner approval from before the restart is gone (it is never written to disk). Starting a new link.");
+                Begin(reply);
+                return;
+            }
+
             switch (state.Current)
             {
                 case SetupStage.OwnerLinkPending: Resume(reply); return;
@@ -167,6 +186,11 @@ namespace KMHServerAddon.AdminCommands
                 default: Begin(reply); return;
             }
         }
+
+        // The grant lives in memory only, so after a restart these stages can move on only through a new owner link.
+        internal static bool NeedsNewLink(SetupStage stage, bool hasGrant)
+            => !hasGrant && (stage == SetupStage.OwnerVerified || stage == SetupStage.MetadataConfigured
+                             || stage == SetupStage.PreflightPassed || stage == SetupStage.RegistrationPending);
 
         private static void Begin(Action<string> reply)
         {
@@ -284,6 +308,8 @@ namespace KMHServerAddon.AdminCommands
 
             KmhGlobalService.Stop();
 
+            // Global keeps an owned identity's owner, so it refuses that id a private registration (KMH-SRV-322).
+            bool wasOwned = state.IsOwnerRegistered;
             cfg.Enabled = false;
             cfg.RegisteredServerId = "";
             // Sequence and generation stay: the same identity links again, and Global remembers both for it.
@@ -311,8 +337,11 @@ namespace KMHServerAddon.AdminCommands
                 ? "Forgotten. This server holds no Colony Nexus Global identity."
                 : $"Forgotten the Colony Nexus Global registration of {serverId}. This server no longer heartbeats.");
             reply("  The server id and signing key are kept; 'kmh global setup' links this same identity again.");
-            if (cfg.BackendIdentity)
+            if (cfg.BackendIdentity && !wasOwned)
                 reply("  The private identity is still on and registers again at the next start; 'kmh global disable' stops it.");
+            else if (cfg.BackendIdentity)
+                reply("  Colony Nexus Global still holds this id for your account, so players can sign in here again only after "
+                    + "'kmh global setup' links it; 'kmh global disable' stops it trying in the meantime.");
         }
 
         // One step for an owner who wants sign-in without a listing: a private identity, never listed, no account to link.

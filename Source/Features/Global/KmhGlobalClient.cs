@@ -35,7 +35,12 @@ namespace KMHServerAddon.Features.Global
 
     internal sealed class KmhGlobalClient
     {
-        private static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+        // Recycled, so a moved Global host is followed; an open connection otherwise pins the old address for good.
+        internal static readonly TimeSpan ConnectionLifetime = TimeSpan.FromMinutes(5);
+        internal static SocketsHttpHandler NewHandler() => new SocketsHttpHandler { PooledConnectionLifetime = ConnectionLifetime };
+        private static readonly SocketsHttpHandler _handler = NewHandler();
+        internal static TimeSpan ConnectionLifetimeForTest => _handler.PooledConnectionLifetime;
+        private static readonly HttpClient Http = new HttpClient(_handler) { Timeout = TimeSpan.FromSeconds(20) };
 
         // Far above any Global answer; a proxy or hostile endpoint streaming more is cut off, not buffered.
         internal const int MaxResponseBytes = 4 * 1024 * 1024;
@@ -59,9 +64,14 @@ namespace KMHServerAddon.Features.Global
         private readonly string _baseUrl;
         public KmhGlobalClient(string baseUrl) => _baseUrl = (baseUrl ?? "").TrimEnd('/');
 
-        // A 502/503/504 with no KMH error code came from something in front of Global, not from it.
-        internal static bool IsProxyFailure(GlobalCallResult r)
-            => r != null && !r.Ok && (r.Status == 502 || r.Status == 503 || r.Status == 504) && string.IsNullOrEmpty(r.ErrorCode);
+        // Global's own "my database is down"; nothing it refuses on purpose uses this code.
+        internal const string GlobalUnavailableCode = "KMH-GLB-001";
+
+        // A 502/503/504 with no KMH error code came from something in front of Global; a 503 with Global's
+        // unavailable code is Global up but its database down. Both are outages, not refusals.
+        internal static bool IsOutage(GlobalCallResult r)
+            => r != null && !r.Ok && (r.Status == 502 || r.Status == 503 || r.Status == 504)
+               && (string.IsNullOrEmpty(r.ErrorCode) || r.Status == 503 && r.ErrorCode == GlobalUnavailableCode);
 
         public Task<GlobalCallResult> PostAsync(string path, object body, string bearer, CancellationToken ct)
             => SendAsync(HttpMethod.Post, path, body, bearer, ct);
@@ -87,7 +97,7 @@ namespace KMHServerAddon.Features.Global
         private async Task<GlobalCallResult> SendAsync(HttpMethod method, string path, object body, string bearer, CancellationToken ct)
         {
             // The disclosure choke point: a caller that forgets to check cannot leak anything past here.
-            if (!KmhGlobalDisclosure.MayPublish(path, out string why))
+            if (!KmhGlobalDisclosure.MayPublish(path, body, out string why))
             {
                 ServerLog.Verbose($"Global: not sending {Loggable(path)} - {why}.");
                 return GlobalCallResult.Offline(why);
@@ -133,8 +143,9 @@ namespace KMHServerAddon.Features.Global
                     }
                     catch (JsonException) { }   // a proxy error page is not a protocol violation worth throwing over
                 }
-                // A 502 from the proxy of a stopped Global must read as offline, not as Global saying no.
-                if (IsProxyFailure(result)) return GlobalCallResult.Offline("gateway " + result.Status);
+                // A 502 from the proxy of a stopped Global, or Global without its database, must read as offline, not as a no.
+                if (IsOutage(result))
+                    return GlobalCallResult.Offline(!string.IsNullOrEmpty(result.ErrorCode) ? "global database unavailable" : "gateway " + result.Status);
                 return result;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }

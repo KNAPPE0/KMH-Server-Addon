@@ -13,9 +13,18 @@ namespace KMHServerAddon.Setup
         // The installers this package ships; setup runs one only if it still matches, so an edited copy is never executed.
         private static readonly Dictionary<string, string> MediaInstallerSha256 = new Dictionary<string, string>
         {
-            ["get-media-tools.ps1"] = "d8fb38c9275342c8426c7f0edf50b808691ed1e7b7833cc343103856e442e089",
-            ["get-media-tools.sh"] = "57809023d992fd786927db3bed49af27ebdd091c260afacbbae3af2e49f33ebf",
+            ["get-media-tools.ps1"] = "88caade4f426e0dc237723c9d18cf53476abd8e11e6b161e55d72f7080c3a037",
+            ["get-media-tools.sh"] = "b5f310eaff3fa4498f7796be6677bb6f62dd97c4dddb45c350fe52cd1ce848fe",
         };
+
+        // YouTube changes often and an old yt-dlp stops fetching from it; the Docker image refreshes at the same age.
+        internal const int YtDlpMaxDays = 14;
+
+        internal static int YtDlpAgeDays(string dir)
+        {
+            string f = Path.Combine(dir, "Tools", "yt-dlp" + (SetupServer.Windows ? ".exe" : ""));
+            return File.Exists(f) ? (int)(DateTime.UtcNow - File.GetLastWriteTimeUtc(f)).TotalDays : -1;
+        }
 
         public static bool HasServer(string dir) =>
             File.Exists(Path.Combine(dir, SetupRwt.ServerExeName(SetupServer.Windows))) || Directory.Exists(Path.Combine(dir, "KMH-Data", "Config"))
@@ -32,7 +41,8 @@ namespace KMHServerAddon.Setup
         {
             string tools = Path.Combine(dir, "Tools");
             string ext = SetupServer.Windows ? ".exe" : "";
-            return File.Exists(Path.Combine(tools, "yt-dlp" + ext)) && File.Exists(Path.Combine(tools, "ffmpeg" + ext));
+            return File.Exists(Path.Combine(tools, "yt-dlp" + ext)) && File.Exists(Path.Combine(tools, "ffmpeg" + ext))
+                && File.Exists(Path.Combine(tools, "ffprobe" + ext));
         }
 
         // The values setup asks about, as the server's own files currently hold them.
@@ -164,8 +174,14 @@ namespace KMHServerAddon.Setup
                 io.Fail("KMH-Data/DAMAGED.txt exists: a data file could not be read at the last start. Read that file, then 'kmh doctor' in the console.");
                 problems++;
             }
-            if (MediaToolsPresent(dir)) io.Ok("media tools installed (video links work)");
-            else io.Info("media tools not installed: video links in chat stay off (optional)");
+            if (MediaToolsPresent(dir))
+            {
+                io.Ok("media tools installed (any video posted in chat plays in game)");
+                int age = YtDlpAgeDays(dir);
+                if (age > YtDlpMaxDays)
+                    io.Warn($"yt-dlp is {age} days old: YouTube changes often and an old one stops fetching from it ('setup check' replaces it)");
+            }
+            else io.Warn("media tools not installed: videos play in game only when a player's game can decode them as posted (run 'setup check' to install)");
             io.Info("Reachability from other computers is not tested here: it depends on your router and firewall.");
             return problems;
         }
@@ -233,6 +249,12 @@ namespace KMHServerAddon.Setup
                     io.Info("Media tools are not installed. This server may be running (started from this folder, or its port is in use), so setup does not install them now: stop it and run 'setup check' again (with --force if another program holds the port).");
                 else OfferMediaInstall(dir, io);
             }
+            else if (YtDlpAgeDays(dir) > YtDlpMaxDays)
+            {
+                if (SetupServer.MayBeRunning(dir, opts))
+                    io.Info("yt-dlp is out of date. This server may be running, so setup does not replace it now: stop it and run 'setup check' again.");
+                else OfferMediaInstall(dir, io, refreshYtDlp: true);
+            }
 
             io.Say();
             if (problems == 0 && fixedCount == 0) io.Say("No problems found.");
@@ -264,35 +286,57 @@ namespace KMHServerAddon.Setup
         }
 
         // Runs the bundled installer only after an explicit yes, and only if it is the exact script this package shipped.
-        public static void OfferMediaInstall(string dir, SetupIo io)
+        public static void OfferMediaInstall(string dir, SetupIo io, bool refreshYtDlp = false)
         {
             string name = SetupServer.Windows ? "get-media-tools.ps1" : "get-media-tools.sh";
             string script = Path.Combine(dir, "Tools", name);
             io.Say();
-            io.Info("Optional: video links in chat need yt-dlp and ffmpeg on the server (free, about 150 MB). The installer downloads");
-            io.Info("their LATEST official GitHub builds - checked against the publishers' own checksum lists, not pinned like");
-            io.Info("RimWorld Together - into this server's Tools folder only; nothing else is installed.");
+            if (refreshYtDlp)
+            {
+                io.Info($"yt-dlp is {YtDlpAgeDays(dir)} days old. YouTube changes often, and an old yt-dlp stops fetching from it.");
+                io.Info("The installer replaces it with its LATEST official GitHub build, checked against the publisher's checksum list;");
+                io.Info("ffmpeg and ffprobe are kept.");
+            }
+            else
+            {
+                io.Info("Recommended: the server converts videos players post (any common format) into one every player's game plays.");
+                io.Info("That needs yt-dlp, ffmpeg and ffprobe (free, about 300 MB). The installer downloads their LATEST official");
+                io.Info("GitHub builds - checked against the publishers' own checksum lists, not pinned like RimWorld Together - into");
+                io.Info("this server's Tools folder only; nothing else is installed.");
+            }
             if (!File.Exists(script)) { io.Warn($"Tools/{name} is missing from this folder"); return; }
             if (!string.Equals(SetupRwt.Sha256Of(script), MediaInstallerSha256[name], StringComparison.OrdinalIgnoreCase))
             {
                 io.Warn($"Tools/{name} differs from the one this package shipped, so setup will not run it. Run it yourself if you changed it on purpose.");
                 return;
             }
-            if (!io.YesNo("media.install", "Download the media tools now?", false))
+            if (refreshYtDlp ? !io.YesNo("media.refresh_ytdlp", "Replace yt-dlp with the current release now?", true)
+                             : !io.YesNo("media.install", "Download the media tools now?", true))
             {
                 io.Info(SetupServer.Windows
-                    ? $"Later: powershell -NoProfile -ExecutionPolicy Bypass -File \"{script}\"   (then restart the server)"
-                    : $"Later: bash \"{script}\"   (then restart the server)");
+                    ? $"Later: powershell -NoProfile -ExecutionPolicy Bypass -File \"{script}\"{(refreshYtDlp ? " -YtDlpMaxDays " + YtDlpMaxDays : "")}   (then restart the server)"
+                    : $"Later: {(refreshYtDlp ? "YT_MAX_DAYS=" + YtDlpMaxDays + " " : "")}bash \"{script}\"   (then restart the server)");
                 return;
             }
             var psi = SetupServer.Windows
                 ? new ProcessStartInfo("powershell.exe") { ArgumentList = { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script } }
                 : new ProcessStartInfo("bash") { ArgumentList = { script } };
+            if (refreshYtDlp)
+            {
+                if (SetupServer.Windows) { psi.ArgumentList.Add("-YtDlpMaxDays"); psi.ArgumentList.Add(YtDlpMaxDays.ToString()); }
+                else psi.Environment["YT_MAX_DAYS"] = YtDlpMaxDays.ToString();
+            }
             psi.UseShellExecute = false;
             psi.WorkingDirectory = Path.Combine(dir, "Tools");
             using Process p = Process.Start(psi);
             p?.WaitForExit();
-            if (MediaToolsPresent(dir))
+            if (refreshYtDlp)
+            {
+                int age = YtDlpAgeDays(dir);
+                if (age >= 0 && age <= YtDlpMaxDays) io.Ok("yt-dlp replaced; it is picked up at the next server start");
+                else io.Warn($"yt-dlp was not replaced (exit code {p?.ExitCode}); the old one is kept. The installer's output above says why.");
+            }
+            else if (MediaToolsPresent(dir))
             {
                 if (!SetupServer.Windows)
                     foreach (string f in new[] { "yt-dlp", "ffmpeg", "ffprobe" }) SetupRwt.MakeExecutable(Path.Combine(dir, "Tools", f));

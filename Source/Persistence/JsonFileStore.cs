@@ -157,9 +157,22 @@ namespace KMHServerAddon.Persistence
                 return true;
             }
             try { if (!File.Exists(DamageMarkerPath)) return false; } catch { return false; }
-            why = "KMH-Data is damaged - see " + DamageMarkerPath + ". Restore the listed file(s) from KMH-Data-Backups, "
-                + "then delete DAMAGED.txt and restart";
+            why = DamageNamesLegacyTreasury()
+                ? "KMH-Data holds a Treasury.json from an older build beside the vault store - see " + DamageMarkerPath + ". Run '"
+                  + LegacyTreasuryCommand + "' (or move that file out of the Treasury folder), then delete DAMAGED.txt and restart. "
+                  + "Do NOT restore from backups for this: that undoes what this build saved since"
+                : "KMH-Data is damaged - see " + DamageMarkerPath + ". Restore the listed file(s) from KMH-Data-Backups, "
+                  + "then delete DAMAGED.txt and restart";
             return true;
+        }
+
+        // A downgrade-and-return is no damage a backup mends: restoring loses what the newer build saved since.
+        internal const string LegacyTreasuryCommand = "kmh treasury-store import-legacy confirm";
+
+        internal static bool DamageNamesLegacyTreasury()
+        {
+            try { return File.Exists(DamageMarkerPath) && File.ReadAllText(DamageMarkerPath).Contains(LegacyTreasuryCommand); }
+            catch { return false; }
         }
 
         // Null for a file that rebuilds itself, or one KMH does not track.
@@ -189,7 +202,7 @@ namespace KMHServerAddon.Persistence
                     File.WriteAllText(DamageMarkerPath,
                         "Colony Nexus will not accept player value moves while this file exists.\r\n"
                       + "Restore each file below from KMH-Data-Backups (the newest backup from before the time shown),\r\n"
-                      + "then delete this file and restart the server.\r\n\r\n");
+                      + "unless its line names a console command to run instead; then delete this file and restart the server.\r\n\r\n");
                 File.AppendAllText(DamageMarkerPath, $"{DateTime.UtcNow:O}  {label} ({Path.GetFileName(path)}): {what}. "
                                                    + $"The unreadable copy is {(movedTo == null ? "still in place" : Path.GetFileName(movedTo))}.\r\n");
             }
@@ -377,7 +390,7 @@ namespace KMHServerAddon.Persistence
                         written = bytes.Length;
                     }
                     // An OS-level rename, so a crash mid-save never leaves the canonical file half-written or absent.
-                    File.Move(tmp, path, overwrite: true);
+                    ReplaceFile(tmp, path);
                     LastWrittenSeq[path] = sequence;
                 }
                 catch (Exception ex) { failure = ex.Message; }
@@ -393,6 +406,56 @@ namespace KMHServerAddon.Persistence
             System.Threading.Interlocked.Increment(ref stats.Failures);
             NoteSaveFailed(healthKey ?? path, failure);
             return false;
+        }
+
+        // Windows refuses to rename over a file any handle holds open (a backup reading it), unless the rename has POSIX semantics.
+        internal static void ReplaceFile(string tmp, string path)
+        {
+            try { File.Move(tmp, path, overwrite: true); }
+            catch (Exception e) when ((e is UnauthorizedAccessException || e is IOException) && OperatingSystem.IsWindows())
+            {
+                if (!WindowsRename.PosixReplace(tmp, path)) throw;
+            }
+        }
+
+        private static class WindowsRename
+        {
+            private const uint Delete = 0x00010000, Synchronize = 0x00100000;
+            private const int FileRenameInfoEx = 22;
+            private const int ReplaceIfExists = 0x1, PosixSemantics = 0x2;
+
+            [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+            private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, FileShare share, IntPtr security,
+                                                                                         FileMode mode, uint flags, IntPtr template);
+
+            [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool SetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, int infoClass, IntPtr info, uint size);
+
+            internal static bool PosixReplace(string from, string to)
+            {
+                try
+                {
+                    string target = Path.GetFullPath(to);
+                    using (var h = CreateFileW(Path.GetFullPath(from), Delete | Synchronize, FileShare.ReadWrite | FileShare.Delete,
+                                               IntPtr.Zero, FileMode.Open, 0, IntPtr.Zero))
+                    {
+                        if (h.IsInvalid) return false;
+                        // FILE_RENAME_INFO: Flags, RootDirectory, FileNameLength, FileName.
+                        int nameAt = IntPtr.Size == 8 ? 20 : 12, nameBytes = target.Length * 2, size = nameAt + nameBytes + 2;
+                        IntPtr buf = System.Runtime.InteropServices.Marshal.AllocHGlobal(size);
+                        try
+                        {
+                            for (int i = 0; i < size; i++) System.Runtime.InteropServices.Marshal.WriteByte(buf, i, 0);
+                            System.Runtime.InteropServices.Marshal.WriteInt32(buf, 0, ReplaceIfExists | PosixSemantics);
+                            System.Runtime.InteropServices.Marshal.WriteInt32(buf, nameAt - 4, nameBytes);
+                            System.Runtime.InteropServices.Marshal.Copy(target.ToCharArray(), 0, buf + nameAt, target.Length);
+                            return SetFileInformationByHandle(h, FileRenameInfoEx, buf, (uint)size);
+                        }
+                        finally { System.Runtime.InteropServices.Marshal.FreeHGlobal(buf); }
+                    }
+                }
+                catch (Exception) { return false; }
+            }
         }
 
         private static long _liveObjectRaces;

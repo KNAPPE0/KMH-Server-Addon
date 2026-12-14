@@ -137,8 +137,20 @@ namespace KMHServerAddon.Features.Media
         public int CacheHours        { get; set; } = 48;   // 0 keeps files until the size cap alone evicts them
         public int MaxConcurrentFetches { get; set; } = 2;
 
+        // Video links and attachments are fetched, read and, when a player's game cannot decode them, converted here.
+        public bool ConvertLinks { get; set; } = true;
+        public int MaxSourceMegabytes { get; set; } = 1024;
+        // One conversion at a time on few threads, at low priority: the game server shares this machine.
+        public int MaxConcurrentConversions { get; set; } = 1;
+        public int ConvertThreads { get; set; } = 2;
+        public int ConvertMinutes { get; set; } = 20;
+
         internal void Clamp()
         {
+            MaxSourceMegabytes  = KmhSafe.Clamp(MaxSourceMegabytes, 16, 32_768);
+            MaxConcurrentConversions = KmhSafe.Clamp(MaxConcurrentConversions, 1, 8);
+            ConvertThreads      = KmhSafe.Clamp(ConvertThreads, 1, 32);
+            ConvertMinutes      = KmhSafe.Clamp(ConvertMinutes, 1, 240);
             MaxSeconds          = MaxSeconds <= 0 ? 0 : KmhSafe.Clamp(MaxSeconds, 5, 86_400);
             MaxConnections      = KmhSafe.Clamp(MaxConnections,      4, 4_096);
             MaxConnectionsPerIp = KmhSafe.Clamp(MaxConnectionsPerIp, 1,   256);

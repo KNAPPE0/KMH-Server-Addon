@@ -72,6 +72,111 @@ namespace KMHServerAddon.Items
                    Features.Treasury.TreasuryStore.GroupForDisplay(planks).Count == 4,
                    "a damaged plank must never be shown as the same row as an undamaged one"));
 
+            KmhThingPayload Meat(string def, int rot, int hp, string fp) => new KmhThingPayload
+            {
+                DefName = def, StackCount = 75, HitPoints = hp, MaxHitPoints = 60, Mergeable = true, Splittable = true, Fingerprint = fp, RotProgressTicks = rot,
+                // As RimWorld 1.6 and 1.7 save a stack: every one carries its own id, tick delta, spawn ticks and reveal flag.
+                ScribeXml = $"<thing Class=\"ThingWithComps\"><def>{def}</def><tickDelta>{rot % 7}</tickDelta><id>{def}{fp}</id><map>0</map>"
+                          + $"<pos>({rot % 50}, 0, 3)</pos><health>{hp}</health><stackCount>75</stackCount><spawnedTick>{90000 + rot}</spawnedTick>"
+                          + $"<despawnedTick>{95000 + rot}</despawnedTick><beenRevealed>{(rot % 2 == 0 ? "True" : "False")}</beenRevealed>"
+                          + $"<rotProg>{rot}</rotProg></thing>",
+            };
+            var meat = new List<KmhThingPayload>();
+            for (int i = 0; i < 10; i++) meat.Add(Meat("Meat_Human", 1000 * i + i, 60 - i, "h" + i));
+            meat.Add(Meat("Meat_Cow", 500, 60, "c0"));
+            List<KmhThingPayload> meatRows = Features.Treasury.TreasuryStore.GroupForDisplay(meat);
+            r.Add(("Treasury: ten x75 stacks of meat saved at different times show as one row of 750; another meat stays apart",
+                   meatRows.Count == 2 && meatRows[0].DefName == "Meat_Human" && meatRows[0].StackCount == 750 && meatRows[1].StackCount == 75,
+                   string.Join(", ", meatRows.ConvertAll(x => $"{x.DefName} x{x.StackCount}"))));
+
+            KmhThingPayload quest = Meat("Meat_Human", 5, 60, "q");
+            quest.ScribeXml = quest.ScribeXml.Replace("<rotProg>", "<questTags><li>selftest</li></questTags><rotProg>");
+            r.Add(("Items: meat stacks that differ only in when they spawned merge on deposit; a quest's meat does not",
+                   KmhItemSafety.CanMergeFungible(meat[0], meat[7]) && KmhItemSafety.CanMergeFungible(meat[3], meat[4])
+                   && !KmhItemSafety.CanMergeFungible(meat[0], quest) && !KmhItemSafety.CanMergeFungible(meat[0], meat[10]),
+                   "spawnedTick, despawnedTick, tickDelta and beenRevealed are per stack; questTags are what the item is"));
+
+            // As the game scribes a meal (KmhThingScribe: <kmhthing><t>); the crate holds a meal of its own.
+            string MealXml(string ingredients, long rot) =>
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<kmhthing>\n\t<t Class=\"ThingWithComps\">\n\t\t<def>MealSimple</def>\n\t\t<id>MealSimple4410</id>\n"
+              + $"\t\t<stackCount>10</stackCount>\n\t\t<rotProg>{rot}</rotProg>\n\t\t<ingredients>\n{ingredients}\t\t</ingredients>\n\t</t>\n</kmhthing>";
+            string Li(params string[] defs) => string.Concat(defs.Select(d => $"\t\t\t<li>{d}</li>\n"));
+            string crate = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<kmhthing>\n\t<t Class=\"Building_Crate\">\n\t\t<def>Crate</def>\n\t\t<innerContainer>\n"
+                         + "\t\t\t<innerList>\n\t\t\t\t<li>\n\t\t\t\t\t<def>MealSimple</def>\n\t\t\t\t\t<rotProg>777</rotProg>\n\t\t\t\t\t<ingredients>\n\t\t\t\t\t\t<li>Meat_Human</li>\n\t\t\t\t\t</ingredients>\n"
+                         + "\t\t\t\t</li>\n\t\t\t</innerList>\n\t\t</innerContainer>\n\t</t>\n</kmhthing>";
+            string[] rice = KmhItemFacts.IngredientsOf(MealXml(Li("RawRice", "Meat_Cow", "RawRice", "Rice&lt;color=red&gt;"), 0));
+            r.Add(("Facts: a meal's ingredients come from its own saved state, not from what an item holds; odd names are dropped",
+                   rice.SequenceEqual(new[] { "RawRice", "Meat_Cow" }) && KmhItemFacts.IngredientsOf(crate).Length == 0
+                   && KmhItemFacts.IngredientsOf("<kmhthing><t><def>Steel</def></t></kmhthing>").Length == 0,
+                   $"meal [{string.Join(",", rice)}], crate [{string.Join(",", KmhItemFacts.IngredientsOf(crate))}]"));
+
+            KmhItemFacts mixedRot = meatRows.Count > 0 ? meatRows[0].Facts : null;
+            r.Add(("Facts: a row of mixed freshness shows its least and most rotten stack, not its first stack's",
+                   mixedRot != null && mixedRot.RotMin == 0 && mixedRot.RotMax == 9009 && mixedRot.Ingredients == null && meatRows[1].Facts?.RotMin == 500,
+                   mixedRot == null ? "no facts" : $"rot {mixedRot.RotMin}..{mixedRot.RotMax}"));
+
+            KmhThingPayload Meal(string ingredients, long rot, string fp) => new KmhThingPayload
+            {
+                DefName = "MealSimple", StackCount = 10, Mergeable = true, Splittable = true, RotProgressTicks = rot, Fingerprint = fp,
+                ScribeXml = MealXml(ingredients, rot),
+            };
+            var meals = new List<KmhThingPayload> { Meal(Li("RawRice"), 6000, "r1"), Meal(Li("Meat_Human"), 100, "h1"), Meal(Li("RawRice"), 9000, "r2") };
+            List<KmhThingPayload> mealRows = Features.Treasury.TreasuryStore.GroupForDisplay(meals);
+            KmhThingPayload riceRow = mealRows.FirstOrDefault(x => x.Facts?.Ingredients?.Contains("RawRice") == true);
+            r.Add(("Facts: meals of different ingredients are separate rows, each naming what it is made of",
+                   mealRows.Count == 2 && riceRow != null && riceRow.StackCount == 20 && riceRow.Facts.RotMin == 6000 && riceRow.Facts.RotMax == 9000
+                   && mealRows.Any(x => x.Facts?.Ingredients?.SequenceEqual(new[] { "Meat_Human" }) == true),
+                   string.Join("; ", mealRows.Select(x => $"x{x.StackCount} [{string.Join(",", x.Facts?.Ingredients ?? new List<string>())}]"))));
+
+            string[] Many(int from, int n) => Enumerable.Range(from, n).Select(i => "Modded_" + i).ToArray();
+            var wide = new List<KmhThingPayload> { Meal(Li(Many(0, 10)), 0, "w1"), Meal(Li(Many(10, 10)), 0, "w2"), Meal(Li(Many(20, 10)), 0, "w3") };
+            r.Add(("Facts: a row names at most 24 ingredients, however many its stacks or a modded meal hold",
+                   KmhItemFacts.IngredientsOf(MealXml(Li(Many(0, 30)), 0)).Length == KmhItemFacts.MaxIngredients
+                   && KmhItemFacts.Of(wide)?.Ingredients?.Count == KmhItemFacts.MaxIngredients,
+                   $"one meal {KmhItemFacts.IngredientsOf(MealXml(Li(Many(0, 30)), 0)).Length}, three stacks {KmhItemFacts.Of(wide)?.Ingredients?.Count}"));
+
+            var listing = new Features.Marketplace.Dto.MarketplaceListing { ItemDefName = "MealSimple", EscrowPayloads = new List<KmhThingPayload> { meals[0], meals[2] } };
+            var shownListing = Features.Marketplace.MarketplaceStore.CopyForTest(listing);
+            var auction = new Features.Auctions.Dto.AuctionDto { ItemDefName = "MealSimple", EscrowPayloads = new List<KmhThingPayload> { meals[1] } };
+            var shownAuction = Features.Auctions.AuctionStore.CopyForTest(auction);
+            var mail = new Features.Mail.Dto.MailMessage { AttachedPayloads = new List<KmhThingPayload> { meals[1] } };
+            var shownMail = Features.Mail.MailStore.ForView(mail);
+            r.Add(("Facts: listings, auctions and mail carry the escrowed goods' ingredients and freshness, without the blobs",
+                   shownListing.EscrowPayloads == null && shownListing.ItemFacts?.Ingredients?.SequenceEqual(new[] { "RawRice" }) == true
+                   && shownListing.ItemFacts.RotMin == 6000 && shownListing.ItemFacts.RotMax == 9000
+                   && shownAuction.ItemFacts?.Ingredients?.SequenceEqual(new[] { "Meat_Human" }) == true
+                   && shownMail.AttachedPayloads?[0].Facts?.Ingredients?.SequenceEqual(new[] { "Meat_Human" }) == true
+                   && string.IsNullOrEmpty(shownMail.AttachedPayloads[0].ScribeXml), ""));
+
+            string storedJson = Newtonsoft.Json.JsonConvert.SerializeObject(new { vault = meals, listing, auction });
+            r.Add(("Facts: never stored - the stored stacks, listing and auction serialise without them",
+                   !storedJson.Contains("\"facts\"") && !storedJson.Contains("\"item_facts\"") && listing.ItemFacts == null && meals.All(m => m.Facts == null)
+                   && listing.EscrowPayloads.Count == 2, ""));
+
+            var forged = Meal(Li("RawRice"), 10, "f1");
+            forged.Facts = new KmhItemFacts { Ingredients = new List<string> { "Ambrosia" }, RotMin = 0, RotMax = 0 };
+            bool validated = KmhItemSafety.ValidatePayload(forged);
+            r.Add(("Facts: facts a client sends with a deposit are dropped; the server derives them from the blob",
+                   validated && forged.Facts == null, $"valid={validated} facts={(forged.Facts == null ? "dropped" : "kept")}"));
+
+            // A stack stored by v1.4.0: no rot, mergeable, splittable or facts fields.
+            var v140 = Newtonsoft.Json.JsonConvert.DeserializeObject<KmhThingPayload>(
+                "{\"schema_version\":1,\"def_name\":\"MealFine\",\"stuff_def_name\":\"\",\"stack_count\":4,\"hit_points\":-1,\"max_hit_points\":-1,\"quality\":0,"
+              + "\"tainted\":false,\"scribe_xml\":\"<kmhthing><t><def>MealFine</def><ingredients><li>RawCorn</li><li>Meat_Pig</li></ingredients></t></kmhthing>\","
+              + "\"fidelity\":\"full\",\"display_label\":\"fine meal\",\"market_value\":80,\"fingerprint\":\"v140a\",\"legacy\":false,\"warnings\":[]}");
+            KmhItemFacts v140Facts = Features.Treasury.TreasuryStore.GroupForDisplay(new List<KmhThingPayload> { v140 })[0].Facts;
+            KmhThingPayload Old(string xml, long rot = -1) => new KmhThingPayload { DefName = "Meat_Cow", StackCount = 30, RotProgressTicks = rot, ScribeXml = xml };
+            const string agedMeat = "<kmhthing><t><def>Meat_Cow</def><rotProg>4500.4</rotProg></t></kmhthing>";
+            KmhItemFacts aged = KmhItemFacts.Of(new[] { Old(agedMeat) });
+            KmhItemFacts stored = KmhItemFacts.Of(new[] { Old(agedMeat, 100) });
+            KmhItemFacts gear = KmhItemFacts.Of(new[] { Old("<kmhthing><t><def>Gun_Revolver</def><health>80</health></t></kmhthing>") });
+            r.Add(("Facts: a v1.4.0 stack shows its ingredients and the freshness its saved state is delivered with; gear tells nothing",
+                   v140Facts?.Ingredients?.SequenceEqual(new[] { "RawCorn", "Meat_Pig" }) == true && v140Facts.RotMin == 0 && v140Facts.RotMax == 0
+                   && aged?.RotMin == 4500 && aged.RotMax == 4500 && aged.Ingredients == null && stored?.RotMin == 100 && stored.RotMax == 100
+                   && gear == null && KmhItemFacts.RotOf(crate) == -1
+                   && KmhItemFacts.Of(new[] { new KmhThingPayload { DefName = "Steel", StackCount = 5 } }) == null,
+                   $"v140 {v140Facts?.RotMin}..{v140Facts?.RotMax} aged {aged?.RotMin} stored {stored?.RotMin} gear {(gear == null ? "none" : "facts")}"));
+
             r.Add(("Treasury: the same item in different stuff or quality stays separate",
                    Features.Treasury.TreasuryStore.GroupForDisplay(new List<KmhThingPayload>
                    {

@@ -229,7 +229,7 @@ namespace KMHServerAddon.Features.Media
         internal static IReadOnlyList<string> ProbeArguments(string watchUrl)
             => new List<string>
             {
-                "--ignore-config", "-q", "--no-warnings", "--no-playlist", "--skip-download",
+                "--ignore-config", "-q", "--no-playlist", "--skip-download",
                 "--print", "%(duration)s",
                 "--print", "%(title)s",
                 "--", watchUrl ?? "",
@@ -241,7 +241,7 @@ namespace KMHServerAddon.Features.Media
                                                              string ffmpeg, int maxFileMB)
             => new List<string>
             {
-                "--ignore-config", "-q", "--no-warnings", "--no-playlist",
+                "--ignore-config", "-q", "--no-playlist",
                 "--ffmpeg-location", ffmpeg ?? "",
                 "--max-filesize", maxFileMB + "M",
                 "--postprocessor-args", "ffmpeg:-movflags +faststart",
@@ -314,7 +314,7 @@ namespace KMHServerAddon.Features.Media
                 try { process.StandardInput.Close(); } catch { }
 
                 Task<string> stdout = process.StandardOutput.ReadToEndAsync();
-                Task<string> stderr = process.StandardError.ReadToEndAsync();
+                Task<string> stderr = Task.Run(() => KmhVideoTools.Head(process.StandardError, KmhVideoTools.StderrKeepChars));
 
                 if (!process.WaitForExit(timeoutMs))
                 {
@@ -330,7 +330,8 @@ namespace KMHServerAddon.Features.Media
                 }
 
                 if (process.ExitCode != 0)
-                    error = ForPlayer(Trim(stderr.Result.Length > 0 ? stderr.Result : "the video helper failed"));
+                    error = ForPlayer(Trim(stderr.Result.Length > 0 ? ErrorLine(stderr.Result) : "the video helper failed"));
+                else NoteWarnings(stderr.Result);
                 return stdout.Result;
             }
             catch (Exception ex) { error = ForPlayer(Trim(ex.GetBaseException().Message)); return ""; }
@@ -342,6 +343,33 @@ namespace KMHServerAddon.Features.Media
                     try { process.Dispose(); } catch { }
                 }
             }
+        }
+
+        // Warnings stay on so the owner hears "update yt-dlp" before playback breaks; the reason is the ERROR line, not them.
+        internal static string ErrorLine(string stderr)
+        {
+            string last = "";
+            foreach (string line in (stderr ?? "").Replace("\r", "").Split('\n'))
+                if (line.StartsWith("ERROR:", StringComparison.Ordinal)) last = line;
+            return last.Length > 0 ? last : stderr ?? "";
+        }
+
+        private static readonly HashSet<string> _warned = new HashSet<string>(StringComparer.Ordinal);
+
+        internal static bool FirstTimeWarned(string line)
+        {
+            lock (_warned)
+            {
+                if (_warned.Count >= 64 || !_warned.Add(line ?? "")) return false;
+                return true;
+            }
+        }
+
+        private static void NoteWarnings(string stderr)
+        {
+            foreach (string line in (stderr ?? "").Replace("\r", "").Split('\n'))
+                if (line.StartsWith("WARNING:", StringComparison.Ordinal) && FirstTimeWarned(line))
+                    ServerLog.Warn($"Video server: yt-dlp warns - {Trim(line)}{OwnerHint(line)}");
         }
 
         // yt-dlp starts ffmpeg, so killing only the helper leaves the merge running and the part-file growing.
@@ -383,7 +411,7 @@ namespace KMHServerAddon.Features.Media
         internal static string OwnerHint(string raw)
         {
             string t = raw ?? "";
-            if (Has(t, "requested format", "format is not available", "signature", "nsig", "http error 403", "unable to extract"))
+            if (Has(t, "requested format", "format is not available", "signature", "nsig", "http error 403", "unable to extract", "update yt-dlp", "out of date", "outdated"))
                 return " (yt-dlp is probably out of date: run Tools/get-media-tools with -Force, or FORCE=1 on Linux, then restart)";
             if (Has(t, "sign in to confirm", "not a bot")) return " (YouTube is refusing this server's address, common on datacentre hosts; Colony Nexus cannot work around it)";
             if (Has(t, "permission denied")) return " (the tool is not executable: chmod +x it, or run get-media-tools.sh with bash)";

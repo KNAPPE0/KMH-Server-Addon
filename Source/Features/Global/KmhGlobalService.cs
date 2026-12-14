@@ -381,6 +381,7 @@ namespace KMHServerAddon.Features.Global
         internal static readonly TimeSpan LeaderboardsInterval = TimeSpan.FromMinutes(5);
         private static string _publishedBoards;
         private static DateTime _boardsSentAt;
+        internal const string WithdrawnBoards = "withdrawn";
 
         internal static LeaderboardPublishBody BuildLeaderboards(List<Leaderboards.LeaderboardBoardDto> boards, int season, long seasonStartedUnix, long generatedUnix)
         {
@@ -423,14 +424,17 @@ namespace KMHServerAddon.Features.Global
         private static async Task PushLeaderboardsAsync(KmhGlobalClient client, CancellationToken ct)
         {
             GlobalConfig cfg = GlobalConfig.Current;
-            if (cfg == null || !cfg.PublishLeaderboards || BackendMode) return;
+            if (cfg == null || BackendMode) return;
             if (DateTime.UtcNow - _boardsSentAt < LeaderboardsInterval) return;
 
             DateTimeOffset now = DateTimeOffset.UtcNow;
-            LeaderboardPublishBody body = BuildLeaderboards(Leaderboards.LeaderboardEngine.BuildAll(), Seasons.SeasonStore.CurrentSeason,
-                Seasons.SeasonStore.SeasonStartedTicks > 0 ? new DateTimeOffset(Seasons.SeasonStore.SeasonStartedTicks, TimeSpan.Zero).ToUnixTimeSeconds() : 0,
-                now.ToUnixTimeSeconds());
-            string key = BoardsKey(body);
+            bool on = cfg.PublishLeaderboards;
+            long seasonStarted = Seasons.SeasonStore.SeasonStartedTicks > 0 ? new DateTimeOffset(Seasons.SeasonStore.SeasonStartedTicks, TimeSpan.Zero).ToUnixTimeSeconds() : 0;
+            // Switched off: one empty set per run takes down what Global still shows; names left there would outlive the choice.
+            LeaderboardPublishBody body = on
+                ? BuildLeaderboards(Leaderboards.LeaderboardEngine.BuildAll(), Seasons.SeasonStore.CurrentSeason, seasonStarted, now.ToUnixTimeSeconds())
+                : new LeaderboardPublishBody { Season = Seasons.SeasonStore.CurrentSeason, SeasonStartedUnix = seasonStarted, GeneratedUnix = now.ToUnixTimeSeconds() };
+            string key = on ? BoardsKey(body) : WithdrawnBoards;
             if (key == _publishedBoards) return;
 
             body.ServerId     = KmhServerIdentity.Id;
@@ -445,6 +449,12 @@ namespace KMHServerAddon.Features.Global
             if (r.Ok)
             {
                 _publishedBoards = key;
+                if (!on)
+                {
+                    _boardsPage = "";
+                    ServerLog.Info("Global: Global.PublishLeaderboards is off, so Colony Nexus was told to stop showing this server's standings.");
+                    return;
+                }
                 _boardsPage = PageFrom(cfg.BaseUrl, r.Body);
                 ServerLog.Info($"Global: leaderboards published ({body.Boards.Count} boards)" + (_boardsPage.Length > 0 ? $", shown at {_boardsPage}." : ", not shown on the website while this server is not listed."));
                 return;
@@ -643,7 +653,10 @@ namespace KMHServerAddon.Features.Global
                 return KmhGlobalRegistrar.NextRetrySeconds;
             }
 
-            ServerLog.Verbose($"Global: heartbeat refused ({result.ErrorCode}); retrying in {KmhGlobalRegistrar.NextRetrySeconds}s.");
+            // The owner hears each new reason once; otherwise a delisted server looks fine on the console.
+            if (KmhGlobalRegistrar.TakeRefusalWarning())
+                ServerLog.Warn("Global: " + KmhGlobalRegistrar.OwnerDiagnostic() + $" Retrying in {KmhGlobalRegistrar.NextRetrySeconds}s.");
+            else ServerLog.Verbose($"Global: heartbeat refused ({result.ErrorCode}); retrying in {KmhGlobalRegistrar.NextRetrySeconds}s.");
             return KmhGlobalRegistrar.NextRetrySeconds;
         }
 

@@ -24,6 +24,7 @@ namespace KMHServerAddon.AdminCommands
                     reply(fixes == 0 ? "Guild membership is consistent - nothing to repair."
                                      : $"Guild membership repaired: {fixes} entry(ies) reconciled.");
                     foreach (string n in notes) reply($"  {n}");
+                    if (fixes > 0) Maintenance.KmhRepush.All();
                     break;
                 }
                 default:

@@ -28,10 +28,11 @@ namespace KMHServerAddon.AdminCommands
             "RegisteredServerId", "LastSequence", "LastMetadataRevision", "SigningGeneration",
         };
 
-        // Console or file only, like any *Path: a settings grant must never redirect what the server dials or runs.
+        // Console or file only, like any *Path: a settings grant must never redirect what the server dials or runs, or widen
+        // the addresses it takes as its own.
         private static readonly HashSet<string> ConsoleOnlyNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "BaseUrl", "Url", "PublicHost", "PublicApiHost",
+            "BaseUrl", "Url", "PublicHost", "PublicApiHost", "JoinAddresses",
         };
 
         internal static bool IsServerOwned(string name) => !string.IsNullOrEmpty(name) && ServerOwned.Contains(name);

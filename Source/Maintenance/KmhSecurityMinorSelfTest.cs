@@ -275,10 +275,13 @@ namespace KMHServerAddon.Maintenance
                     Features.PlayerStats.PlayerStatsStore.EnsurePlayer(player);
                     bool realKnown = Known(player) && Known(player.ToUpperInvariant());
                     bool stored = Features.PlayerStats.PlayerStatsStore.KnownName(" 　" + player.ToUpperInvariant() + "\t ") == player;
-                    bool used = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Mail.MailHandler", "OnSend").Contains("KnownName")
-                             && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Guilds.GuildHandler", "OnInvite").Contains("KnownName");
-                    return (ghostRefused && realKnown && stored && used,
-                            $"ghostRefused={ghostRefused} realKnown={realKnown} storedSpelling={stored} handlersUseIt={used}");
+                    // The handlers' lookup also takes an RWT account (a season reset empties the standings), never a stranger.
+                    bool ghostRefusedByHandlers = Features.PlayerStats.PlayerStatsStore.KnownOrAccountName(ghost) == null
+                                               && Features.PlayerStats.PlayerStatsStore.KnownOrAccountName(player) == player;
+                    bool used = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Mail.MailHandler", "OnSend").Contains("KnownOrAccountName")
+                             && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Guilds.GuildHandler", "OnInvite").Contains("KnownOrAccountName");
+                    return (ghostRefused && realKnown && stored && ghostRefusedByHandlers && used,
+                            $"ghostRefused={ghostRefused} realKnown={realKnown} storedSpelling={stored} handlerLookupRefusesGhost={ghostRefusedByHandlers} handlersUseIt={used}");
                 }
                 finally { Features.PlayerStats.PlayerStatsStore.RemoveUser(player); }
             });
@@ -776,9 +779,10 @@ namespace KMHServerAddon.Maintenance
                     SubProtocol.KmhHandshakeHandler.HelloAckForTest(free, ack);
                     bool freeCompatible = SubProtocol.KmhHandshakeHandler.IsCompatible(free);
                     bool stops = StopsStart(false) && !StopsStart(true);
-                    bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Enforcement.EnforcementAdmission", "Install").Contains("Require");
+                    List<string> unrequired = KmhIlReader.InstallHooksNotRequired(typeof(Features.Enforcement.EnforcementAdmission));
+                    bool wired = unrequired.Count == 0;
                     return (installed && patched && held && !compatible && freeCompatible && stops && wired,
-                            $"installed={installed} prefix on RWT={patched} held={held} deniedCompatibleAfterAck={compatible} otherCompatible={freeCompatible} missingStopsStart={stops} required={wired}");
+                            $"installed={installed} prefix on RWT={patched} held={held} deniedCompatibleAfterAck={compatible} otherCompatible={freeCompatible} missingStopsStart={stops} required={wired}{(wired ? "" : " (" + string.Join(", ", unrequired) + ")")}");
                 }
                 finally { SubProtocol.KmhRouter.OutboundForTest = hadOut; harmony.UnpatchAll(id); }
             });
@@ -1770,7 +1774,7 @@ namespace KMHServerAddon.Maintenance
                     bool mailFirst = mailCalls.IndexOf("AllowSendLocked") >= 0 && mailCalls.IndexOf("AllowSendLocked") < mailCalls.IndexOf("EscrowGoods");
                     List<string> chatCalls = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Guilds.Patches.Patch_PM_Chat_GuildCommands", "HandleCommand");
                     bool chat = chatCalls.Contains("AllowChatCommand")
-                             && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Guilds.Patches.Patch_PM_Chat_GuildCommands", "HandleInvite").Contains("KnownName");
+                             && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Guilds.Patches.Patch_PM_Chat_GuildCommands", "HandleInvite").Contains("KnownOrAccountName");
 
                     bool ok = inviteOnce && letters && board && mailFirst && chat;
                     return (ok, $"repeatInviteNoOp={inviteOnce} lettersOncePerWindow={letters} boardChanges={allowed}/{Util.KmhTradeThrottle.MaxChangesPerWindow} "

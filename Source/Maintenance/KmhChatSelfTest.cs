@@ -129,14 +129,42 @@ namespace KMHServerAddon.Maintenance
                     bool dmUnseen    = ChatHandler.Canonical(me, ChatChannels.Dm(me, unseen)) == ChatChannels.Dm(me, unseen);
                     bool blockUnseen = ChatModerationStore.SetBlock(me, unseen, true, out string unseenWhy) && ChatModerationStore.IsBlocked(me, unseen);
                     bool stillNobody = ChatHandler.Canonical(me, ChatChannels.Dm(me, nobody)) == null && !ChatModerationStore.SetBlock(me, nobody, true, out _);
-                    r.Add(("Chat: a player with an account but not seen since a season reset can still be messaged and blocked",
-                           notInStandings && dmUnseen && blockUnseen && stillNobody,
+                    bool discordCannotWear = KmhChatDiscordBridge.NameTaken(unseen) && !KmhChatDiscordBridge.NameTaken(nobody);
+                    r.Add(("Chat: a player with an account but not seen since a season reset can still be messaged and blocked, and no Discord name passes for them",
+                           notInStandings && dmUnseen && blockUnseen && stillNobody && discordCannotWear,
                            $"absentFromStandings={notInStandings} dm={dmUnseen} block={blockUnseen} ({unseenWhy ?? "ok"}) unknownStillRefused={stillNobody}"));
                 }
                 finally
                 {
                     Features.Identity.StaffRegistry.AccountsForTest(null);
                     ChatModerationStore.SetBlock(me, unseen, false, out _);
+                }
+
+                // An unlinked Discord member has no account; the name their bridged line showed is what gets blocked.
+                string fromDiscord = me + "-dc (Discord)", linkedGhost = me + "-ghost";
+                ChatMessage dcLine = ChatStore.PostForTest(fromDiscord, ChatChannels.Server, "selftest discord line", "discord", senderVerified: false);
+                ChatMessage ghostLine = ChatStore.PostForTest(linkedGhost, ChatChannels.Server, "selftest linked line", "discord", senderVerified: true);
+                string animRef = ChatDiscordMedia.MakeRef(111000000000000001, 222000000000000002, 333000000000000003);
+                ChatMessage animLine = ChatStore.Post(me + "-dc2 (Discord)", ChatChannels.Server, "(image)", null, "discord", out _, false,
+                    "https://cdn.discordapp.com/attachments/111000000000000001/333000000000000003/anim.webp?ex=1&is=2&hm=3", animRef);
+                try
+                {
+                    bool refFound = animLine != null && animLine.MediaId.Length > 0
+                                    && ChatStore.MediaRefOfMediaId(animLine.MediaId, out string animChannel) == animRef && animChannel == ChatChannels.Server
+                                    && ChatStore.MediaRefOfMediaId("selftest-no-such-id", out _) == "";
+                    r.Add(("Chat: a converted Discord image's message is found by its media id, so an expired link can be re-signed", refFound,
+                           animLine == null ? "not posted" : $"media id '{animLine.MediaId}'"));
+                    bool blocksDiscord = dcLine != null && ChatModerationStore.SetBlock(me, fromDiscord, true, out _) && ChatModerationStore.IsBlocked(me, fromDiscord);
+                    bool ghostRefused = ghostLine != null && !ChatModerationStore.SetBlock(me, linkedGhost, true, out _);
+                    r.Add(("Chat: an unlinked Discord member on a recent bridged line can be blocked; an unknown name still cannot",
+                           blocksDiscord && ghostRefused, $"discord name={blocksDiscord} unknown verified name refused={ghostRefused}"));
+                }
+                finally
+                {
+                    ChatModerationStore.SetBlock(me, fromDiscord, false, out _);
+                    if (dcLine != null) ChatStore.Remove(ChatChannels.Server, dcLine.Id);
+                    if (ghostLine != null) ChatStore.Remove(ChatChannels.Server, ghostLine.Id);
+                    if (animLine != null) ChatStore.Remove(ChatChannels.Server, animLine.Id);
                 }
 
                 // Owner switch off: nothing enforced, nothing deleted, unblocking still works, switching back restores.

@@ -93,6 +93,15 @@ namespace KMHServerAddon.Features.Chat
             return outList;
         }
 
+        // An unlinked Discord member has no account here; the name a recent bridged line showed is what a player blocks.
+        internal static bool IsRecentDiscordSender(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            foreach (ChatMessage m in Recent(ChatChannels.Server))
+                if (m.Origin == "discord" && !m.SenderVerified && string.Equals(m.FromUsername, name, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
         // A guild's history, in any casing of its name, goes with the guild: a new one under that name is a stranger.
         public static int ClearGuildChannel(string guildName)
         {
@@ -118,6 +127,19 @@ namespace KMHServerAddon.Features.Chat
                     foreach (ChatMessage m in kv.Value)
                         if (m != null && string.Equals(m.MediaRef, mediaRef, StringComparison.Ordinal)) return kv.Key;
             }
+            return "";
+        }
+
+        // The bridged reference behind a resolver id, from the server's own records: no client names it.
+        internal static string MediaRefOfMediaId(string mediaId, out string channel)
+        {
+            channel = "";
+            if (string.IsNullOrEmpty(mediaId)) return "";
+            lock (_lock)
+                foreach (KeyValuePair<string, List<ChatMessage>> kv in _byChannel)
+                    foreach (ChatMessage m in kv.Value)
+                        if (m != null && !string.IsNullOrEmpty(m.MediaRef) && string.Equals(m.MediaId, mediaId, StringComparison.Ordinal))
+                        { channel = kv.Key; return m.MediaRef; }
             return "";
         }
 

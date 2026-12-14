@@ -92,8 +92,11 @@ namespace KMHServerAddon.Features.Discord
         internal static string RelayLine(string username, string message)
             => $"**{DiscordText.SafeName(username)}**: {DiscordText.SafeRelayBody(message)}";
 
+        internal static int AskedForTest;
+
         public static void RelayDiscordToInGame(string displayName, string message)
         {
+            System.Threading.Interlocked.Increment(ref AskedForTest);
             if (!IsEnabled)                                                          return;
             if (string.IsNullOrEmpty(displayName) || string.IsNullOrEmpty(message))  return;
 

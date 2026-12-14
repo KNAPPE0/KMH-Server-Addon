@@ -38,6 +38,10 @@ if (-not (Test-Path $releases)) {
 }
 
 $version = Get-ProjectVersion -ProjectPath $project
+# Where these assets are published; the setup scripts download from it, so a later build of one version never fetches an earlier one.
+$tagMatch = Select-String -Path $project -Pattern "<ReleaseTag>([^<]+)</ReleaseTag>" -List
+$releaseTag = if ($tagMatch) { $tagMatch.Matches[0].Groups[1].Value } else { "v$version" }
+if ($releaseTag -cnotmatch "^v$([regex]::Escape($version))(-rel[0-9]+)?$") { throw "ReleaseTag '$releaseTag' is not v$version or v$version-rel<n>." }
 
 $existing = @(Get-ChildItem $releases -File -ErrorAction SilentlyContinue |
     Where-Object {
@@ -184,14 +188,14 @@ Write-Host "==== Admission hook verification ====" -ForegroundColor Cyan
 
 Write-Host ""
 Write-Host "==== Setup bootstrap scripts ====" -ForegroundColor Cyan
-& (Join-Path $PSScriptRoot "New-SetupBootstrap.ps1") -ReleaseDir $releases -Version $version
+& (Join-Path $PSScriptRoot "New-SetupBootstrap.ps1") -ReleaseDir $releases -Version $version -Tag $releaseTag
 
 Write-Host ""
 Write-Host "==== Windows setup program ====" -ForegroundColor Cyan
-& (Join-Path $PSScriptRoot "New-SetupInstaller.ps1") -ReleaseDir $releases -Version $version
+& (Join-Path $PSScriptRoot "New-SetupInstaller.ps1") -ReleaseDir $releases -Version $version -Tag $releaseTag
 
 Write-Host ""
-Write-Host "[release] Done. Upload these assets to the GitHub release:" -ForegroundColor Green
+Write-Host "[release] Done. Upload these assets to the GitHub release ${releaseTag}:" -ForegroundColor Green
 Get-ChildItem $releases -File |
     Where-Object {
         $_.Name -like "KMH-ColonyNexus-ServerAddon-v$version-*.zip" -or
@@ -205,4 +209,4 @@ Get-ChildItem $releases -File |
     }
 
 Write-Host ""
-Write-Host "[release] Done: v$version."
+Write-Host "[release] Done: v$version ($releaseTag)."

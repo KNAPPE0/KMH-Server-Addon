@@ -33,6 +33,99 @@ namespace KMHServerAddon.Maintenance
             var r = new List<(string, bool, string)>();
             void Check(string name, Func<(bool ok, string detail)> probe) => Diagnostics.KmhSelfTestResult.Check(r, name, probe);
 
+            // I-176: a package or backup path never names a drive or stream, and no write lands outside the folder.
+            Check("Setup: a package path with a drive or stream colon is refused, and no extract escapes its folder", () =>
+            {
+                string root = Path.Combine(Path.GetTempPath(), "kmh-inside-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+                bool colons = !Setup.SetupBackup.SafeRelative("C:evil.dll") && !Setup.SetupBackup.SafeRelative("KMH-Data/x.json:stream")
+                           && Setup.SetupBackup.SafeRelative("KMH-Data/Config/Mods.json");
+                bool escape;
+                try { Setup.SetupBackup.Inside(root, "../outside.dll"); escape = true; } catch (Setup.SetupAbort) { escape = false; }
+                bool inside = Setup.SetupBackup.Inside(root, "Tools/ffmpeg").StartsWith(Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase);
+                return (colons && !escape && inside, $"colons refused={colons} escape refused={!escape} inside kept={inside}");
+            });
+
+            Check("Backup: a setup backup leaves out the media cache, debug logs and snapshots, and a setup restore carries them across", () =>
+            {
+                string dir = Scratch("setup-zip");
+                try
+                {
+                    void Put(string rel, string text) { string f = Path.Combine(dir, rel); Directory.CreateDirectory(Path.GetDirectoryName(f)); File.WriteAllText(f, text); }
+                    Put("KMH-Data/Players/a.json", "{}"); Put("KMH-Data/MediaCache/v.mp4", "x"); Put("KMH-Data/Debug/d.log", "x");
+                    Put("KMH-Data/Snapshots/s.json", "new"); Put("Configs/c.json", "{}");
+                    string zip;
+                    using (var io = new Setup.SetupIo(Newtonsoft.Json.Linq.JObject.Parse("{}"), true))
+                        zip = Setup.SetupBackup.Backup(dir, io, "selftest", new Dictionary<string, string>());
+                    var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    using (var z = System.IO.Compression.ZipFile.OpenRead(zip)) foreach (var e in z.Entries) names.Add(e.FullName);
+                    bool lean = names.Contains("KMH-Data/Players/a.json") && names.Contains("Configs/c.json")
+                             && !names.Contains("KMH-Data/MediaCache/v.mp4") && !names.Contains("KMH-Data/Debug/d.log") && !names.Contains("KMH-Data/Snapshots/s.json");
+                    // As after a restore: the moved-aside data holds the archive, the restored data an older copy of one file.
+                    string parked = Path.Combine(dir, "parked");
+                    Put("parked/KMH-Data/Snapshots/s.json", "moved"); Put("parked/KMH-Data/Snapshots/t.json", "moved"); Put("parked/KMH-Data/Players/a.json", "aside");
+                    File.WriteAllText(Path.Combine(dir, "KMH-Data", "Snapshots", "s.json"), "restored");
+                    Setup.SetupBackup.CarryExcluded(dir, parked, null);
+                    bool carried = File.ReadAllText(Path.Combine(dir, "KMH-Data", "Snapshots", "s.json")) == "restored"
+                                && File.ReadAllText(Path.Combine(dir, "KMH-Data", "Snapshots", "t.json")) == "moved"
+                                && File.ReadAllText(Path.Combine(dir, "KMH-Data", "Players", "a.json")) == "{}";
+                    bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.Setup.SetupBackup", "RestoreData").Contains("CarryExcluded");
+                    return (lean && carried && wired, $"zip leaves them out {lean} ({names.Count} entries), restore carries the archive and overwrites nothing {carried}, restore wired {wired}");
+                }
+                finally { try { Directory.Delete(dir, true); } catch (Exception) { } }
+            });
+
+            Check("Backup: while a backup reads a file, a store can still replace it and a log can still append to it", () =>
+            {
+                string dir = Scratch("share");
+                try
+                {
+                    Directory.CreateDirectory(dir);
+                    string f = Path.Combine(dir, "store.json"), log = Path.Combine(dir, "h.jsonl");
+                    File.WriteAllText(f, "old"); File.WriteAllText(log, "a\n");
+                    string replaced = "no", appended = "no", read = "";
+                    using (FileStream s = KmhDataBackup.OpenForCopy(f))
+                    using (FileStream l = KmhDataBackup.OpenForCopy(log))
+                    {
+                        // The store's own save, not a bare File.Move: Windows refuses the plain rename while the copy reads.
+                        try { replaced = JsonFileStore.SaveText(f, "new", JsonFileStore.NextSequence()) ? "yes" : "save failed"; }
+                        catch (Exception ex) { replaced = ex.GetType().Name; }
+                        if (replaced != "yes") JsonFileStore.ClearFailureStateForTest();
+                        try { File.AppendAllText(log, "b\n"); appended = "yes"; } catch (Exception ex) { appended = ex.GetType().Name; }
+                        using (var rd = new StreamReader(s)) read = rd.ReadToEnd();
+                    }
+                    // The copy is a local function inside a closure, so every method of the type is read.
+                    bool wired = false;
+                    var types = new List<Type> { typeof(KmhDataBackup) };
+                    for (int i = 0; i < types.Count && i < 64; i++)
+                        types.AddRange(types[i].GetNestedTypes(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic));
+                    foreach (Type t in types)
+                        foreach (System.Reflection.MethodInfo m in t.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
+                                     | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly))
+                            if (m.Name != "OpenForCopy")
+                                foreach (System.Reflection.MethodBase c in KmhIlReader.Targets(m)) if (c.Name == "OpenForCopy") wired = true;
+                    bool ok = replaced == "yes" && appended == "yes" && read == "old" && File.ReadAllText(f) == "new" && wired;
+                    return (ok, $"replace during read: {replaced}, append: {appended}, copy read '{read}', live now '{File.ReadAllText(f)}', backup uses it {wired}");
+                }
+                finally { try { Directory.Delete(dir, true); } catch (Exception) { } JsonFileStore.ForgetDeleted(Path.Combine(dir, "store.json")); }
+            });
+
+            Check("Backup: day-old backup name claims are swept, a fresh one stays, and every reservation sweeps", () =>
+            {
+                string dir = Scratch("claims");
+                try
+                {
+                    Directory.CreateDirectory(dir);
+                    string old = Path.Combine(dir, "20000101-000000-old"), fresh = Path.Combine(dir, "20000101-000001-fresh");
+                    File.WriteAllText(old, ""); File.WriteAllText(fresh, "");
+                    File.SetLastWriteTimeUtc(old, DateTime.UtcNow.AddDays(-2));
+                    int n = KmhDataBackup.PruneClaims(dir, DateTime.UtcNow.AddDays(-1));
+                    bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.Persistence.KmhDataBackup", "ReserveDir").Contains("PruneClaims");
+                    bool ok = n == 1 && !File.Exists(old) && File.Exists(fresh) && wired;
+                    return (ok, $"removed={n} old gone={!File.Exists(old)} fresh kept={File.Exists(fresh)} reserve sweeps={wired}");
+                }
+                finally { try { Directory.Delete(dir, true); } catch (Exception) { } }
+            });
+
             // KMH-Data may own a manifest.txt; overwriting it leaves the backup unverifiable, so no migration can run.
             Check("Backup: a file KMH-Data owns is never overwritten by the backup's own manifest", () =>
             {
@@ -200,14 +293,14 @@ namespace KMHServerAddon.Maintenance
             {
                 // A backup holds no copy of these, so deleting them on rollback is pure loss - including its own Debug log.
                 var carried = new List<string>();
-                foreach (string folder in new[] { "Snapshots", "Debug", "Support", "MediaCache" })
+                foreach (string folder in new[] { "Snapshots", "Debug", "Support", "MediaCache", "Tools" })
                 {
                     string probe = Path.Combine(KmhDataPaths.Folder, folder, "probe.txt");
                     if (KmhDataBackup.WouldBackUp(probe)) return (false, $"{folder} is backed up after all - this test is out of date");
                     if (KmhDataBackup.SurvivesRestore(probe)) carried.Add(folder);
                 }
-                bool ok = carried.Count == 4;
-                return (ok, ok ? "Snapshots, Debug, Support and MediaCache all survive a rollback"
+                bool ok = carried.Count == 5;
+                return (ok, ok ? "Snapshots, Debug, Support, MediaCache and Tools all survive a rollback"
                               : "carried across: " + string.Join(", ", carried));
             });
 
@@ -360,7 +453,7 @@ namespace KMHServerAddon.Maintenance
             Check("Backup: a server installed under a folder named Debug or Support still backs up its data", () =>
             {
                 var lost = new List<string>();
-                foreach (string ancestor in new[] { "Debug", "Support", "Snapshots", "MediaCache" })
+                foreach (string ancestor in new[] { "Debug", "Support", "Snapshots", "MediaCache", "Tools" })
                 {
                     string root = Path.Combine(Path.GetTempPath(), ancestor, "srv", "KMH-Data");
                     string live = Path.Combine(root, "Treasury", "Treasury.json");
@@ -699,6 +792,31 @@ namespace KMHServerAddon.Maintenance
                     bool ok = cleanRuns && damagedWaits && gated;
                     return (ok, ok ? "runs on intact data, waits on damaged data, and every pass sits behind the gate"
                                   : $"runsWhenClean={cleanRuns}, waitsWhenDamaged={damagedWaits}, passesBehindGate={gated}");
+                }
+                finally
+                {
+                    JsonFileStore.DamageMarkerOverrideForTest = had;
+                    try { File.Delete(marker); } catch { }
+                }
+            });
+
+            // I-171: after a downgrade and return the advice names the import, never a restore that undoes newer saves.
+            Check("Damage advice: a Treasury.json left by an older build names the import, not a restore", () =>
+            {
+                string marker = Path.Combine(Path.GetTempPath(), "kmh-damage-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".txt");
+                string had = JsonFileStore.DamageMarkerOverrideForTest;
+                try
+                {
+                    JsonFileStore.DamageMarkerOverrideForTest = marker;
+                    File.WriteAllText(marker, "Treasury/Treasury.json could not be read");
+                    JsonFileStore.DamageReported(out string plain);
+                    File.WriteAllText(marker, "Treasury (Treasury.json): a single-file Treasury.json sits beside the vault store ... Adopt it with '"
+                                            + JsonFileStore.LegacyTreasuryCommand + "' at the console");
+                    JsonFileStore.DamageReported(out string legacy);
+                    string fix = AdminCommands.KmhDoctor.Collect().Find(f => (f.Text ?? "").StartsWith("A KMH-Data file is damaged", StringComparison.Ordinal)).Fix ?? "";
+                    bool ok = plain.Contains("Restore the listed") && legacy.Contains(JsonFileStore.LegacyTreasuryCommand)
+                              && !legacy.Contains("Restore the listed") && fix.Contains(JsonFileStore.LegacyTreasuryCommand) && !fix.Contains("kmh restore");
+                    return (ok, $"plain='{plain}' legacy='{legacy}' doctor fix='{fix}'");
                 }
                 finally
                 {

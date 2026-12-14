@@ -124,7 +124,7 @@ namespace KMHServerAddon.Features.Guilds.Patches
         {
             if (parts.Length < 3) { Reply(client, "Usage: /kmh guild invite <username>"); return; }
             // A notice queued under a name nobody plays under is never drained.
-            string target = Features.PlayerStats.PlayerStatsStore.KnownName(parts[2]);
+            string target = Features.PlayerStats.PlayerStatsStore.KnownOrAccountName(parts[2]);
             if (target == null) { Reply(client, "Nobody by that name has played on this server."); return; }
             if (GuildStore.Invite(username, target, out string gname, out string err, out bool already))
             {

@@ -71,6 +71,45 @@ namespace KMHServerAddon.Extensibility
                 return (during == 1 && kept == 1 && after == 0, $"whileRegistering={during} afterLoad={kept} afterUnsubscribe={after}");
             });
 
+            // I-123: the ban follows the Discord account into extension commands, as it does into every core command.
+            r.Check("Extensions: a Discord command reaches an extension as nobody while a banned account still names that Discord", () =>
+            {
+                var links = Features.LinkedAccounts.LinkedAccountsStore.SnapshotForTest();
+                List<BanEntry> bans = BanStore.SnapshotForTest();
+                string cmd = "selftest-ext-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                const ulong Discord = 990_000_000_000_123UL;
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                Features.LinkedAccounts.GlobalDiscordLink Link(string gid) => new Features.LinkedAccounts.GlobalDiscordLink
+                    { GlobalId = gid, DiscordId = Discord.ToString(), DiscordUsername = "probe", AccountVerifiedAtUnix = now - 60,
+                      DiscordCheckedAtUnix = now - 60, Consent = Features.LinkedAccounts.GlobalDiscordLink.Accepted };
+                string seen = null;
+                string Dispatch()
+                {
+                    seen = null;
+                    Features.Discord.DiscordExtensionCommands.TryDispatch(new Features.Discord.KmhDiscordMessage
+                        { Author = new Features.Discord.KmhDiscordUser { Id = Discord } }, cmd, new[] { cmd });
+                    return seen;
+                }
+                try
+                {
+                    Features.Discord.DiscordExtensionCommands.Register("selftest", cmd, c => seen = c.LinkedUsername);
+                    Features.LinkedAccounts.LinkedAccountsStore.SetGlobalLink("selftest_ext_dave", Link(new string('2', 32)));
+                    string clean = Dispatch();
+                    BanStore.Add(new BanEntry { Username = "selftest_ext_banned", Reason = "selftest", AtUnix = now }, out _);
+                    var paused = Link(new string('1', 32));
+                    paused.SuspendedAtUnix = now;
+                    Features.LinkedAccounts.LinkedAccountsStore.SetGlobalLink("selftest_ext_banned", paused);
+                    string banned = Dispatch();
+                    bool ok = clean == "selftest_ext_dave" && banned == "";
+                    return (ok, $"before the ban='{clean}' with a banned account naming the Discord='{banned}' (want '')");
+                }
+                finally
+                {
+                    Features.Discord.DiscordExtensionCommands.UnregisterForTest(cmd);
+                    BanStore.RestoreForTest(bans);
+                    Features.LinkedAccounts.LinkedAccountsStore.RestoreForTest(links);
+                }
+            });
             r.Check("SDK: a frozen account's value moves are refused with the real reason; unfrozen they go through", () =>
             {
                 string u = "kmh-selftest-sdkfreeze-" + Guid.NewGuid().ToString("N").Substring(0, 8);

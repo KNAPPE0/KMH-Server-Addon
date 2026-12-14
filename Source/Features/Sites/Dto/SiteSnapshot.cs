@@ -23,6 +23,8 @@ namespace KMHServerAddon.Features.Sites.Dto
         [JsonProperty("max_housing_bonus")]    public int MaxHousingBonus     { get; set; } = 4;
         [JsonProperty("production_bonus_pct")] public int ProductionBonusPct  { get; set; } = 10;
         [JsonProperty("max_production_pct")]   public int MaxProductionPct    { get; set; } = 30;
+        // Limits.WorkersPerPlayerPerSite, so the Assign button stops where JoinWorker refuses; 0 = no limit.
+        [JsonProperty("workers_per_player_site")] public int WorkersPerPlayerPerSite { get; set; } = 0;
     }
 
     // Echoes the request back, so a reply that lands after the player has typed on can be discarded.

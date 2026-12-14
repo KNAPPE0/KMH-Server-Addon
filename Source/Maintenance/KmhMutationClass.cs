@@ -16,6 +16,7 @@ namespace KMHServerAddon.Maintenance
             {
                 // Resolve a link for display; no authoritative state is written.
                 case SubProtocol.KmhProtocol.Kind.VideoResolve:
+                case SubProtocol.KmhProtocol.Kind.VideoPrepare:
                 case SubProtocol.KmhProtocol.Kind.ChatMediaRefresh:
                     return true;
 

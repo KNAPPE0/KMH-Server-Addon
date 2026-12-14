@@ -18,7 +18,9 @@
 param(
     [string]$ServerRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$ClientRoot = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'KMH-Patch'),
-    [switch]$WithoutGlobal
+    [switch]$WithoutGlobal,
+    # Deployment kits that hold systemd units (section 105); the server repo itself ships none.
+    [string[]]$UnitRoot = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -84,6 +86,11 @@ function Grep-Kinds($root, $pattern) {
     return $set
 }
 $srvHandlers = Grep-Kinds $serverSrc 'KmhRouter\.RegisterHandler\(\s*KmhProtocol\.Kind\.(\w+)'
+# The router answers a few kinds itself, ahead of the handler table (the RWT-connection market mark).
+$routerFile = Join-Path $serverSrc 'SubProtocol\KmhRouter.cs'
+if (Test-Path $routerFile) {
+    foreach ($mm in [regex]::Matches((Get-Content $routerFile -Raw), 'if \(env\.Kind == KmhProtocol\.Kind\.(\w+)\)\s*\{[^}]*\breturn;\s*\}')) { $srvHandlers = @($srvHandlers) + $mm.Groups[1].Value }
+}
 $cliHandlers = Grep-Kinds $clientSrc 'KmhDispatcher\.RegisterHandler\(\s*KmhProtocol\.Kind\.(\w+)'
 # Turned back into the reply it names where the envelope is first whole, so it never reaches a registered handler.
 $cliHandlers = @($cliHandlers) + @(Grep-Kinds $clientSrc 'if \(env\.Kind == KmhProtocol\.Kind\.(\w+)\)\s*return Replay\(')
@@ -444,6 +451,8 @@ if (-not (Test-Path $clearAllFile)) {
     foreach ($cf in $cacheFiles) {
         $name = $cf.BaseName
         if ($clearAllText -match [regex]::Escape("$name.Clear()")) { continue }
+        # Part of it is the account's, not the server's: Global Chat survives a switch, server chat does not.
+        if ($name -eq 'ChatCache' -and $clearAllText -match [regex]::Escape("$name.ClearServerChannels()")) { continue }
         if ($cacheExempt.ContainsKey($name)) {
             # An exemption must still be true: the named cache has to be reset SOMEWHERE on disconnect.
             $dc = Join-Path $clientSrc 'Patches\Patch_DisconnectionManager_KmhDisconnect.cs'
@@ -3063,6 +3072,7 @@ Section '71. Every localized string has a key, and the key exists'
 $langRoot71 = Join-Path (Split-Path $clientSrc -Parent) 'Languages'
 $bad71 = $false
 $used71 = @{}
+$seen71 = @{}
 
 # A raw <color=grey> is invalid XML, and RimWorld drops the WHOLE Keyed file it cannot parse; escape colour markup.
 $malformed71 = @()
@@ -3077,9 +3087,13 @@ if ($malformed71.Count -gt 0) {
 }
 # The self-test asserts the compiled fallback by asking for a key that must NOT exist, so its keys are fixtures.
 foreach ($f71 in (Get-ChildItem $clientSrc -Recurse -Filter *.cs | Where-Object { $_.FullName -notmatch '\\(obj|bin)\\' -and $_.Name -ne 'KmhSelfTest.cs' })) {
-    foreach ($m71 in [regex]::Matches((Get-Content $f71.FullName -Raw), 'KmhText\.Get\(\s*"([^"]+)"')) {
+    $src71 = Get-Content $f71.FullName -Raw
+    foreach ($m71 in [regex]::Matches($src71, 'KmhText\.Get\(\s*"([^"]+)"')) {
         $used71[$m71.Groups[1].Value] = $true
     }
+    # Keys reached other ways: lookup tables of (key, English), "KEY".Translate(), and a letter's prefix + "_Title".
+    foreach ($m71 in [regex]::Matches($src71, '"(KMH_[A-Za-z0-9_]+)"')) { $seen71[$m71.Groups[1].Value] = $true }
+    foreach ($m71 in [regex]::Matches($src71, '\bLetter\(\s*"(KMH_[A-Za-z0-9_]+)"')) { $seen71[$m71.Groups[1].Value + '_Title'] = $true }
 }
 
 function Keys-In($path) {
@@ -3097,7 +3111,7 @@ if ($used71.Count -gt 0) {
     $missingEn71 = @($used71.Keys | Where-Object { -not $en71.ContainsKey($_) })
     if ($missingEn71.Count) { Bad ("used in code but absent from English: " + ($missingEn71 -join ', ')); $bad71 = $true }
     # A key nobody uses is dead weight a translator still pays to translate.
-    $deadEn71 = @($en71.Keys | Where-Object { -not $used71.ContainsKey($_) })
+    $deadEn71 = @($en71.Keys | Where-Object { -not $used71.ContainsKey($_) -and -not $seen71.ContainsKey($_) })
     if ($deadEn71.Count) { Bad ("in English but used nowhere: " + ($deadEn71 -join ', ')); $bad71 = $true }
 }
 
@@ -3181,9 +3195,13 @@ if (-not (Test-Path $srvBody73)) {
     $chain73 = {
         param($path)
         $text = Get-Content $path -Raw
-        $m = [regex]::Match($text, 'Canonical\(\)\s*=>[\s\S]*?\.Build\(\)')
-        if (-not $m.Success) { return $null }
-        ,@([regex]::Matches($m.Value, '\.Add\(\s*([A-Za-z0-9_]+)') | ForEach-Object { $_.Groups[1].Value })
+        # The fixed fields sit in Current(); Canonical() adds the optional ones, hashed sets by the set's name.
+        $cur = [regex]::Match($text, 'Payload Current\(\)\s*=>[\s\S]*?;')
+        $can = [regex]::Match($text, 'public byte\[\] Canonical\(\)\s*\{[\s\S]*?\.Build\(\);')
+        if (-not $cur.Success -or -not $can.Success) { return $null }
+        $f = @([regex]::Matches($cur.Value, '\.Add\(\s*([A-Za-z0-9_]+)') | ForEach-Object { $_.Groups[1].Value })
+        $f += @([regex]::Matches($can.Value, '\.Add\(\s*(?:(?:Kmh)?CanonicalPayload\.HashSet\(\s*)?([A-Za-z0-9_]+)') | ForEach-Object { $_.Groups[1].Value })
+        ,$f
     }
     $srvChain73 = & $chain73 $srvBody73
     $gblChain73 = & $chain73 $gblBody73
@@ -4931,7 +4949,7 @@ else { Good '104: every translated line with arguments goes through KmhText.Get'
 # systemd reads the start limit only from [Unit]; elsewhere it is ignored and a crash loop restarts forever.
 Section '105. A systemd unit sets its start limit in [Unit]'
 $units105 = @(); $bad105 = @()
-foreach ($f105 in Get-ChildItem $ServerRoot -Recurse -File -Include '*.service', '*.socket', '*.timer', '*.sh', '*.ps1', '*.txt', '*.md' |
+foreach ($f105 in Get-ChildItem (@($ServerRoot) + $UnitRoot) -Recurse -File -Include '*.service', '*.socket', '*.timer', '*.sh', '*.ps1', '*.txt', '*.md' |
                   Where-Object { $_.FullName -notmatch '\\(bin|obj|\.git|\.vs)\\' }) {
     $lines105 = [System.IO.File]::ReadAllLines($f105.FullName)
     if (-not ($lines105 | Where-Object { $_ -match '^\s*\[(Service|Unit)\]\s*$' })) { continue }
@@ -4941,7 +4959,8 @@ foreach ($f105 in Get-ChildItem $ServerRoot -Recurse -File -Include '*.service',
         if ($lines105[$i105] -match '^\s*(StartLimit\w*)\s*=' -and $sect105 -ne 'Unit') { $bad105 += "$($f105.Name):$($i105 + 1) $($Matches[1]) in [$sect105]" }
     }
 }
-if ($units105.Count -eq 0) { Warn '105: found no systemd unit under the server repo' }
+if ($units105.Count -eq 0 -and $UnitRoot.Count -eq 0) { Good '105: the server repo ships no systemd unit; pass -UnitRoot <kit> to check a deployment kit' }
+elseif ($units105.Count -eq 0) { Warn "105: found no systemd unit under $($UnitRoot -join ', ')" }
 elseif ($bad105.Count -gt 0) { Bad "105: $($bad105 -join ', ') - systemd takes start limits from [Unit] (StartLimitIntervalSec is ignored anywhere else); move it there" }
 else { Good "105: $($units105 -join ', ') set every start limit in [Unit]" }
 

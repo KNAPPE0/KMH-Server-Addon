@@ -40,6 +40,11 @@ namespace KMHServerAddon.Features.Discord
             return true;
         }
 
+        internal static void UnregisterForTest(string command)
+        {
+            lock (_lock) _handlers.Remove((command ?? "").Trim().ToLowerInvariant());
+        }
+
         // A throwing handler is caught, or one bad extension would break the gateway message loop.
         public static bool TryDispatch(KmhDiscordMessage message, string cmd, string[] parts)
         {
@@ -77,12 +82,8 @@ namespace KMHServerAddon.Features.Discord
                 AuthorDisplay  = string.IsNullOrEmpty(message?.Author?.Display) ? message?.Author?.Username ?? "" : message.Author.Display;
                 AuthorId       = message?.Author?.Id ?? 0;
                 ChannelId      = message?.Channel?.Id ?? 0;
-                LinkedUsername = AuthorId != 0
-                    ? (DiscordIdentity.PlayerFor(AuthorId, DiscordIdentity.Act) ?? "")
-                    : "";
-                // An extension acts as this name, so a banned or frozen account reaches it as nobody.
-                if (Features.Moderation.BanGate.IsBannedAccount(LinkedUsername)
-                    || Features.Moderation.KmhEconomyGuard.IsFrozen(LinkedUsername)) LinkedUsername = "";
+                // An extension acts as this name, so a banned or frozen account, or a Discord a banned account names, reaches it as nobody.
+                LinkedUsername = DiscordCommandUtil.ActiveLinkedUser(AuthorId, DiscordIdentity.Act, "", out _) ?? "";
             }
 
             public string                Command        { get; }

@@ -34,6 +34,9 @@ namespace KMHServerAddon.Maintenance
                                   KmhJobKind.Infrastructure, TimeSpan.FromMinutes(5));
             KmhScheduler.Register("treasury-blob-sweep", TimeSpan.FromHours(6), () => Features.Treasury.TreasuryStore.SweepUnusedBlobs(),
                                   KmhJobKind.Infrastructure, TimeSpan.FromHours(1));
+            KmhScheduler.Register("ban-prune", TimeSpan.FromHours(24),
+                                  () => Features.Moderation.BanStore.PruneExpired(DateTimeOffset.UtcNow.ToUnixTimeSeconds()),
+                                  KmhJobKind.Infrastructure, TimeSpan.FromMinutes(5));
             KmhScheduler.Register("playerstats-save", Features.PlayerStats.PlayerStatsStore.SaveInterval,
                                   Features.PlayerStats.PlayerStatsStore.SaveIfDirty, KmhJobKind.Infrastructure,
                                   Features.PlayerStats.PlayerStatsStore.SaveInterval);
@@ -49,11 +52,28 @@ namespace KMHServerAddon.Maintenance
         internal static bool ShouldRetrySaves => Persistence.JsonFileStore.AnyStoreToRetry;
 
         // Value moves are what would have saved the store, so without this retry the freeze outlives the disk problem.
-        private static void RetryUnwritableStores()
+        private static void RetryUnwritableStores() => RetryIfDue(DateTime.UtcNow.Ticks, () => KmhDataFlush.FlushAll());
+
+        // Each retry rewrites every store, so one that keeps failing backs off to 5 minutes; a fresh failure is retried at once.
+        private static readonly object _retryLock = new object();
+        private static int _failedRetries;
+        private static long _nextRetryTicks;
+
+        internal static TimeSpan RetryDelayAfter(int failedRetries)
+            => TimeSpan.FromMinutes(Math.Min(5, 1 << Math.Min(Math.Max(failedRetries, 1) - 1, 3)));
+
+        internal static bool RetryIfDue(long now, Func<int> flush)
         {
-            if (!ShouldRetrySaves) return;
-            ServerLog.Warn("Persistence: retrying the stores that could not be written...");
-            KmhDataFlush.FlushAll();
+            lock (_retryLock)
+            {
+                if (!ShouldRetrySaves) { _failedRetries = 0; _nextRetryTicks = 0; return false; }
+                if (now < _nextRetryTicks) return false;
+                ServerLog.Warn("Persistence: retrying the stores that could not be written...");
+                flush();
+                if (ShouldRetrySaves) _nextRetryTicks = now + RetryDelayAfter(++_failedRetries).Ticks;
+                else { _failedRetries = 0; _nextRetryTicks = 0; }
+                return true;
+            }
         }
 
         internal static void TickForTest(long nowTicks) => Tick(nowTicks);

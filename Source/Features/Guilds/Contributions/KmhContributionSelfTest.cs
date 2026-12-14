@@ -32,6 +32,15 @@ namespace KMHServerAddon.Features.Guilds.Contributions
             var down = KmhContributions.Derive(new[] { Silver(100), Adjust(-40) });
             r.Add(("Contrib: adjustments are signed", up.Silver == 150 && down.Silver == 60, $"up {up.Silver}, down {down.Silver}"));
 
+            // Every donation rewrote an ever-growing file; a reload keeps only the window a clawback can still use.
+            string tag = System.Guid.NewGuid().ToString("N").Substring(0, 8), g = "selftest prune " + tag, p = "selftest_prune_" + tag;
+            KmhGuildContributionLedger.RecordAtForTest(g, p, 7, System.DateTime.UtcNow - KmhGuildContributionLedger.KeepFor - System.TimeSpan.FromDays(1));
+            KmhGuildContributionLedger.RecordSilver(g, p, 5);
+            KmhGuildContributionLedger.LoadFromDisk();
+            List<KmhGuildContribution> left = KmhGuildContributionLedger.ForPlayer(g, p);
+            r.Add(("Contrib: a reload drops records older than the keep window and keeps recent ones",
+                left.Count == 1 && left[0].SilverValue == 5, $"{left.Count} record(s) left, want only the recent 5"));
+
             return r;
         }
     }

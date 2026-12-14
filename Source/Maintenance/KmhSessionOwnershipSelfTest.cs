@@ -443,7 +443,8 @@ namespace KMHServerAddon.Maintenance
                         KmhEnvelope e = KmhEnvelope.ParseForTest(new
                         {
                             v = KmhProtocol.CurrentVersion, rimworld = Features.Global.GlobalStatusProbe.RimWorldVersion(),
-                            client_build = KmhProtocol.BuildVersion, client_capabilities = caps,
+                            // What a current client reports; the bare protocol build "1.4.0" is an older release, now refused.
+                            client_build = KmhHandshakeHandler.ClientRelease + "+" + KmhHandshakeHandler.NeededBuild, client_capabilities = caps,
                         });
                         e.Kind = KmhProtocol.Kind.HelloAck;
                         return e;

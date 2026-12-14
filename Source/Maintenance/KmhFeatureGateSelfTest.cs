@@ -25,6 +25,7 @@ namespace KMHServerAddon.Maintenance
             // Identity, not a feature: a toggle here would stop the server learning who is banned from it.
             "kmh.player.ticket", "kmh.player.verified",
             "kmh.reputation", "kmh.site",                                       // no owner toggle exists for these
+            "kmh.questsite.",                                                   // tile reservations; Quests off must not drop them
             // Both toggle in the store rather than the router, so turning one off still allows a cancel and a fetch.
             "kmh.roadworks",
             "kmh.frontier",
@@ -55,6 +56,12 @@ namespace KMHServerAddon.Maintenance
                          && FeaturesConfig.FeatureForKind(KmhProtocol.Kind.MailRequest)           == "mail"
                          && FeaturesConfig.FeatureForKind(KmhProtocol.Kind.ChatRequest)           == "chat";
             r.Add(("Feature gate: records/archive gate with standings", resolves, ""));
+
+            bool questSitesFree = FeaturesConfig.FeatureForKind(KmhProtocol.Kind.QuestSiteSync) == null
+                               && FeaturesConfig.FeatureForKind(KmhProtocol.Kind.QuestSiteRequest) == null
+                               && FeaturesConfig.FeatureForKind(KmhProtocol.Kind.QuestRequest) == "quests";
+            r.Add(("Feature gate: Quests off leaves shared quest sites working", questSitesFree,
+                   questSitesFree ? "" : $"questsite.sync gates on '{FeaturesConfig.FeatureForKind(KmhProtocol.Kind.QuestSiteSync)}'"));
 
             // The exemption is only honest while the store enforces the toggle. Prove it, do not assume it.
             bool wasOn = Features.Sites.SitesConfig.Current.AllowRoadworks;

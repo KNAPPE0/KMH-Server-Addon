@@ -53,12 +53,8 @@ namespace KMHServerAddon.Features.Quests
             SendTreasurySnapshotTo(client);
         }
 
-        // A player's post counts on the poster's standings; an extension's leaves that to the extension (SDK contract).
-        private static void AfterPost(string poster)
-        {
-            PlayerStats.PlayerStatsStore.BumpQuestsPosted(poster);
-            BroadcastSnapshot();
-        }
+        // "Contracts posted" counts at completion by another verified account, so a free post and a cancel farm nothing.
+        private static void AfterPost(string poster) => BroadcastSnapshot();
 
         private static bool TryQuestId(ServerClient client, KmhEnvelope env, out string username, out long questId)
         {
@@ -283,6 +279,21 @@ namespace KMHServerAddon.Features.Quests
             if (!string.IsNullOrEmpty(claimer))
                 Notifications.KmhNotify.ToUser(claimer, "neutral", "Quest expired",
                     $"Quest {Named(id, title)}, which you had claimed, expired before it was finished. Nothing was paid.");
+        }
+
+        internal static void NoticePosterReset(System.Collections.Generic.List<(long Id, string Title, string Claimer)> paid,
+                                               System.Collections.Generic.List<(long Id, string Title, string Claimer)> withdrawn)
+        {
+            foreach ((long id, string title, string claimer) in paid)
+            {
+                Notifications.KmhNotify.ToUser(claimer, "positive", "Quest approved",
+                    $"The poster of quest {Named(id, title)} had their data reset. Your submission was approved and the bounty paid to your treasury.");
+                SendTreasurySnapshotToUsername(claimer);
+            }
+            foreach ((long id, string title, string claimer) in withdrawn)
+                Notifications.KmhNotify.ToUser(claimer, "neutral", "Quest withdrawn",
+                    $"Quest {Named(id, title)}, which you had claimed, was withdrawn because its poster's data was reset. Nothing was paid.");
+            if (paid.Count > 0 || withdrawn.Count > 0) BroadcastSnapshot();
         }
 
         public static string AdminCancel(long id) => AdminSettle(id, "refund", "admin");

@@ -173,8 +173,28 @@ namespace KMHServerAddon.Features.Leaderboards
                           && !PlayerStatsStore.CountsBetween(a2, idle) && !PlayerStatsStore.CountsBetween(idle, b);
                 using (Simulation.SimulatedAccounts.UseForTest(file)) pairs &= !PlayerStatsStore.CountsBetween(a2, b);
                 bool wired = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Marketplace.MarketplaceStore", "Buy", 7).Contains("CountsBetween")
-                          && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Quests.QuestStore", "Approve").Contains("CountsBetween");
+                          && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Quests.QuestStore", "Approve").Contains("CountCompletion");
                 return (got == $"1:{a2} 2:{b}" && pairs && wired, $"board '{got}', pairs {pairs}, market wired {wired}");
+            });
+
+            // A second name of one account, or a free contract posted and completed between them, farmed reputation and "posted".
+            Check("contracts: reputation, completions and 'Contracts posted' count only through the one two-account gate", () =>
+            {
+                Type qs = typeof(Quests.QuestStore);
+                List<string> gate = Maintenance.KmhIlReader.CallsMadeBy(qs.FullName, "CountCompletion");
+                bool gated = gate.Contains("CountsBetween") && gate.Contains("RecordCompleted") && gate.Contains("RecordContractCompleted")
+                          && gate.Contains("BumpQuestsPosted");
+                var bypass = new List<string>();
+                foreach (System.Reflection.MethodInfo m in qs.GetMethods(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public
+                                                                        | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly))
+                {
+                    if (m.Name == "CountCompletion") continue;
+                    List<string> calls = Maintenance.KmhIlReader.CallsMadeBy(m);
+                    if (calls.Contains("RecordCompleted") || calls.Contains("RecordContractCompleted") || calls.Contains("BumpQuestsPosted")) bypass.Add(m.Name);
+                }
+                bool postFree = !Maintenance.KmhIlReader.CallsMadeBy(typeof(Quests.QuestHandler).FullName, "AfterPost").Contains("BumpQuestsPosted");
+                bool ok = gated && bypass.Count == 0 && postFree;
+                return (ok, $"gate {gated}; counted outside the gate in: {(bypass.Count == 0 ? "none" : string.Join(", ", bypass))}; a post alone counts nothing {postFree}");
             });
 
             Check("leaderboards: a person ranks only once Global has confirmed the account and this server saw its game run, and the row is kept", () =>
@@ -479,14 +499,20 @@ namespace KMHServerAddon.Features.Leaderboards
                     Global.GlobalSetupState.Current_.Current = Global.SetupStage.Registered;
                     bool byDefault = new Global.GlobalConfig().PublishLeaderboards;
                     bool off = Global.KmhGlobalDisclosure.MayPublish(path, out string whyOff);
+                    // Off still withdraws what Global shows: an empty set may leave, a set with a board may not.
+                    var full = new Global.LeaderboardPublishBody();
+                    full.Boards.Add(new Global.LeaderboardPublishBoard { Key = "trade" });
+                    bool withdraw = Global.KmhGlobalDisclosure.MayPublish(path, new Global.LeaderboardPublishBody(), out _);
+                    bool fullOff = Global.KmhGlobalDisclosure.MayPublish(path, full, out _);
                     Global.GlobalConfig.Current.PublishLeaderboards = true;
                     bool on = Global.KmhGlobalDisclosure.MayPublish(path, out _);
                     bool modsStill = Global.KmhGlobalDisclosure.MayPublish("/api/v1/servers/" + hex + "/mod-profile", out _);
                     Global.GlobalConfig.ApplyForTest(new Global.GlobalConfig { Enabled = false, BackendIdentity = true, PublishLeaderboards = true });
                     Global.GlobalSetupState.ApplyForTest(new Global.GlobalSetupState { BackendRegistered = true });
                     bool backend = Global.KmhGlobalDisclosure.MayPublish(path, out _);
-                    bool ok = !byDefault && !off && whyOff.Contains("PublishLeaderboards") && on && modsStill && !backend;
-                    return (ok, $"default={byDefault} off={off} ({whyOff}) on={on} mod-profile={modsStill} backend={backend}");
+                    bool backendWithdraw = Global.KmhGlobalDisclosure.MayPublish(path, new Global.LeaderboardPublishBody(), out _);
+                    bool ok = !byDefault && !off && whyOff.Contains("PublishLeaderboards") && withdraw && !fullOff && on && modsStill && !backend && !backendWithdraw;
+                    return (ok, $"default={byDefault} off={off} ({whyOff}) withdraw={withdraw} full-while-off={fullOff} on={on} mod-profile={modsStill} backend={backend} backend-withdraw={backendWithdraw}");
                 }
                 finally { Persistence.KmhDataMeta.SetInstanceIdForTest(hadId); Global.GlobalConfig.ApplyForTest(hadCfg); Global.GlobalSetupState.ApplyForTest(hadState); }
             });
@@ -833,7 +859,10 @@ namespace KMHServerAddon.Features.Leaderboards
                 var guilds = new List<Guilds.GuildStore.GuildSummary>
                 {
                     new Guilds.GuildStore.GuildSummary { Name = "Bots", MemberCount = 9, TreasurySilver = 9000, AllSimulated = true },
-                    new Guilds.GuildStore.GuildSummary { Name = "Iron", MemberCount = 2, TreasurySilver = 10 },
+                    new Guilds.GuildStore.GuildSummary { Name = "Iron", MemberCount = 2, TreasurySilver = 10, RankedMembers = 2 },
+                    // Eight names of one verified account, and a guild nobody verified: the boards rank neither above Iron.
+                    new Guilds.GuildStore.GuildSummary { Name = "Alts", MemberCount = 8, TreasurySilver = 5, RankedMembers = 1 },
+                    new Guilds.GuildStore.GuildSummary { Name = "Ghosts", MemberCount = 5, TreasurySilver = 99999 },
                 };
                 var vaults = new List<(string, long, bool)> { ("_personal:sim_ada", 5000, false), ("_personal:ann", 50, false) };
                 string Leaders(bool unranked) => string.Join(", ", Seasons.SeasonStore.LeadersFrom(players, reps, cols, guilds, vaults,
@@ -843,7 +872,8 @@ namespace KMHServerAddon.Features.Leaderboards
                 bool wired = calls.Contains("HiddenNow") && calls.Contains("get_ExcludesFromRankings");
                 bool ok = !off.Contains("sim_ada") && !off.Contains("Bots") && off.Contains("Richest Colony=ann") && off.Contains("Deadliest Colonist=Bo (ann)")
                        && off.Contains("Top Banker=ann") && on.Contains("Deadliest Colonist=Rex (sim_ada)") && on.Contains("Top Guild=Bots")
-                       && on.Contains("Top Banker=sim_ada") && !off.Contains("Top Player") && !on.Contains("Top Player") && wired;
+                       && on.Contains("Top Banker=sim_ada") && !off.Contains("Top Player") && !on.Contains("Top Player") && wired
+                       && off.Contains("Top Guild=Iron") && off.Contains("Highest Treasury=Iron") && !off.Contains("Ghosts") && !off.Contains("Alts");
                 return (ok, $"wired={wired}; unranked: {off} | ranked: {on}");
             });
 

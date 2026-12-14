@@ -29,6 +29,9 @@ namespace KMHServerAddon.Features
         public bool Reports           { get; set; } = true;
         // RimWorld's fourth game speed for every player; off leaves it to RimWorld Together admins in development mode.
         public bool FourthSpeed       { get; set; } = true;
+        // Off by default: RWT places a counter-offer in the accepting game before the server decides, so a trade cannot be
+        // made all-or-nothing. Off answers every trade request "not available"; gifts and both markets are unaffected.
+        public bool RwtDirectTrades   { get; set; } = false;
 
         private static FeaturesConfig _current;
         public static FeaturesConfig Current => _current ?? (_current = LoadOrDefault());
@@ -108,6 +111,8 @@ namespace KMHServerAddon.Features
             if (kind.StartsWith("kmh.guild.connected", O)) return "connected";
             if (kind.StartsWith("kmh.guild", O))       return "guilds";
             if (kind.StartsWith("kmh.federation", O))  return "federation";
+            // Before the quest rule: shared quest sites keep tiles reserved and are not part of the Quests board.
+            if (kind.StartsWith("kmh.questsite", O))   return null;
             if (kind.StartsWith("kmh.quest", O))       return "quests";
             if (kind.StartsWith("kmh.auction", O))     return "auctions";
             if (kind.StartsWith("kmh.want", O))        return "wantboard";

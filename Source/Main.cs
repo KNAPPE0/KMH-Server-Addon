@@ -100,6 +100,7 @@ namespace KMHServerAddon
                 // Before anything can open a connection, so a self-test run sees every request that heads for Global.
                 Features.Global.KmhGlobalIsolationMonitor.StartIfSelfTest();
                 System.Console.WriteLine($"{Constants.LogPrefix} Colony Nexus server {KmhVersion.Display} ({KmhVersion.BuildTag}) starting…");
+                System.Console.WriteLine($"{Constants.LogPrefix} Colony Nexus assembly: {KmhVersion.Assembly}");
 
                 HarmonyInstance = new Harmony(HarmonyId);
                 HarmonyInstance.PatchAll(typeof(Main_).Assembly);
@@ -126,6 +127,7 @@ namespace KMHServerAddon
                 Features.Reports.ReportHandler.Register();
                 Features.Sites.SiteHandler.Register();
                 Features.Roadworks.RoadworksHandler.Register();
+                Features.World.QuestSiteHandler.Register();
                 Features.Frontier.FrontierHandler.Register();
                 Features.Reputation.ReputationHandler.Register();
                 Features.Enforcement.EnforcementHandler.Register();
@@ -143,6 +145,7 @@ namespace KMHServerAddon
                 Features.Media.KmhMediaHandler.Register();
                 Features.Chat.ChatMediaRefresh.Register();
                 Features.Media.KmhVideoHandler.Register();
+                Features.Media.KmhVideoPrepare.Register();
                 Features.Seasons.SeasonHandler.Register();
 
                 Persistence.KmhDataPaths.EnsureFolder();
@@ -280,6 +283,7 @@ namespace KMHServerAddon
                 Features.Sites.SiteCatalogStore.LoadFromDisk();   // before sites: reclassification reads it
                 Features.Sites.SiteStore.LoadFromDisk();
                 Features.World.WorldStore.LoadFromDisk();
+                Features.World.QuestSiteStore.LoadFromDisk();
                 Features.WantBoard.WantStore.LoadFromDisk();
                 Features.Mail.MailStore.LoadFromDisk();
                 Features.Chat.ChatModerationStore.LoadFromDisk();
@@ -296,6 +300,8 @@ namespace KMHServerAddon
                 Policy.KmhPolicyStore.LoadFromDisk();
                 Transactions.KmhTransactionRepository.LoadFromDisk();
                 Maintenance.KmhDataFlush.StoresLoaded();
+                // Reads the sites loaded above; once per record, so a quest site its owner ended stays ended.
+                Features.World.QuestSiteHandler.AdoptRwtRecords();
 
                 // Not over a store a damaged file emptied: restoring it is the fix, and recovery would have nothing to replay.
                 if (Maintenance.KmhBootRecovery.ShouldRun())
@@ -438,6 +444,7 @@ namespace KMHServerAddon
                 EnsureFile(Persistence.KmhDataPaths.DiscordUserStateFile, () => Features.Discord.DiscordUserState.SaveToDisk());
                 // Materialized so the next boot's scan finds a canonical empty file instead of reporting it missing.
                 EnsureFile(Persistence.KmhDataPaths.RoadworksFile,        () => Features.Roadworks.RoadworksStore.SaveToDisk());
+                EnsureFile(Persistence.KmhDataPaths.QuestSitesFile,       () => Features.World.QuestSiteStore.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.FrontierDirectorFile, () => Features.Frontier.KmhWorldDirector.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.MailFile,             () => Features.Mail.MailStore.SaveToDisk());
                 EnsureFile(Persistence.KmhDataPaths.ChatFile,             () => Features.Chat.ChatStore.SaveToDisk());

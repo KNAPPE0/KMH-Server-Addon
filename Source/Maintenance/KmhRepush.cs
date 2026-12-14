@@ -21,6 +21,7 @@ namespace KMHServerAddon.Maintenance
             Safe(() => Features.World.WorldHandler.BroadcastSnapshot());
             Safe(() => Features.PlayerStats.PlayerStatsHandler.BroadcastSnapshot());
             Safe(() => Features.LinkedAccounts.LinkedAccountsHandler.BroadcastSnapshot());
+            Safe(() => Features.Guilds.GuildHandler.BroadcastAll());
             Safe(() => Features.Seasons.SeasonHandler.Broadcast());
             Safe(() => KmhRouter.BroadcastToVerified(KmhProtocol.Kind.TreasurySnapshot,
                                                      u => Features.Treasury.TreasuryStore.GetSnapshotFor(u)));

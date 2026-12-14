@@ -238,8 +238,18 @@ namespace KMHServerAddon.SubProtocol
             }
             else if (!AllowHandshake(client)) return;
 
-            Deliver(client, env);
+            bool was = _onRwtConnection;
+            _onRwtConnection = overChat;
+            try { Deliver(client, env); }
+            finally { _onRwtConnection = was; }
         }
+
+        // Set while a handler runs for a message that came on RWT's own connection, behind that client's earlier packets.
+        [ThreadStatic] private static bool _onRwtConnection;
+        internal static bool OnRwtConnection => _onRwtConnection;
+
+        // Sent by the client on its own and re-sent until taken: a refusal is logged, never shown, as the player did nothing.
+        internal static bool Unprompted(string kind) => kind == KmhProtocol.Kind.QuestSiteSync;
 
         // Admitted and metered on arrival already, so a deposit held through maintenance re-enters here, gates first;
         // a stop lands it past the gate, which it never opens again.
@@ -260,14 +270,14 @@ namespace KMHServerAddon.SubProtocol
             if (mutation && !Maintenance.KmhReadiness.IsReady)
             {
                 ServerLog.Verbose($"Blocked '{env.Kind}' - {Maintenance.KmhReadiness.Describe()}");
-                Notify(client, "negative", Results.KmhErrorText.SafeMessage(Results.KmhErrorCode.InvalidState));
+                if (!Unprompted(env.Kind)) Notify(client, "negative", Results.KmhErrorText.SafeMessage(Results.KmhErrorCode.InvalidState));
                 return;
             }
             if (!pastGate && Maintenance.KmhMaintenanceGate.ShouldBlock(env.Kind))
             {
                 if (Features.Treasury.TreasuryHandler.ParkIfApproved(client, env)) return;
                 ServerLog.Verbose($"Blocked '{env.Kind}' - {Maintenance.KmhMaintenanceGate.Describe()}");
-                Notify(client, "negative", Results.KmhErrorText.SafeMessage(Results.KmhErrorCode.InvalidState));
+                if (!Unprompted(env.Kind)) Notify(client, "negative", Results.KmhErrorText.SafeMessage(Results.KmhErrorCode.InvalidState));
                 return;
             }
 
@@ -357,8 +367,10 @@ namespace KMHServerAddon.SubProtocol
             || kind == KmhProtocol.Kind.Ping  || kind == KmhProtocol.Kind.Pong
             || kind == KmhProtocol.Kind.RwtMarketPlacing;
 
+        // A gift confirmation counts only behind its save upload, which is on RWT's connection.
         internal static bool ChatMayCarry(string kind)
-            => IsTransportControlKind(kind) || Features.Transport.TransportConfig.Current.AllowChatTransportFallback;
+            => IsTransportControlKind(kind) || kind == KmhProtocol.Kind.RwtTransferAck
+            || Features.Transport.TransportConfig.Current.AllowChatTransportFallback;
 
         // Self-test hook, cleared in a finally: a fabricated ServerClient has no socket to answer over.
         internal static Action<ServerClient, string, object> OutboundForTest;

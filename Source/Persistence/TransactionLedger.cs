@@ -73,6 +73,49 @@ namespace KMHServerAddon.Persistence
             _cts = new CancellationTokenSource();
             _flusher = Task.Run(() => RunLoop(_cts.Token));
             ServerLog.Verbose("TransactionLedger flusher started");
+            PruneOld(KmhDataPaths.LedgerDir, DateTime.UtcNow);
+            Maintenance.KmhScheduler.Register("ledger-prune", TimeSpan.FromHours(24),
+                () => PruneOld(KmhDataPaths.LedgerDir, DateTime.UtcNow), Maintenance.KmhJobKind.Infrastructure, TimeSpan.FromHours(24));
+        }
+
+        // Dispute evidence only: open operations live in their stores, so a day file never holds one. Off until the owner
+        // sets LedgerRetentionDays; never shorter than 'kmh history' keeps.
+        internal const int KeepDays = 92;
+
+        internal static int RetentionDays(int configured) => configured <= 0 ? 0 : Math.Max(KeepDays, configured);
+
+        internal static int PruneOld(string dir, DateTime nowUtc)
+            => PruneOld(dir, nowUtc, RetentionDays(Maintenance.MaintenanceConfig.Current.LedgerRetentionDays));
+
+        internal static int PruneOld(string dir, DateTime nowUtc, int keepDays)
+        {
+            int n = 0;
+            try
+            {
+                if (keepDays <= 0 || !Directory.Exists(dir)) return 0;
+                string cutoff = nowUtc.AddDays(-keepDays).ToString("yyyyMMdd");
+                foreach (string f in Directory.GetFiles(dir, "ledger-*.jsonl"))
+                {
+                    string day = DayOf(Path.GetFileName(f));
+                    if (day == null || string.CompareOrdinal(day, cutoff) >= 0) continue;
+                    lock (_fileLock) File.Delete(f);
+                    n++;
+                }
+                if (n > 0) ServerLog.Verbose($"TransactionLedger: removed {n} day file(s) older than {keepDays} days.");
+            }
+            catch (Exception ex) { ServerLog.Warn($"TransactionLedger: pruning old days failed: {ex.Message}"); }
+            return n;
+        }
+
+        // Only the flusher's own daily files; any other file in the folder is left alone.
+        internal static string DayOf(string name)
+        {
+            const string pre = "ledger-", ext = ".jsonl";
+            if (name == null || name.Length != pre.Length + 8 + ext.Length
+                || !name.StartsWith(pre, StringComparison.Ordinal) || !name.EndsWith(ext, StringComparison.Ordinal)) return null;
+            string d = name.Substring(pre.Length, 8);
+            foreach (char c in d) if (c < '0' || c > '9') return null;
+            return d;
         }
 
         // Stopped after the ordered shutdown flush, so its own final flush cannot append behind that snapshot.
@@ -171,19 +214,55 @@ namespace KMHServerAddon.Persistence
             return outLines;
         }
 
+        // One pass for 'snapshot all': each user gets the lines ReadRecent(count, user) would, without one full read per player.
+        public static Dictionary<string, List<string>> ReadRecentByUser(int count)
+        {
+            Flush();
+            var byUser = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            void Add(string user, string line)
+            {
+                if (string.IsNullOrWhiteSpace(user)) return;
+                if (!byUser.TryGetValue(user.Trim(), out List<string> l)) byUser[user.Trim()] = l = new List<string>();
+                if (l.Count < count) l.Add(line);
+            }
+            try
+            {
+                if (!Directory.Exists(KmhDataPaths.LedgerDir)) return byUser;
+                string[] files = Directory.GetFiles(KmhDataPaths.LedgerDir, "ledger-*.jsonl")
+                    .OrderByDescending(Path.GetFileName, StringComparer.Ordinal).ToArray();
+                foreach (string f in files)
+                {
+                    string[] lines;
+                    try { lines = File.ReadAllLines(f); } catch { continue; }
+                    for (int i = lines.Length - 1; i >= 0; i--)
+                    {
+                        string formatted = Describe(lines[i], out string vaultUser, out string actor);
+                        if (formatted == null) continue;
+                        Add(vaultUser, formatted);
+                        if (!actor.Trim().Equals(vaultUser.Trim(), StringComparison.OrdinalIgnoreCase)) Add(actor, formatted);
+                    }
+                }
+            }
+            catch (Exception ex) { ServerLog.Warn($"TransactionLedger read failed: {ex.Message}"); }
+            return byUser;
+        }
+
         private static string Format(string json, string userFilter)
         {
+            string line = Describe(json, out string vaultUser, out string actor);
+            if (line == null || userFilter == null) return line;
+            return vaultUser.Equals(userFilter, StringComparison.OrdinalIgnoreCase) || actor.Equals(userFilter, StringComparison.OrdinalIgnoreCase) ? line : null;
+        }
+
+        private static string Describe(string json, out string vaultUser, out string actor)
+        {
+            vaultUser = ""; actor = "";
             try
             {
                 JObject o = JObject.Parse(json);
                 string vault = (string)o["vault"] ?? "";
-                string actor = (string)o["actor"] ?? "";
-                if (userFilter != null)
-                {
-                    string vaultUser = vault.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase) ? vault.Substring("_personal:".Length) : vault;
-                    if (!vaultUser.Equals(userFilter, StringComparison.OrdinalIgnoreCase) &&
-                        !actor.Equals(userFilter, StringComparison.OrdinalIgnoreCase)) return null;
-                }
+                actor = (string)o["actor"] ?? "";
+                vaultUser = vault.StartsWith("_personal:", StringComparison.OrdinalIgnoreCase) ? vault.Substring("_personal:".Length) : vault;
                 string utc  = (string)o["utc"] ?? "";
                 string kind = (string)o["kind"] ?? "";
                 long   amt  = (long?)o["amount"] ?? 0;

@@ -288,6 +288,7 @@ namespace KMHServerAddon.Features.Sites
             lock (_lock)
             {
                 if (_byTile.ContainsKey(tile)) return (false, "A site already exists on that tile.");
+                if (World.QuestSiteStore.ReservedBy(tile) != null) return (false, "A quest site holds that tile.");
                 _byTile[tile] = site;
             }
             SaveToDisk();
@@ -783,6 +784,7 @@ namespace KMHServerAddon.Features.Sites
         private static string CommitRefusalLocked(string owner, int tile, SitesConfig cfg, string ownerGuild)
         {
             if (_byTile.ContainsKey(tile)) return "A site already stands on that tile";
+            if (World.QuestSiteStore.ReservedBy(tile) != null) return "A quest site holds that tile";
             if (cfg.Limits.ServerWide > 0 && _byTile.Count >= cfg.Limits.ServerWide)
                 return "The server has reached its site limit";
             if (cfg.Limits.PerPlayer > 0 && CountOwnedLocked(owner) >= cfg.Limits.PerPlayer)
@@ -955,6 +957,24 @@ namespace KMHServerAddon.Features.Sites
                 if (!revoked && !allowed) { wp.BlockedReason = BlockedAccessRevoked; n++; }
                 else if (revoked && allowed && wp.PawnLoadId > 0 && !wp.Legacy && WorkerCount(s) < MaxWorkersLive(s)) wp.BlockedReason = "";
             }
+            n += TrimOverCapLocked(s);
+            return n;
+        }
+
+        // Demolished housing or a lost guild perk lowers the cap: the newest active rows wait for a free slot.
+        internal static int TrimOverCapLocked(SiteEntry s)
+        {
+            if (s?.Workers == null || s.WorkerProgress == null) return 0;
+            int over = WorkerCount(s) - MaxWorkersLive(s);
+            if (over <= 0) return 0;
+            var active = new List<(WorkerProgressDto Wp, int Index)>();
+            for (int i = 0; i < s.Workers.Count; i++)
+                if (s.WorkerProgress.TryGetValue(s.Workers[i], out WorkerProgressDto wp) && wp != null && wp.IsActivePawnWorker)
+                    active.Add((wp, i));
+            active.Sort((a, b) => b.Wp.JoinedUtcTicks != a.Wp.JoinedUtcTicks
+                ? b.Wp.JoinedUtcTicks.CompareTo(a.Wp.JoinedUtcTicks) : b.Index.CompareTo(a.Index));
+            int n = 0;
+            for (int i = 0; i < over && i < active.Count; i++) { active[i].Wp.BlockedReason = BlockedSiteFull; n++; }
             return n;
         }
 
@@ -987,7 +1007,18 @@ namespace KMHServerAddon.Features.Sites
                 if (!_byTile.TryGetValue(tile, out SiteEntry s)) return (false, "No site on that tile.", false);
                 if (!SiteOwnership.IsPlayerControlled(s)) return (false, "Nobody holds this site yet - it takes workers once a player or guild claims it.", false);
                 bool isOwner = SiteOwnership.CanManage(s, username);
-                if (!isOwner && !CanAccess(s, username)) return (false, "This site isn't open to you.", false);
+                if (!isOwner && !CanAccess(s, username))
+                {
+                    // Recorded even while shut out, or access coming back pays for a colonist that has left.
+                    if (!present && pawnLoadId > 0
+                        && s.WorkerProgress.TryGetValue(SiteWorkerKey.For(username, pawnLoadId), out WorkerProgressDto gone) && gone != null
+                        && string.Equals(gone.BlockedReason, BlockedAccessRevoked, StringComparison.Ordinal))
+                    {
+                        gone.BlockedReason = BlockedPawnAway;
+                        SaveToDisk();
+                    }
+                    return (false, "This site isn't open to you.", false);
+                }
 
                 // Keyed on the PAWN, or a second colonist overwrites the first instead of filling the next slot.
                 string key = SiteWorkerKey.For(username, pawnLoadId);
@@ -1020,12 +1051,8 @@ namespace KMHServerAddon.Features.Sites
                 }
                 else
                 {
-                    // A pawn already working here for another account is a collision or a claim; both lose.
-                    if (pawnLoadId > 0)
-                        foreach (KeyValuePair<string, WorkerProgressDto> kv in s.WorkerProgress)
-                            if (kv.Value != null && kv.Value.PawnLoadId == pawnLoadId && !SiteWorkerKey.IsOwnedBy(kv.Key, username))
-                                return (false, "That colonist is already working this site for another player.", false);
-
+                    // Pawn ids are numbered by each player's own game, so another account's colonist may share one;
+                    // the key is per account, which is what stops one colonist being counted twice.
                     int perPlayer = SitesConfig.Current.Limits.WorkersPerPlayerPerSite;
                     if (perPlayer > 0 && MineCount(s, username) >= perPlayer)
                         return (false, $"You already have {perPlayer} colonist(s) on this site.", false);
@@ -1812,6 +1839,8 @@ namespace KMHServerAddon.Features.Sites
             if (string.IsNullOrEmpty(username) || amount <= 0) return false;
             ServerClient c = OnlineClient(username);
             if (c == null) return false;
+            // Output that cannot land must not fill the owed list the player's own withdrawals need; the vault takes it.
+            if (Features.Delivery.DeliveryStore.OwedCountFor(username) >= Features.Delivery.DeliveryStore.MaxOwedForSiteOutput) return false;
             // Minted once per owed record: a replay finds the delivery it already made instead of making another.
             Features.Delivery.OutboundDelivery owed = Features.Delivery.DeliveryStore.OweItemsOnce(username,
                 new Dictionary<string, int> { { defName, amount } }, sourceMarker);
@@ -1980,6 +2009,7 @@ namespace KMHServerAddon.Features.Sites
                 MaxHousingBonus     = SiteBuildings.MaxHousingBonus,
                 ProductionBonusPct  = (int)Math.Round(SiteBuildings.ProductionBonusPerLevel * 100),
                 MaxProductionPct    = (int)Math.Round(SiteBuildings.MaxBuildingBonus * 100),
+                WorkersPerPlayerPerSite = SitesConfig.Current.Limits.WorkersPerPlayerPerSite,
             };
         }
 

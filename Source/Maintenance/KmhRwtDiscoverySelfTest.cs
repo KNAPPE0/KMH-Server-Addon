@@ -57,6 +57,22 @@ namespace KMHServerAddon.Maintenance
                     return (g == "rt", g ?? "null");
                 });
 
+                // I-168a: a start in a folder with no server data uses the program folder's KMH-Data instead of making a fresh server.
+                Check("Start folder: a stray start moves to the program folder only when that is where KMH-Data is", () =>
+                {
+                    string program = Scratch(root, "prog", "KMHServerAddon.dll");
+                    Directory.CreateDirectory(Path.Combine(program, "KMH-Data"));
+                    string stray = Scratch(root, "system32"), server = Scratch(root, "server"), configsOnly = Scratch(root, "configs");
+                    Directory.CreateDirectory(Path.Combine(server, "KMH-Data"));
+                    Directory.CreateDirectory(Path.Combine(configsOnly, "Configs"));
+                    string bare = Scratch(root, "bare-prog", "KMHServerAddon.dll");
+                    string moved = Bootstrap.StrayStartTarget(stray, program);
+                    bool kept = Bootstrap.StrayStartTarget(server, program) == null && Bootstrap.StrayStartTarget(configsOnly, program) == null
+                             && Bootstrap.StrayStartTarget(stray, bare) == null && Bootstrap.StrayStartTarget(program, program) == null;
+                    bool ok = moved != null && Path.GetFullPath(moved) == Path.GetFullPath(program) && kept;
+                    return (ok, $"stray start -> {moved ?? "stays"}; a data folder, a Configs folder, a program folder without data and the program folder itself stay={kept}");
+                });
+
                 Check("Candidates cover both the old and renamed server names", () =>
                 {
                     List<string> names = new List<string>(RwtDiscovery.CandidateNames());

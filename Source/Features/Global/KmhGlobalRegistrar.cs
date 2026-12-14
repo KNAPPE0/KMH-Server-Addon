@@ -34,7 +34,29 @@ namespace KMHServerAddon.Features.Global
                 State = GlobalLinkState.Disabled;
                 LastErrorCode = ""; LastCorrelationId = "";
                 _sequence = 0; _consecutiveFailures = 0;
+                _warnedCode = "";
             }
+        }
+
+        private static string _warnedCode = "";
+
+        // Once per refusal code until a beat is accepted again, so an owner sees why the listing stopped without a
+        // line a minute. A sequence gap mends itself next beat and a revocation is warned where it is handled.
+        internal static bool TakeRefusalWarning()
+        {
+            lock (_lock)
+            {
+                if (State != GlobalLinkState.Refused || LastErrorCode == _warnedCode) return false;
+                if (LastErrorCode == "KMH-SRV-305" || LastErrorCode == "KMH-SRV-315" || LastErrorCode == "KMH-SRV-319") return false;
+                _warnedCode = LastErrorCode;
+                return true;
+            }
+        }
+
+        // Global no longer has this server at all, usually after its database was restored from before the registration.
+        public static bool GlobalForgotThisServer
+        {
+            get { lock (_lock) return State == GlobalLinkState.Refused && LastErrorCode == "KMH-SRV-301"; }
         }
 
         // Resumed from disk so a restart continues the sequence rather than replaying numbers Global has seen.
@@ -65,7 +87,7 @@ namespace KMHServerAddon.Features.Global
                 MaxPlayers       = GlobalStatusProbe.MaxPlayers(),
                 RimWorldVersion  = GlobalStatusProbe.RimWorldVersion(),
                 RwtVersion       = GlobalStatusProbe.RwtVersion(),
-                KmhVersion       = KmhVersion.Build,
+                KmhVersion       = KmhVersion.Reported,
                 Protocol         = SubProtocol.KmhProtocol.CurrentVersion,
                 Capabilities     = GlobalStatusProbe.Capabilities(),
                 ManifestRevision = GlobalStatusProbe.ManifestRevision(),
@@ -130,6 +152,7 @@ namespace KMHServerAddon.Features.Global
                 LastErrorCode = ""; LastCorrelationId = "";
                 LastSuccessUtc = DateTime.UtcNow;
                 _consecutiveFailures = 0;
+                _warnedCode = "";
             }
         }
 
@@ -210,6 +233,10 @@ namespace KMHServerAddon.Features.Global
                          + "operator for a rebind code and run 'kmh global rebind <code>'.";
                 case "KMH-SRV-302":
                     return "This server is registered to a different Colony Nexus account.";
+                case "KMH-SRV-301":
+                    return "Colony Nexus Global no longer knows this server, usually because its directory was restored from an "
+                         + "older backup. Run 'kmh global setup' to link it to your account again; its server id and key are "
+                         + "kept. Your game server is unaffected.";
                 case "KMH-SRV-317":
                     return "Colony Nexus Global holds this server's identity at a newer signing generation than this KMH-Data "
                          + "records, which usually means an older KMH-Data backup was restored. Put back the newer "

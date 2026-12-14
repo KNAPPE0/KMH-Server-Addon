@@ -108,6 +108,8 @@ namespace KMHServerAddon.Features.Treasury.Dto
         // The colony ledger and save generation that made it durable; that colony going back past it undoes it.
         [JsonProperty("ledger_id")]       public string LedgerId       { get; set; } = "";
         [JsonProperty("confirmed_gen")]   public long   ConfirmedGeneration { get; set; } = 0;
+        // The colony the deposit left, as its connection last reported; another colony's reconcile never reverts it.
+        [JsonProperty("opened_ledger")]   public string OpenedLedger   { get; set; } = "";
 
         public PendingDeposit ShallowClone() => (PendingDeposit)MemberwiseClone();
     }

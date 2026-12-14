@@ -22,7 +22,10 @@ namespace KMHServerAddon
                 return Setup.SetupMain.Run(args[1..]);
 
             if (Environment.GetEnvironmentVariable(ReExecMarker) != "1")
+            {
+                StartInProgramFolderIfStray();
                 return ReExecWithR2RDisabled(args);
+            }
 
             Maintenance.KmhParentWatch.Start(Environment.GetEnvironmentVariable(Maintenance.KmhParentWatch.ParentVar), LauncherGone);
 
@@ -175,6 +178,31 @@ namespace KMHServerAddon
         {
             Console.WriteLine($"{Constants.LogPrefix} The launcher that started this server has exited - stopping the server.");
             Environment.Exit(0);
+        }
+
+        // A shortcut or scheduled task starting in System32 would otherwise make a fresh server there, beside the real one.
+        private static void StartInProgramFolderIfStray()
+        {
+            try
+            {
+                string cwd = Directory.GetCurrentDirectory(), to = StrayStartTarget(cwd, AppContext.BaseDirectory);
+                if (to == null) return;
+                Directory.SetCurrentDirectory(to);
+                Console.WriteLine($"{Constants.LogPrefix} Started in {cwd}, which holds no server data - using the program folder {to}, "
+                                + "where KMH-Data is. Set the shortcut's or task's start-in folder to it to silence this.");
+            }
+            catch (Exception ex) { Console.Error.WriteLine($"{Constants.LogPrefix} Could not check the start folder: {ex.Message}"); }
+        }
+
+        // The program folder only when the start folder has neither KMH-Data nor Configs and the program folder has KMH-Data.
+        internal static string StrayStartTarget(string cwd, string programDir)
+        {
+            if (string.IsNullOrEmpty(cwd) || string.IsNullOrEmpty(programDir)) return null;
+            string from = Path.GetFullPath(cwd).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string to = Path.GetFullPath(programDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(from, to, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) return null;
+            if (Directory.Exists(Path.Combine(from, Persistence.KmhDataPaths.FolderName)) || Directory.Exists(Path.Combine(from, "Configs"))) return null;
+            return Directory.Exists(Path.Combine(to, Persistence.KmhDataPaths.FolderName)) ? to : null;
         }
 
         private static int ReExecWithR2RDisabled(string[] args)

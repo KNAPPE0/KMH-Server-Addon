@@ -37,5 +37,8 @@ namespace KMHServerAddon.Items
         // Units can be taken off THIS stack: a weaker claim than Mergeable, which combines two separately captured stacks.
         [JsonProperty("splittable")]         public bool Splittable       { get; set; } = false;
         [JsonProperty("rot_progress_ticks")] public long RotProgressTicks { get; set; } = -1;   // -1 = unknown
+
+        // Wire copies only (ingredients, freshness range); never stored, never read from a client.
+        [JsonProperty("facts", NullValueHandling = NullValueHandling.Ignore)] public KmhItemFacts Facts { get; set; }
     }
 }

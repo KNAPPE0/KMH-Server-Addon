@@ -204,7 +204,7 @@ namespace KMHServerAddon.Setup
                     if (e.FullName.EndsWith("/", StringComparison.Ordinal)) continue;
                     string rel = e.FullName.Replace('\\', '/');
                     if (!SetupBackup.SafeRelative(rel)) throw new SetupAbort($"The package contains an unsafe path ({rel}).");
-                    string to = Path.Combine(dir, rel.Replace('/', Path.DirectorySeparatorChar));
+                    string to = SetupBackup.Inside(dir, rel);
                     Directory.CreateDirectory(Path.GetDirectoryName(to));
                     System.IO.Compression.ZipFileExtensions.ExtractToFile(e, to, overwrite: true);
                 }

@@ -4,6 +4,7 @@
 #   ./get-media-tools.sh                    # this machine's architecture, Tools/ beside the script
 #   ./get-media-tools.sh linux-arm64        # fetch for another machine, then copy Tools/ across
 #   DEST=/srv/kmh ./get-media-tools.sh      # write into /srv/kmh/Tools
+#   YT_MAX_DAYS=14 ./get-media-tools.sh     # also replace a yt-dlp older than 14 days (ffmpeg is kept)
 #
 # No net on the server? Run this on any machine that has one and copy the whole Tools folder to the
 # server, beside KMHServerAddon. Nothing here phones home at runtime.
@@ -12,6 +13,9 @@ set -euo pipefail
 RID="${1:-}"
 DEST="${DEST:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 FORCE="${FORCE:-0}"
+# YouTube changes often and an old yt-dlp stops fetching from it; 0 never replaces one that is present.
+YT_MAX_DAYS="${YT_MAX_DAYS:-0}"
+case "$YT_MAX_DAYS" in ''|*[!0-9]*) echo "YT_MAX_DAYS must be a whole number of days" >&2; exit 2 ;; esac
 
 if [ -z "$RID" ]; then
     case "$(uname -m)" in
@@ -67,7 +71,9 @@ fetch() {  # fetch <url> <out> <sums-url> <sha256|md5>
     echo "[tools]   $4 checksum verified"
 }
 
-if [ -e "$TOOLS/yt-dlp" ] && [ "$FORCE" != "1" ]; then
+yt_stale() { [ "$YT_MAX_DAYS" -gt 0 ] && [ -n "$(find "$TOOLS/yt-dlp" -mtime +"$YT_MAX_DAYS" 2>/dev/null || true)" ]; }
+
+if [ -e "$TOOLS/yt-dlp" ] && [ "$FORCE" != "1" ] && ! yt_stale; then
     echo "[tools] yt-dlp already present - re-run with FORCE=1 to replace it"
 elif [ "$RID" = "linux-arm" ]; then
     command -v unzip >/dev/null 2>&1 || { echo "need unzip for the armv7l build" >&2; exit 1; }

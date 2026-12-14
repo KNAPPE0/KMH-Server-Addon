@@ -433,7 +433,14 @@ namespace KMHServerAddon.SubProtocol.Patches
             int? tile = Patch_PM_Settlements_StaleRemoval.TileOf(__1);
             if (__0 == null || tile == null) return true;
             string user = __0.GetData<UserFile>()?.Username, owner = OwnerOf(tile.Value);
-            if (owner == null) return true;
+            if (owner == null)
+            {
+                // RWT keeps settlements by surface tile; current clients never settle on another player's quest site.
+                string holder = Features.World.QuestSiteStore.ReservedBy(tile.Value, Features.World.QuestSiteStore.SurfaceLayer);
+                if (holder == null || holder == user) return true;
+                JoinDiagnostics.Record(__0.IP, user, "kept connected: did not add a settlement on another player's quest site", $"tile {tile}");
+                return false;
+            }
             JoinDiagnostics.Record(__0.IP, user, owner == user ? "kept connected: re-added its own settlement"
                                                                : "kept connected: did not add a settlement on another player's tile", $"tile {tile}");
             return false;

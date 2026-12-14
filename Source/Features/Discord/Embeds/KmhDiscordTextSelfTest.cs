@@ -291,6 +291,18 @@ namespace KMHServerAddon.Features.Discord
                        outage == 42 && refused == 42 && deleted == 0 && raced == 0 && posting == 0,
                        $"outage={outage} refused={refused} deleted={deleted} deletedMidEdit={raced} postingCallerAfterOutage={posting} (42 = kept)"));
 
+                bool outageRetried = DiscordBridge.RetriesStart(new System.Net.Http.HttpRequestException("selftest"))
+                                  && DiscordBridge.RetriesStart(new System.TimeoutException("selftest"))
+                                  && DiscordBridge.RetriesStart(Http(System.Net.HttpStatusCode.ServiceUnavailable, 0));
+                bool tokenNotRetried = !DiscordBridge.RetriesStart(Http(System.Net.HttpStatusCode.Unauthorized, 0))
+                                    && !DiscordBridge.RetriesStart(new System.ArgumentException("selftest"));
+                bool backoff = DiscordBridge.StartRetryDelay(1).TotalSeconds == 15 && DiscordBridge.StartRetryDelay(2).TotalSeconds == 30
+                            && DiscordBridge.StartRetryDelay(50).TotalSeconds == 300;
+                bool startRetries = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Discord.DiscordBridge", "Start").Contains("RetriesStart");
+                r.Add(("Discord: a bot that cannot reach Discord at start keeps retrying with a capped wait; a refused token is not retried",
+                       outageRetried && tokenNotRetried && backoff && startRetries,
+                       $"outage retried={outageRetried} token not retried={tokenNotRetried} backoff 15/30/cap 300={backoff} start retries={startRetries}"));
+
                 // ES-D6: the quest board reply lands in a shared channel, so it shows the public view, never the caller's.
                 List<string> quests = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Discord.DiscordBrowseCommands", "HandleQuests");
                 r.Add(("Discord: !kmh-quests shows only public quests, whoever asks",

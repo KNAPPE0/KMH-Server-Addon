@@ -247,6 +247,8 @@ namespace KMHServerAddon.Maintenance
             yield return Features.Recovery.RecoveryStore.ClearForNewSeason;
             yield return Features.World.WorldStore.ClearForNewSeason;
             yield return Features.PlayerStats.PlayerStatsStore.ClearForNewSeason;
+            yield return Features.Guilds.GuildStore.ClearForNewSeason;
+            yield return Features.Guilds.Contributions.KmhGuildContributionLedger.ClearForNewSeason;
         }
 
     }

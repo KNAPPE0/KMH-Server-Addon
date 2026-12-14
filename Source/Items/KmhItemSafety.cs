@@ -147,6 +147,14 @@ namespace KMHServerAddon.Items
         public static string DisplayKey(KmhThingPayload p)
         {
             if (p == null) return "";
+            // A vouched stackable is shown by what a merge keeps, as RimWorld stacks it: meat of every freshness is one row,
+            // and a take drains several stacks, each keeping its own wear. Anything else keeps its whole state apart.
+            if (p.Mergeable)
+                return string.Join("|", new[]
+                {
+                    "m", p.DefName ?? "", p.StuffDefName ?? "", p.Quality.ToString(), p.Tainted ? "1" : "0",
+                    string.IsNullOrEmpty(p.ScribeXml) ? "plain" : MergeStates.GetValue(p.ScribeXml, MergeStateOf),
+                });
             return string.Join("|", new[]
             {
                 p.DefName ?? "", p.StuffDefName ?? "", p.Quality.ToString(),
@@ -193,9 +201,10 @@ namespace KMHServerAddon.Items
                 && a.Tainted == b.Tainted;
         }
 
-        // What a merge sums or averages (count, health, rot) and what only places one stack (id, position, map, forbidden).
+        // What a merge sums or averages (count, health, rot) and what only places or times one stack (id, position, map,
+        // forbidden, when it spawned): every saved stack has its own spawn tick, so keeping it apart split all rotting food.
         private static readonly System.Text.RegularExpressions.Regex PerStackElement = new System.Text.RegularExpressions.Regex(
-            @"<(id|pos|map|stackCount|health|rotProg|forbidden)>[^<]*</\1>", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+            @"<(id|pos|rot|map|stackCount|health|rotProg|forbidden|spawnedTick|despawnedTick|tickDelta|beenRevealed)>[^<]*</\1>", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<string, string> MergeStates
             = new System.Runtime.CompilerServices.ConditionalWeakTable<string, string>();
@@ -296,7 +305,7 @@ namespace KMHServerAddon.Items
             catch (Exception) { return false; }
         }
 
-        private static System.Xml.Linq.XDocument LoadBlob(string xml)
+        internal static System.Xml.Linq.XDocument LoadBlob(string xml)
         {
             var settings = new System.Xml.XmlReaderSettings
             {
@@ -311,6 +320,7 @@ namespace KMHServerAddon.Items
         {
             if (p == null || string.IsNullOrEmpty(p.DefName)) return false;
             if (!BlobMatches(p, out _)) return false;
+            p.Facts = null;   // derived by the server from the blob, never taken from a client
             if (p.StackCount < 1) p.StackCount = 1;
             if (string.IsNullOrEmpty(p.Fingerprint)) p.Fingerprint = GetStateFingerprint(p);
             p.Warnings = p.Warnings ?? new List<string>();

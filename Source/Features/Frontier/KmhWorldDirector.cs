@@ -321,6 +321,7 @@ namespace KMHServerAddon.Features.Frontier
                     }
 
                     List<int> exclude = Sites.SiteStore.AllOccupiedTiles();
+                    foreach (int q in World.QuestSiteStore.SurfaceTiles()) if (!exclude.Contains(q)) exclude.Add(q);
                     lock (_lock)
                         foreach (KeyValuePair<string, long> kv in _state.TargetCooldowns)
                             if (kv.Value > now && int.TryParse(kv.Key, out int t) && !exclude.Contains(t)) exclude.Add(t);

@@ -97,7 +97,12 @@ namespace KMHServerAddon.Features.Transport
         private void Clamp()
         {
             if (KmhApiPort < 1 || KmhApiPort > 65535) KmhApiPort = 5099;
-            if (string.IsNullOrWhiteSpace(BindAddress)) BindAddress = "127.0.0.1";
+            // A blanked value never widens exposure; say so, or remote players silently stay on the chat path.
+            if (string.IsNullOrWhiteSpace(BindAddress))
+            {
+                BindAddress = "127.0.0.1";
+                Diagnostics.ServerLog.WarnOnce("transport-blank-bind", "Transport.json BindAddress is blank, so the Colony Nexus API listens on this machine only (127.0.0.1) and remote players use the slower chat path. Set it to 0.0.0.0 for remote players.");
+            }
             TransportAdvanced a = Advanced ??= new TransportAdvanced();
             a.MaxConnections          = Bound(a.MaxConnections, 1, 100000, 200);
             a.MaxConnectionsPerIp     = Bound(a.MaxConnectionsPerIp, 1, a.MaxConnections, 6);

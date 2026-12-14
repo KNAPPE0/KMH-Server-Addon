@@ -46,6 +46,10 @@ namespace KMHServerAddon.Features.Discord
         // restart, or a quick reload left nothing polling until the next boot.
         public static void Start()
         {
+            DiscordConfig c = DiscordBridge.Config;
+            if (c != null && (c.WorldChatOnOfficialRelay || KmhOfficialRelay.Is(c.KmhChatChannelId) || KmhOfficialRelay.Is(c.ChatBridgeChannelId)))
+                ServerLog.Info($"Discord: channel {KmhOfficialRelay.ChannelId} is Colony Nexus's official Global Chat relay, which Colony Nexus Global runs. "
+                             + "This server still posts its own chat there, but takes nothing from it and runs no world chat or in-game relay to Global Chat there.");
             CancellationTokenSource cts;
             lock (_runLock)
             {
@@ -80,13 +84,16 @@ namespace KMHServerAddon.Features.Discord
         }
 
         // Only when the owner asked for it: most servers want their local chat local.
-        public static void IngestInGame(string player, string text)
+        public static void IngestInGame(string player, string text, bool signedIntoGlobal)
         {
-            DiscordConfig c = DiscordBridge.Config;
-            if (c == null || !c.WorldChatRelayInGameOn || !KmhGlobalChatRelay.Available) return;
+            if (!RelaysInGame(DiscordBridge.Config, signedIntoGlobal) || !KmhGlobalChatRelay.Available) return;
             if (string.IsNullOrWhiteSpace(text)) return;
             KmhGlobalChatRelay.Send(player, text, ChatRelaySources.InGame);
         }
+
+        // A player signed in to Global posts there under their own standing; carried under the owner's, a Global Chat ban was walked around.
+        internal static bool RelaysInGame(DiscordConfig c, bool signedIntoGlobal)
+            => c != null && c.WorldChatRelayInGameOn && !signedIntoGlobal;
 
         private static async Task PumpAsync(CancellationToken ct)
         {

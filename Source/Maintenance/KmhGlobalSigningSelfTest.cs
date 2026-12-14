@@ -26,6 +26,8 @@ namespace KMHServerAddon.Maintenance
         private const string ExpectedJoinTicketV2Vector = "86c6429ad923eeb7bb56bed1100cb8efcce41b16a87754a05a540430537b23bb";
         private const string ExpectedJoinTicketV2UnlinkedVector = "eb822bf156db882a1609a13b03ee6b6c6b4c1c9b0ea7951d48756a07c556de93";
         private const string ExpectedDiscordLookupVector = "4392533b7b3d7d1cbc89a1ef322024346ec4a587ffaae78b694aa0028f8596a2";
+        private const string ExpectedJoinTicketV3UncheckedVector = "0bea880113cb69ab4d1effd5aab4d8d8481915be3a33a93509d14c63b391f720";
+        private const string ExpectedJoinTicketV3CheckedVector = "e97424dbc35fd91a519e165cad8c9e7837ecb20e1d9c45c2b8b2e90b5a56851a";
 
         private static KmhJoinTicket TicketV2Vector() => new KmhJoinTicket
         {
@@ -222,6 +224,34 @@ namespace KMHServerAddon.Maintenance
                 return (ok, $"none {none}, daily {daily}, match {match}, kept {kept}, rotates {rotates}, rebound {rebound}, wired {wired}");
             });
 
+            Check("Global: a verified game without the current outage key (another computer, a reinstall) gets one at once", () =>
+            {
+                string u = "selftest_rk2_" + Guid.NewGuid().ToString("N").Substring(0, 6);
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                KmhKnownIdentities.Learn(u, "selftest-global-rk2-" + u, now);
+                string first = KmhKnownIdentities.IssueResumeKey(u, now, "");
+                bool holderKeeps = KmhKnownIdentities.IssueResumeKey(u, now + 60, KmhKnownIdentities.HashKeyForTest(first)) == null;
+                string other = KmhKnownIdentities.IssueResumeKey(u, now + 120, "");
+                bool otherGets = other != null && other != first && KmhKnownIdentities.ResumeMatches(u, other) && !KmhKnownIdentities.ResumeMatches(u, first);
+                string back = KmhKnownIdentities.IssueResumeKey(u, now + 180, KmhKnownIdentities.HashKeyForTest(first));
+                bool staleGets = back != null && KmhKnownIdentities.ResumeMatches(u, back) && !KmhKnownIdentities.ResumeMatches(u, other);
+                bool olderClientDaily = KmhKnownIdentities.IssueResumeKey(u, now + 240) == null;
+                bool ok = first != null && holderKeeps && otherGets && staleGets && olderClientDaily;
+                return (ok, $"first {first != null}, holder keeps {holderKeeps}, other install gets {otherGets}, stale copy gets {staleGets}, older client daily {olderClientDaily}");
+            });
+
+            Check("Global: the outage window runs from the latest verified sign-in, not from the file's daily mark", () =>
+            {
+                string u = "selftest_ow_" + Guid.NewGuid().ToString("N").Substring(0, 6);
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                long window = KmhJoinTicketHandler.OutageBindingSeconds;
+                KmhKnownIdentities.Learn(u, "selftest-global-ow-" + u, now);
+                KmhKnownIdentities.Learn(u, "selftest-global-ow-" + u, now + 80000);
+                bool fromLatest = KmhKnownIdentities.VerifiedWithin(u, now + 80000 + window - 60, window);
+                bool ends = !KmhKnownIdentities.VerifiedWithin(u, now + 80000 + window + 60, window);
+                return (fromLatest && ends, $"inside the window from the latest sign-in {fromLatest}, ends after it {ends}");
+            });
+
             Check("Global: a join without a ticket uses a recent sign-in only when this server's own view backs the reason", () =>
             {
                 var lan = System.Net.IPAddress.Parse("192.168.1.5");
@@ -291,6 +321,17 @@ namespace KMHServerAddon.Maintenance
                 bool ok = linked == ExpectedJoinTicketV2Vector && unlinked == ExpectedJoinTicketV2UnlinkedVector && lookup == ExpectedDiscordLookupVector;
                 return (ok, ok ? "byte-identical to the Global implementation"
                               : $"DRIFT - ticket {linked}, unlinked ticket {unlinked}, lookup {lookup}");
+            });
+
+            Check("Global: v3 join ticket bytes, with and without Global's own address match, match Colony Nexus Global's pinned vectors", () =>
+            {
+                KmhJoinTicket open = TicketV2Vector();
+                open.Version = KmhJoinTicket.Version3; open.Reached = "[2001:db8::5]:25555"; open.ReachChecked = false;
+                KmhJoinTicket matched = TicketV2Vector();
+                matched.Version = KmhJoinTicket.Version3; matched.Reached = "203.0.113.5:25555"; matched.ReachChecked = true;
+                string u = Hex(SHA256.HashData(open.Canonical())), c = Hex(SHA256.HashData(matched.Canonical()));
+                bool ok = u == ExpectedJoinTicketV3UncheckedVector && c == ExpectedJoinTicketV3CheckedVector;
+                return (ok, ok ? "byte-identical to the Global implementation" : $"DRIFT - unchecked {u}, checked {c}");
             });
 
             Check("Global: the signature format is fixed-width P1363, not DER", () =>
@@ -395,6 +436,15 @@ namespace KMHServerAddon.Maintenance
                     (KmhJoinTicketVerifier.Verify(make(myId, now.AddSeconds(-1).ToUnixTimeSeconds()), myId, now)
                         == TicketResult.Expired, "KMH-CON-401"));
 
+                Check("Global: a server clock as far behind as Global's own heartbeat window still verifies a ticket; further is refused", () =>
+                {
+                    KmhJoinTicketVerifier.ResetForTest();
+                    TicketResult slow = KmhJoinTicketVerifier.Verify(make(myId, good), myId, now.AddSeconds(-100));
+                    TicketResult tooSlow = KmhJoinTicketVerifier.Verify(make(myId, good), myId, now.AddSeconds(-(KmhJoinTicketVerifier.SkewSeconds + 10)));
+                    KmhJoinTicketVerifier.ResetForTest();
+                    return (slow == TicketResult.Ok && tooSlow == TicketResult.Expired, $"100 s behind: {slow}; past the window: {tooSlow}");
+                });
+
                 Check("Global: the same ticket cannot be presented twice", () =>
                 {
                     KmhJoinTicketVerifier.ResetForTest();
@@ -449,7 +499,18 @@ namespace KMHServerAddon.Maintenance
                     ["issued_at"] = t.IssuedAtUnix, ["expires_at"] = t.ExpiresAtUnix, ["nonce"] = t.Nonce,
                     ["key_fingerprint"] = t.KeyFingerprint, ["signature"] = t.Signature, ["version"] = t.Version,
                     ["discord_linked"] = t.DiscordLinked, ["discord_linked_at"] = t.DiscordLinkedAtUnix, ["session_nonce"] = t.SessionNonce,
+                    ["reached"] = t.Reached, ["reach_checked"] = t.ReachChecked,
                 };
+                Func<string, long, string, bool, string, KmhJoinTicket> makeV3 = (audience, expires, reached, reachChecked, session) =>
+                {
+                    KmhJoinTicket t = makeV2(audience, expires, true, session);
+                    t.Version = KmhJoinTicket.Version3;
+                    t.Reached = reached;
+                    t.ReachChecked = reachChecked;
+                    t.Signature = KmhGlobalSigning.Sign(directory, t.Canonical());
+                    return t;
+                };
+                const string OwnAddress = "203.0.113.5:25555", RelayAddress = "198.51.100.7:25555";
 
                 Check("Global: a v2 ticket verifies with its own session's nonce and says whether a Discord is linked, never which", () =>
                 {
@@ -505,6 +566,133 @@ namespace KMHServerAddon.Maintenance
                     TicketResult bound = KmhJoinTicketVerifier.Verify(stolen, myId, now, MySession);
                     TicketResult unsent = KmhJoinTicketVerifier.Verify(stolen, myId, now, "");
                     return (bound == TicketResult.WrongSession && unsent == TicketResult.Ok, $"sessionWithNonce={bound} noNonceSent={unsent}");
+                });
+
+                Check("Global: a v3 ticket Global matched verifies as v2 does; one it could not match verifies only on this server's own address, and a refusal spends no nonce", () =>
+                {
+                    KmhJoinTicketVerifier.ResetForTest();
+                    Func<string, bool> mine = r => r == OwnAddress;
+                    KmhJoinTicket matched = makeV3(myId, good, RelayAddress, true, MySession);
+                    KmhJoinTicket own = KmhJoinTicket.Parse(Json(makeV3(myId, good, OwnAddress, false, MySession)));
+                    KmhJoinTicket relayed = makeV3(myId, good, RelayAddress, false, MySession);
+                    TicketResult m = KmhJoinTicketVerifier.Verify(matched, myId, now, MySession, r => false),
+                                 o = KmhJoinTicketVerifier.Verify(own, myId, now, MySession, mine),
+                                 r1 = KmhJoinTicketVerifier.Verify(relayed, myId, now, MySession, mine),
+                                 unasked = KmhJoinTicketVerifier.Verify(relayed, myId, now, MySession),
+                                 later = KmhJoinTicketVerifier.Verify(relayed, myId, now, MySession, _ => true);
+                    bool ok = m == TicketResult.Ok && o == TicketResult.Ok && own.Version == KmhJoinTicket.Version3 && own.Reached == OwnAddress
+                           && !own.ReachChecked && r1 == TicketResult.WrongAddress && unasked == TicketResult.WrongAddress && later == TicketResult.Ok;
+                    return (ok, $"matchedByGlobal={m} ownAddress={o} relayed={r1} noAnswer={unasked} relayedNonceStillUnused={later}");
+                });
+
+                Check("Global: a v3 ticket's address and checked mark cannot be edited, it never reads as v2, and an unchecked one must name an address", () =>
+                {
+                    KmhJoinTicketVerifier.ResetForTest();
+                    KmhJoinTicket flipped = makeV3(myId, good, RelayAddress, false, MySession);
+                    flipped.ReachChecked = true;
+                    KmhJoinTicket moved = makeV3(myId, good, RelayAddress, false, MySession);
+                    moved.Reached = OwnAddress;
+                    KmhJoinTicket asV2 = makeV3(myId, good, OwnAddress, false, MySession);
+                    asV2.Version = KmhJoinTicket.Version2;
+                    KmhJoinTicket stripped = makeV3(myId, good, OwnAddress, true, MySession);
+                    stripped.Version = KmhJoinTicket.Version2; stripped.Reached = ""; stripped.ReachChecked = false;
+                    KmhJoinTicket blank = makeV3(myId, good, "", false, MySession);
+                    Func<string, bool> any = _ => true;
+                    TicketResult f = KmhJoinTicketVerifier.Verify(flipped, myId, now, MySession, any),
+                                 mv = KmhJoinTicketVerifier.Verify(moved, myId, now, MySession, any),
+                                 v2 = KmhJoinTicketVerifier.Verify(asV2, myId, now, MySession, any),
+                                 st = KmhJoinTicketVerifier.Verify(stripped, myId, now, MySession, any),
+                                 b = KmhJoinTicketVerifier.Verify(blank, myId, now, MySession, any);
+                    bool ok = f == TicketResult.BadSignature && mv == TicketResult.BadSignature && v2 == TicketResult.Malformed
+                           && st == TicketResult.BadSignature && b == TicketResult.Malformed;
+                    return (ok, $"checkedFlipped={f} addressEdited={mv} v3FieldsAsV2={v2} v3ReadAsV2={st} noAddress={b}");
+                });
+
+                Check("Global: the address a v3 ticket names is this server's only on its own interfaces and port or in the owner's JoinAddresses; a private one only for a connection from a private address", () =>
+                {
+                    System.Net.IPAddress pub = System.Net.IPAddress.Parse("198.51.100.9"), lan = System.Net.IPAddress.Parse("192.168.1.20"),
+                                         loop = System.Net.IPAddress.Loopback;
+                    Func<IEnumerable<System.Net.IPAddress>> ifs = () => new[]
+                    {
+                        System.Net.IPAddress.Parse("2001:db8::5"), System.Net.IPAddress.Parse("192.168.1.5"), System.Net.IPAddress.Loopback,
+                    };
+                    Func<string, System.Net.IPAddress[]> dns = h => h == "tunnel.example"
+                        ? new[] { System.Net.IPAddress.Parse("203.0.113.10") } : Array.Empty<System.Net.IPAddress>();
+                    string[] listed = { "203.0.113.9:7777", "tunnel.example:7000" };
+                    var cases = new (string Reached, System.Net.IPAddress Remote, bool Want, string What)[]
+                    {
+                        ("[2001:db8::5]:25555", pub, true, "own IPv6 interface"),
+                        ("[2001:db8::5]:25556", pub, false, "own interface, another port"),
+                        ("[2001:db8::6]:25555", pub, false, "not an interface"),
+                        ("203.0.113.9:7777", pub, true, "owner-listed literal"),
+                        ("203.0.113.9:25555", pub, false, "owner-listed address, another port"),
+                        ("203.0.113.10:7000", pub, true, "owner-listed name"),
+                        ("192.168.1.5:25555", lan, true, "LAN player on the LAN address"),
+                        ("192.168.1.5:25555", pub, false, "same private address relayed from outside"),
+                        ("127.0.0.1:25555", loop, true, "this machine"),
+                        ("127.0.0.1:25555", pub, false, "loopback relayed from outside"),
+                        ("192.168.1.5:25555", null, false, "private address, connection unknown"),
+                        ("nonsense", pub, false, "not an address"),
+                        ("[2001:db8::5]", pub, false, "no port"),
+                        ("", pub, false, "empty"),
+                    };
+                    var wrong = new List<string>();
+                    foreach (var c in cases)
+                        if (KmhReachedAddress.IsMine(c.Reached, c.Remote, 25555, listed, ifs, dns) != c.Want) wrong.Add(c.What);
+                    return (wrong.Count == 0, $"wrong: [{string.Join("; ", wrong)}] of {cases.Length}");
+                });
+
+                Check("Global: the join handler checks a v3 address with this server's own answer, refuses a relayed sign-in in words that send the player to the owner and never to the browser, and advertises the check", () =>
+                {
+                    var hadOut = KmhRouter.OutboundForTest;
+                    var hadHook = KmhJoinTicketHandler.ReachedIsMineHook;
+                    var reasons = new List<string>();
+                    KmhRouter.OutboundForTest = (cl, kind, data) =>
+                    {
+                        if (kind == KmhProtocol.Kind.JoinVerified) reasons.Add((string)Newtonsoft.Json.Linq.JObject.FromObject(data)["reason"] ?? "");
+                    };
+                    var c = new ServerClient(null, null, createListener: false);
+                    c.GetData<UserFile>(new UserFile { Username = "selftest_v3" });
+                    try
+                    {
+                        KmhJoinTicketVerifier.ResetForTest();
+                        KmhJoinTicketHandler.ReachedIsMineHook = (cl, reached) => reached == OwnAddress;
+                        string session = KmhVerifiedPlayers.SessionNonceFor(c);
+                        KmhJoinTicketHandler.Handle(c, Json(makeV3(myId, good, RelayAddress, false, session)), "", myId, now);
+                        bool relayRefused = KmhVerifiedPlayers.IdFor(c).Length == 0 && reasons.Count == 1
+                                         && reasons[0] == KmhJoinTicketHandler.AddressUnmatched;
+                        KmhJoinTicket ownTicket = makeV3(myId, good, OwnAddress, false, session);
+                        KmhJoinTicketHandler.Handle(c, Json(ownTicket), "", myId, now);
+                        bool ownVerified = KmhVerifiedPlayers.IdFor(c) == ownTicket.PlayerGlobalId;
+                        string kept = KmhJoinTicketHandler.OtherAddressText("", ":25555");
+                        string listed = KmhJoinTicketHandler.OtherAddressText("play.example.net", "play.example.net:25555");
+                        bool words = kept == KmhJoinTicketHandler.AddressUnmatched && listed.Contains("play.example.net:25555")
+                                  && kept.IndexOf("browser", StringComparison.OrdinalIgnoreCase) < 0
+                                  && listed.IndexOf("browser", StringComparison.OrdinalIgnoreCase) < 0;
+                        bool advertised = Array.IndexOf(KmhCapabilities.Manifest.Split(','), KmhCapabilities.JoinTicketV3) >= 0;
+                        bool ok = relayRefused && ownVerified && words && advertised;
+                        return (ok, $"relayed refused={relayRefused} ({string.Join(" | ", reasons)}); own address verified={ownVerified}; texts={words}; advertised={advertised}");
+                    }
+                    finally
+                    {
+                        KmhRouter.OutboundForTest = hadOut;
+                        KmhJoinTicketHandler.ReachedIsMineHook = hadHook;
+                        KmhVerifiedPlayers.Forget(c);
+                        Features.LinkedAccounts.DiscordIdentity.Forget(c);
+                        Features.PlayerStats.KmhGameplayEvidence.Forget(c);
+                    }
+                });
+
+                Check("Global: JoinAddresses keeps only host:port entries, at most 16, and only the console or the file can set it", () =>
+                {
+                    var many = new List<string> { "203.0.113.9:7777", "nonsense", "http://x.example/y:1", "[2001:db8::5]:25555", "tunnel.example:7000" };
+                    for (int i = 1; i <= 20; i++) many.Add($"198.51.100.{i}:7000");
+                    GlobalConfig cfg = GlobalConfig.ClampForTest(new GlobalConfig { JoinAddresses = many.ToArray() });
+                    bool ok = cfg.JoinAddresses.Length == 16 && cfg.JoinAddresses[0] == "203.0.113.9:7777"
+                           && Array.IndexOf(cfg.JoinAddresses, "nonsense") < 0 && Array.FindIndex(cfg.JoinAddresses, a => a.Contains("/")) < 0
+                           && Array.IndexOf(cfg.JoinAddresses, "[2001:db8::5]:25555") >= 0 && Array.IndexOf(cfg.JoinAddresses, "tunnel.example:7000") >= 0
+                           && AdminCommands.KmhConfigSchema.IsConsoleOnly("JoinAddresses");
+                    return (ok, $"kept {cfg.JoinAddresses.Length}: {string.Join(", ", cfg.JoinAddresses, 0, Math.Min(5, cfg.JoinAddresses.Length))}; console only {AdminCommands.KmhConfigSchema.IsConsoleOnly("JoinAddresses")}");
                 });
 
                 Check("Global: a forged, edited, expired, foreign, other-session or replayed v2 ticket changes nothing; only a good one is offered", () =>

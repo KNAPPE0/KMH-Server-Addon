@@ -26,6 +26,7 @@ namespace KMHServerAddon.Maintenance
             ["ConnectedTreasury"] = "ConnectedPending",
             ["Reports"]           = "ReportsHeld",
             ["FourthSpeed"]       = "DisabledFeatures",
+            ["RwtDirectTrades"]   = "RwtDirectTrades",
         };
 
         public static List<(string Name, bool Ok, string Detail)> Run()

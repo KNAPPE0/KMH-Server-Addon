@@ -37,7 +37,8 @@ namespace KMHServerAddon.Items
             int n = 0;
             foreach (System.Reflection.PropertyInfo p in typeof(KmhThingPayload).GetProperties())
             {
-                if (!p.CanWrite || p.Name == nameof(KmhThingPayload.Warnings) || p.Name == nameof(KmhThingPayload.StackCount)) continue;
+                if (!p.CanWrite || p.Name == nameof(KmhThingPayload.Warnings) || p.Name == nameof(KmhThingPayload.StackCount)
+                    || p.Name == nameof(KmhThingPayload.Facts)) continue;
                 object v = p.PropertyType == typeof(bool) ? (object)!(bool)p.GetValue(full) : p.PropertyType == typeof(int) ? 700 + ++n
                          : p.PropertyType == typeof(long) ? 9000L + ++n : p.PropertyType == typeof(string) ? "v" + ++n : null;
                 if (v == null) { props.Add(null); continue; }
@@ -51,6 +52,13 @@ namespace KMHServerAddon.Items
                 else if (!Equals(p.GetValue(full), p.GetValue(copied))) dropped.Add(p.Name);
             r.Add(("Item: clone copies every payload property, each set away from its default",
                    dropped.Count == 0 && props.Count >= 16, dropped.Count == 0 ? $"{props.Count} properties" : "dropped: " + string.Join(", ", dropped)));
+
+            // Facts are derived per view; a clone may be stored, so it must never carry them.
+            KmhThingPayload shown = KmhItemService.ClonePayload(src, 1);
+            shown.Facts = new KmhItemFacts { Ingredients = new List<string> { "RawRice" }, RotMin = 1, RotMax = 2 };
+            r.Add(("Item: a clone leaves the display-only facts behind",
+                   KmhItemService.ClonePayload(shown, 1).Facts == null && KmhItemService.CloneWithoutBlob(shown).Facts == null,
+                   "facts not copied into a clone or a blob-less copy"));
 
             clone.Warnings.Add("w2");
             r.Add(("Item: clone deep-copies Warnings",
@@ -214,6 +222,36 @@ namespace KMHServerAddon.Items
             r.Add(("Merge: food stacks merge across count, wear and place, but never across ingredients, in the vault too",
                    sameKindMerges && ingredientsKept && blobVsNone && stored && rows == 2,
                    $"sameMeal={sameKindMerges} ingredientsKept={ingredientsKept} savedVsUnsaved={blobVsNone} stored={stored} vaultRows={rows} (expected 2)"));
+
+            // Ten x75 stacks of human meat as the game saves them: each with its own spawn ticks, tick delta and reveal flag.
+            KmhThingPayload Meat(int i)
+            {
+                int spawned = 120000 + 3600 * i;
+                var p = Pay("Meat_Human", "", 0, 60, false, mergeable: true);
+                p.StackCount = 75; p.Splittable = true; p.RotProgressTicks = 1000 * i; p.Fingerprint = "selftest-meat-" + i;
+                p.ScribeXml = $"<savegame><t Class=\"ThingWithComps\"><def>Meat_Human</def><tickDelta>{i % 5}</tickDelta><id>Meat_Human{500 + i}</id>"
+                            + $"<map>0</map><pos>(3, 0, {i})</pos><rot>{i % 4}</rot><health>60</health><stackCount>75</stackCount><spawnedTick>{spawned}</spawnedTick>"
+                            + $"<despawnedTick>{spawned + 77}</despawnedTick><beenRevealed>{(i % 2 == 0 ? "True" : "False")}</beenRevealed>"
+                            + $"<forbidden>False</forbidden><rotProg>{1000 * i}</rotProg></t></savegame>";
+                return p;
+            }
+            string meatOwner = "selftest_meat_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            int deposited = 0, meatRows = -1, before = -1, took = -1, after = -1;
+            try
+            {
+                for (int i = 0; i < 10; i++) if (Features.Treasury.TreasuryStore.DepositPayload(meatOwner, Meat(i))) deposited += 75;
+                List<KmhThingPayload> held = Features.Treasury.TreasuryStore.StoredPayloadsForTest(meatOwner);
+                meatRows = held.Count;
+                before = held.Sum(p => p.StackCount);
+                List<KmhThingPayload> got = held.Count == 0 ? null
+                    : Features.Treasury.TreasuryStore.WithdrawPayloads(meatOwner, held[0].Fingerprint, 300, "selftest");
+                took = got?.Sum(p => p.StackCount) ?? 0;
+                after = Features.Treasury.TreasuryStore.StoredPayloadsForTest(meatOwner).Sum(p => p.StackCount);
+            }
+            finally { Features.Treasury.TreasuryStore.PurgeOwnerForTest(meatOwner); }
+            r.Add(("Merge: ten deposited x75 stacks of meat are one vault row of 750; taking 300 leaves exactly 450",
+                   deposited == 750 && meatRows == 1 && before == 750 && took == 300 && after == 450,
+                   $"deposited {deposited}, rows {meatRows}, held {before}, took {took}, left {after}"));
         }
     }
 }

@@ -94,7 +94,7 @@ namespace KMHServerAddon.Features.Treasury
         }
 
         // What the approval approved is the escrow; the deposit itself is kept as sent, for the same handler to run at boot.
-        private static Transactions.KmhTransaction OpenHeldRow(PreApproval a, KmhEnvelope env)
+        private static Transactions.KmhTransaction OpenHeldRow(PreApproval a, KmhEnvelope env, string why = "held through maintenance")
         {
             string txn = env.GetString("txn_id") ?? "";
             string what = a.Kind == "item" ? $"x{a.Qty} {a.ItemDefName}" : $"{a.Amount} silver";
@@ -102,7 +102,7 @@ namespace KMHServerAddon.Features.Treasury
             t.RequestKey  = txn;
             t.Destination = "personal_treasury";
             t.TargetKind  = Transactions.KmhTransactionRepository.TargetHeldDeposit;
-            t.Validated   = $"deposit of {what} held through maintenance (txn {txn})";
+            t.Validated   = $"deposit of {what} {why} (txn {txn})";
             if (a.Kind == "item") t.EscrowItems[a.ItemDefName ?? ""] = a.Qty;
             else t.EscrowSilver = a.Amount;
             t.Advance(Transactions.KmhTxState.Validating);
@@ -519,12 +519,37 @@ namespace KMHServerAddon.Features.Treasury
         // The colony a confirm or reconcile speaks for; "" from an older client or a save made before ledgers had ids.
         private static string LedgerOf(KmhEnvelope env) => TreasuryStore.LedgerIdOrEmpty(env?.GetString("ledger"));
 
+        // One connection carries one loaded colony; what it last reported stamps the deposits it opens.
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ServerClient, string> _connLedger
+            = new System.Runtime.CompilerServices.ConditionalWeakTable<ServerClient, string>();
+
+        internal static void NoteConnectionLedger(ServerClient client, string ledger)
+        {
+            if (client != null && !string.IsNullOrEmpty(ledger)) _connLedger.AddOrUpdate(client, ledger);
+        }
+
+        internal static string ConnectionLedger(ServerClient client)
+            => client != null && _connLedger.TryGetValue(client, out string l) ? l : "";
+
+        // An approved deposit's goods already left the colony: a vault write that failed holds it for the next start instead of dropping it.
+        internal static bool HoldUnrecorded(ServerClient client, string username, string kind, long amount, string itemDef, int qty, KmhEnvelope env)
+        {
+            string txn = env?.GetString("txn_id") ?? "";
+            if (_landingHeld || env == null || TreasuryStore.KnowsTxn(username, txn)) return false;
+            var a = new PreApproval { User = username, Kind = kind, Amount = amount, ItemDefName = itemDef ?? "", Qty = qty };
+            if (OpenHeldRow(a, env, "held after the vault could not be written") == null) return false;
+            ServerLog.Error($"Treasury: {username}'s approved deposit (txn {txn}) could not be written to the vault - held, it lands at the next start.");
+            KmhRouter.Notify(client, "neutral", "The server could not record your deposit just now. It is kept safe and lands when the server next starts.");
+            return true;
+        }
+
         private static void OnDepositConfirm(ServerClient client, KmhEnvelope env)
         {
             string username = client?.GetData<UserFile>()?.Username;
             if (string.IsNullOrEmpty(username)) return;
             System.Collections.Generic.List<string> ids = env?.GetStringList("txn_ids");
             NoteSaveGeneration(username, env, "confirm");
+            NoteConnectionLedger(client, LedgerOf(env));
             int committed = TreasuryStore.ConfirmDeposits(username, ids, LedgerOf(env), env?.GetLong("epoch", 0) ?? 0);
             TreasuryStore.PersistSaveGeneration();
             if (committed > 0)
@@ -543,6 +568,7 @@ namespace KMHServerAddon.Features.Treasury
             System.Collections.Generic.List<string> unsaved = env?.GetStringList("pending") ?? new System.Collections.Generic.List<string>();
             bool rolledBack = NoteSaveGeneration(username, env, "reconcile");
             string ledger = LedgerOf(env);
+            NoteConnectionLedger(client, ledger);
             long gen = env?.GetLong("epoch", 0) ?? 0;
             (int committed, int reverted) = TreasuryStore.ReconcileDeposits(username, ids, unsaved, ReconcileGraceSeconds, ledger, gen);
 
@@ -684,12 +710,13 @@ namespace KMHServerAddon.Features.Treasury
                 if (!preApproved && TooManyUnconfirmed(username, out string backlog))
                 { KmhRouter.Notify(client, "negative", backlog); SendSnapshotTo(client); return; }
                 if (TreasuryStore.BeginPendingDeposit(username, new Dto.PendingDeposit
-                        { TxnId = txnId, Kind = Dto.PendingDeposit.KindSilver, Silver = net, Fee = fee }))
+                        { TxnId = txnId, Kind = Dto.PendingDeposit.KindSilver, Silver = net, Fee = fee, OpenedLedger = ConnectionLedger(client) }))
                 {
                     ServerLog.Info($"Treasury: {username} deposit {net}s PENDING (txn {txnId}, fee {fee}s -> house pool on commit) - awaiting durable-save confirm");
                     NoteDeposit(username, amount);
                     Features.Economy.EconomyAccess.Audit(username, false, false, amount);
                 }
+                else if (preApproved) HoldUnrecorded(client, username, "silver", amount, "", 0, env);
                 SendSnapshotTo(client);
                 return;
             }
@@ -898,11 +925,13 @@ namespace KMHServerAddon.Features.Treasury
                 {
                     string defLabel = req.Payloads.Count > 0 ? (req.Payloads[0]?.DefName ?? "") : "";
                     if (TreasuryStore.BeginPendingDeposit(username, new Dto.PendingDeposit
-                            { TxnId = req.TxnId, Kind = Dto.PendingDeposit.KindPayload, Payloads = req.Payloads, Qty = total, ItemDefName = defLabel }))
+                            { TxnId = req.TxnId, Kind = Dto.PendingDeposit.KindPayload, Payloads = req.Payloads, Qty = total, ItemDefName = defLabel,
+                              OpenedLedger = ConnectionLedger(client) }))
                     {
                         ServerLog.Info($"Treasury: {username} payload deposit x{total} PENDING (txn {req.TxnId}) - awaiting durable-save confirm");
                         NoteDeposit(username, value);
                     }
+                    else if (preApproved) HoldUnrecorded(client, username, "item", 0, req.ItemDefName, req.Qty, env);
                     SendSnapshotTo(client);
                     return;
                 }
@@ -921,11 +950,12 @@ namespace KMHServerAddon.Features.Treasury
             if (durable)
             {
                 if (TreasuryStore.BeginPendingDeposit(username, new Dto.PendingDeposit
-                        { TxnId = req.TxnId, Kind = Dto.PendingDeposit.KindItem, ItemDefName = itemDefName, Qty = qty }))
+                        { TxnId = req.TxnId, Kind = Dto.PendingDeposit.KindItem, ItemDefName = itemDefName, Qty = qty, OpenedLedger = ConnectionLedger(client) }))
                 {
                     ServerLog.Info($"Treasury: {username} deposit x{qty} {itemDefName} PENDING (txn {req.TxnId}) - awaiting durable-save confirm");
                     NoteDeposit(username, value);
                 }
+                else if (preApproved) HoldUnrecorded(client, username, "item", 0, itemDefName, qty, env);
                 SendSnapshotTo(client);
                 return;
             }

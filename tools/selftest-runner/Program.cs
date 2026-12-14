@@ -46,6 +46,11 @@ class P
 
     static int Main(string[] a)
     {
+        if (a.Length == 0 || string.IsNullOrWhiteSpace(a[0]))
+        {
+            Console.WriteLine("usage: selftest-runner <KMHServerAddon.dll> [probe folder ...]");
+            return 2;
+        }
         // Absolute first: the working directory moves below and a relative argument would stop resolving.
         string target = Path.GetFullPath(a[0]);
         _probe = a.Skip(1).Select(Path.GetFullPath).ToArray();

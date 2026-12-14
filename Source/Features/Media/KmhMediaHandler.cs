@@ -40,7 +40,7 @@ namespace KMHServerAddon.Features.Media
             if (!AllowResolve(user, cfg)) { Fail(client, id, "too many media requests - try again shortly"); return; }
 
             // Off the network thread: this fetches, decodes and re-encodes, none of which belongs in a packet handler.
-            Task<KmhMediaCache.Entry> resolve = ResolveSharedAsync(id, url, cfg);
+            Task<KmhMediaCache.Entry> resolve = ResolveSharedAsync(id, url, cfg, user);
             _ = Task.Run(async () =>
             {
                 try
@@ -62,7 +62,7 @@ namespace KMHServerAddon.Features.Media
             new Dictionary<string, Task<KmhMediaCache.Entry>>(StringComparer.Ordinal);
 
         // One popular gif and twenty players loading it is ONE fetch and one transcode; the rest wait on the same task.
-        private static Task<KmhMediaCache.Entry> ResolveSharedAsync(string id, string url, MediaConfig cfg)
+        private static Task<KmhMediaCache.Entry> ResolveSharedAsync(string id, string url, MediaConfig cfg, string user)
         {
             lock (_inFlightLock)
             {
@@ -70,7 +70,7 @@ namespace KMHServerAddon.Features.Media
 
                 Task<KmhMediaCache.Entry> started = Task.Run(async () =>
                 {
-                    try { return await ResolveAsync(id, url, cfg).ConfigureAwait(false); }
+                    try { return await ResolveAsync(id, url, cfg, user).ConfigureAwait(false); }
                     finally { lock (_inFlightLock) _inFlight.Remove(id); }
                 });
                 _inFlight[id] = started;
@@ -86,12 +86,21 @@ namespace KMHServerAddon.Features.Media
             lock (_lastError) return _lastError.TryGetValue(id ?? "", out string e) ? e : "could not prepare that media";
         }
 
-        internal static async Task<KmhMediaCache.Entry> ResolveAsync(string id, string url, MediaConfig cfg)
+        internal static async Task<KmhMediaCache.Entry> ResolveAsync(string id, string url, MediaConfig cfg, string user = null)
         {
             ServerLog.Debug($"Media resolve {id}: fetching {url}");
 
             KmhMediaFetch.Result fetched = await KmhMediaFetch.GetAsync(url, cfg, CancellationToken.None)
                                                              .ConfigureAwait(false);
+            if (!fetched.Ok && (fetched.Error == "HTTP 403" || fetched.Error == "HTTP 404") && KmhVideoPrepare.IsDiscord(url))
+            {
+                string fresh = await RenewedAsync(id, url, user).ConfigureAwait(false);
+                if (fresh.Length > 0)
+                {
+                    url = fresh;
+                    fetched = await KmhMediaFetch.GetAsync(url, cfg, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
             if (!fetched.Ok)
             {
                 Remember(id, fetched.Error);
@@ -114,6 +123,22 @@ namespace KMHServerAddon.Features.Media
             KmhMediaCache.Entry stored = KmhMediaCache.Store(id, url, converted, cfg);
             if (stored == null) Remember(id, "could not cache the converted media");
             return stored;
+        }
+
+        // A signed Discord link dies after a day while history keeps the line, so it is re-signed through the bot, as videos are.
+        private static async Task<string> RenewedAsync(string id, string stale, string user)
+        {
+            if (string.IsNullOrEmpty(user)) return "";
+            string reference = Chat.ChatStore.MediaRefOfMediaId(id, out string channel);
+            if (reference.Length == 0 || !Chat.ChatHandler.CanUserAccess(user, channel)) return "";
+            if (!Chat.ChatDiscordMedia.TryParseRef(reference, out ulong ch, out ulong msg, out ulong att)) return "";
+            Task<(string Url, string Reason)> answer = Chat.ChatMediaRefresh.Resolve(user, reference, ch, msg, att, DateTime.UtcNow);
+            if (answer == null) return "";
+            string fresh;
+            try { (fresh, _) = await answer.ConfigureAwait(false); }
+            catch { return ""; }
+            string source = Chat.ChatMediaUrl.ResolverSourceFor(Chat.ChatConfig.Current, fresh ?? "");
+            return KmhVideoPrepare.SameAttachment(source, KmhVideoCache.IdentityOf(stale)) ? source : "";
         }
 
         private static void Remember(string id, string error)

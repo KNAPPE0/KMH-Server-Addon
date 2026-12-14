@@ -91,6 +91,20 @@ namespace KMHServerAddon.SubProtocol
             r.Add(("Transport: absurd chunk counts, indexes and sizes are refused",
                    why1 != null && why2 != null && why3 != null, $"{why1} / {why2} / {why3}"));
 
+            // I-087: a transfer declaring far more than it sends is refused before its declared size is allocated.
+            var shortOne = new KmhFragments.Assembler();
+            string shortWhy, shortWhy2 = null;
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            KmhEnvelope shortGot = shortOne.Accept(new KmhEnvelope(KmhFragments.Kind, new
+            { tid = "short", kind = "k", i = 0, n = 1, len = (int)KmhFragments.MaxTransferBytes, hash = "x", data = Convert.ToBase64String(new byte[8]) }), out shortWhy);
+            for (int i = 0; i < 2; i++)
+                shortOne.Accept(new KmhEnvelope(KmhFragments.Kind, new
+                { tid = "short2", kind = "k", i, n = 2, len = 2 * KmhFragments.RawChunkBytes, hash = "x", data = Convert.ToBase64String(new byte[8]) }), out shortWhy2);
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+            r.Add(("Transport: a transfer shorter than it declared is refused without allocating its declared size",
+                   shortGot == null && shortWhy != null && shortWhy2 != null && allocated < KmhFragments.RawChunkBytes,
+                   $"refused: '{shortWhy}' / '{shortWhy2}', allocated {allocated} bytes (want < {KmhFragments.RawChunkBytes})"));
+
             var flood = new KmhFragments.Assembler();
             string floodWhy = null;
             for (int i = 0; i < KmhFragments.MaxConcurrentPerPeer + 2; i++)

@@ -225,6 +225,8 @@ namespace KMHServerAddon.Setup
         public static void SetVideoPlayback(string dir, bool on, SetupIo io)
         {
             if (!File.Exists(KmhConfigPath(dir, "Media"))) return;
+            // Never written off: the server already stands down without the tools, and an "off" left here outlived a later install.
+            if (!on) { io.Info("video playback starts on its own once the media tools are installed ('KMHServerAddon setup check' offers them)"); return; }
             Edit(dir, "Media", o =>
             {
                 if (o["Video"] is JObject v) v["ServerEnabled"] = on;
@@ -489,7 +491,8 @@ namespace KMHServerAddon.Setup
             $"RuntimeDirectory={unitName}\nRuntimeDirectoryMode=0700\n" +
             $"ExecStartPre=/bin/sh -c 'rm -f /run/{unitName}/console; mkfifo -m 0600 /run/{unitName}/console'\n" +
             $"ExecStart=/bin/sh -c 'exec 3<>/run/{unitName}/console; exec \"{dir}/KMHServerAddon\" <&3'\n" +
-            "KillSignal=SIGINT\nTimeoutStopSec=90\nRestart=on-failure\nRestartSec=15\n" +
+            // 42 is 'kmh restart' (KmhRestart.ExitCode): a clean exit that must still be started again.
+            "KillSignal=SIGINT\nTimeoutStopSec=90\nRestart=on-failure\nRestartSec=15\nSuccessExitStatus=42\nRestartForceExitStatus=42\n" +
             "StandardOutput=journal\nStandardError=journal\nNoNewPrivileges=true\n\n" +
             "[Install]\nWantedBy=multi-user.target\n";
     }

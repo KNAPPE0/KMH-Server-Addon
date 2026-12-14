@@ -67,8 +67,9 @@ namespace KMHServerAddon.Maintenance
                 ModerationGate(r);
 
                 // Read off the ingest's own condition, not a token distance, which a comment between them would break.
+                // "inbound &&" first is the official Global Chat channel's gate, held by the security audit's own checks.
                 bool ingestGuard = Regex.IsMatch(bridge,
-                    @"if \(relayable\s*&&\s*!worldOwnsChannel\s*&&\s*!rwtTookIt");
+                    @"if \((inbound\s*&&\s*)?relayable\s*&&\s*!worldOwnsChannel\s*&&\s*!rwtTookIt");
 
                 // One channel on both KMH bridges would deliver each Discord message twice to the same players.
                 r.Add(("Discord relay: a channel shared by both KMH bridges delivers once, not twice",
@@ -80,7 +81,7 @@ namespace KMHServerAddon.Maintenance
                        ingestGuard ? "" : "A SHARED RWT/KMH CHANNEL DELIVERS TWICE"));
 
                 // Gate on what the RWT bridge took, not the channel: it cannot carry pictures, so channel gating drops images.
-                bool imagesSurvive = Regex.IsMatch(bridge, @"bool rwtTookIt = false;[\s\S]{0,200}?if \(hasText");
+                bool imagesSurvive = Regex.IsMatch(bridge, @"bool rwtTookIt = false;[\s\S]{0,200}?if \((inbound\s*&&\s*)?hasText");
                 r.Add(("Discord relay: an image still reaches KMH chat on a shared RWT channel", imagesSurvive, ""));
 
                 bool earlyReturn = Regex.IsMatch(bridge, @"RelayDiscordToInGame[\s\S]{0,120}?\n\s*return\s*;");

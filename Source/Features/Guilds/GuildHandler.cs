@@ -333,7 +333,7 @@ namespace KMHServerAddon.Features.Guilds
         {
             string actor  = client?.GetData<UserFile>()?.Username;
             // Each invite queues a notice under the name, so only a known player's stored spelling is used.
-            string target = Features.PlayerStats.PlayerStatsStore.KnownName(env?.GetString("username"));
+            string target = Features.PlayerStats.PlayerStatsStore.KnownOrAccountName(env?.GetString("username"));
             if (target == null) { KmhRouter.Notify(client, "negative", "Nobody by that name has played on this server."); return; }
             if (GuildStore.Invite(actor, target, out string gname, out string err, out bool already, Features.Economy.EconomyContext.FromEnvelope(env)))
             {
@@ -381,6 +381,13 @@ namespace KMHServerAddon.Features.Guilds
 
             List<string> known = new List<string>(online);
             try { known.AddRange(PlayerStats.PlayerStatsStore.Usernames()); } catch { }
+            // A season reset empties the standings, not RWT's accounts; banned ones stay out.
+            try
+            {
+                var accounts = Identity.StaffRegistry.Accounts(System.TimeSpan.FromMinutes(1));
+                if (accounts != null) foreach (var a in accounts) if (!a.Value.Banned) known.Add(a.Key);
+            }
+            catch { }
 
             HashSet<string> seen = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
             List<InvitablePlayerDto> players = new List<InvitablePlayerDto>();
@@ -516,6 +523,12 @@ namespace KMHServerAddon.Features.Guilds
                 if (!string.IsNullOrEmpty(u) && memberSet.Contains(u)) targets.Add(c);
             }
             KmhRouter.SendToMany(targets, KmhProtocol.Kind.GuildSnapshot, envelope);
+        }
+
+        // After staff changed guilds behind the players' backs (wipe, reset, repair): each player's own view.
+        internal static void BroadcastAll()
+        {
+            foreach (ServerClient c in Online()) SendSnapshotTo(c);
         }
 
         // A change to the guild itself rather than one member's action - a donation landing in its vault.

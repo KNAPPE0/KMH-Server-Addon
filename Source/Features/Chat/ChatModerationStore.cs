@@ -62,13 +62,13 @@ namespace KMHServerAddon.Features.Chat
             return false;
         }
 
-        // Only known players can be added, so a script cannot fill the file; removal is never refused.
+        // Only known players, or a Discord name on a recent bridged line, can be added, so a script cannot fill the file; removal is never refused.
         public static bool SetBlock(string blocker, string target, bool on, out string refusal)
         {
             refusal = null;
             if (string.IsNullOrEmpty(blocker) || string.IsNullOrEmpty(target)
                 || string.Equals(blocker, target, StringComparison.OrdinalIgnoreCase)) return false;
-            if (on && (target.Length > Util.KmhSafe.MaxUsernameLength || !IsKnownPlayer(target)))
+            if (on && (target.Length > Util.KmhSafe.MaxUsernameLength || !(IsKnownPlayer(target) || ChatStore.IsRecentDiscordSender(target))))
             {
                 refusal = "There's no player by that name on this server.";
                 return false;

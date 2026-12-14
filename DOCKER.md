@@ -6,7 +6,8 @@ The image `ghcr.io/knappe0/kmh-server-addon` runs a RimWorld Together server wit
 
 - **Platform:** Linux hosts with a 64-bit Intel or AMD processor (x86-64), the only ones this image is built and tested for. RimWorld Together also publishes ARM servers, but there is no ARM image yet.
 - **Private by default:** no public listing and no telemetry until you turn them on. The server registers privately with Colony Nexus Global, never listed, because players sign in with Steam through it. [PRIVACY.md](PRIVACY.md) says what each one shares.
-- **RimWorld Together is not inside the image.** Its licence does not allow that. At first start, setup downloads the official RimWorld Together server from its GitHub release and checks it against a pinned checksum. To start without internet, see "Offline first start".
+- **RimWorld Together is not inside the image.** Its licence does not allow that. At first start, setup downloads the official RimWorld Together server from its GitHub release and checks it against a SHA-256 pinned in setup. To start without internet, see "Offline first start".
+- **Neither are the media tools.** yt-dlp, ffmpeg and ffprobe let any video posted in chat play in game. The first start downloads them into the volume; see "In-game video".
 
 ## Quick start
 
@@ -15,7 +16,7 @@ docker run -d --name colony-nexus --restart unless-stopped \
   -p 25555:25555 -p 5099:5099 -v colony-nexus-data:/data \
   -e KMH_SERVER_NAME="My Colony Nexus Server" -e KMH_OWNER="YourRimWorldTogetherName" \
   --stop-signal SIGINT --stop-timeout 120 \
-  ghcr.io/knappe0/kmh-server-addon:1.4.0
+  ghcr.io/knappe0/kmh-server-addon:1.4.0.1
 ```
 
 The first start sets the server up, which takes a few minutes. Follow it with `docker logs -f colony-nexus`. The container reports `healthy` once the server is running.
@@ -61,6 +62,7 @@ The `/data` volume holds everything:
 - the world, players, economies and guilds;
 - the Colony Nexus settings and server identity;
 - extensions;
+- the media tools, in `/data/Tools`;
 - logs and backups.
 
 Back up that volume, and nothing else is needed.
@@ -77,6 +79,17 @@ Many server settings can also be changed in game, or with `kmh config` in the co
 
 **What the server keeps, and for how long.** [PRIVACY.md](PRIVACY.md) section 3 lists it, with what you can change. Docker's own logs are capped by the compose file at 5 files of 10 MB.
 
+## In-game video
+
+The server converts videos players post into a format every player's game plays. That needs yt-dlp, ffmpeg and ffprobe. They are free, but they belong to other people under their own licences, so the image does not include them.
+
+- **First start.** The container downloads them, about 300 MB, from their publishers' GitHub releases into `/data/Tools`. ffmpeg is the LGPL build. These are the publishers' current releases, not versions pinned in the image: each file is checked against the checksum list its publisher posts beside it, which catches a broken or cut-off download but is fetched from the same place as the file. The log shows `Media tools: installed`.
+- **Later starts.** The tools stay in the volume. ffmpeg and ffprobe are not downloaded again; yt-dlp is replaced when it is older than 14 days (see "Updating yt-dlp").
+- **A failed download** never stops the server. The log says `Media tools: the download did not finish` and why. The server starts without the tools, and the next start tries again.
+- **Skipping it.** Set `KMH_MEDIA_TOOLS=false`. Videos then play only in formats players' games can decode as posted.
+- **Updating yt-dlp.** Sites change, and an old yt-dlp stops working with them. Each start replaces a yt-dlp older than 14 days with the current release (ffmpeg is kept); a server that is never restarted keeps the one it has. To replace it sooner, delete `/data/Tools/yt-dlp` (`docker exec colony-nexus rm /data/Tools/yt-dlp`), then restart the container.
+- **No internet on the host.** Run `bash Tools/get-media-tools.sh` from the Linux release zip (a zip keeps no execute bit) on a machine that has internet. Then copy the `Tools` folder it fills into the volume as `/data/Tools`, owned by user 10001.
+
 ## Updating
 
 Pull the new image and recreate the container:
@@ -89,14 +102,15 @@ docker compose up -d
 At start the container sees that the image is newer than the server in `/data`. Setup then backs the server up and updates it; the world and your settings are kept.
 
 - To update only when you choose, set `KMH_AUTO_UPDATE=false`.
+- Colony Nexus v1.4.0.1 (build rel-308) speaks wire protocol v4: update the image AND tell your players to update the Colony Nexus mod (a v1.4.0 or rel-307 client is refused with a message to update through the Steam Workshop). Saves and `/data` stay compatible both ways.
 - From this release on, players must sign in with Steam, and the server checks each join with Colony Nexus Global. A server that never registered admits nobody after the update: run `docker exec colony-nexus colony-nexus console kmh global private` once (privately, never listed), then `kmh global status` to check.
-- To stay on one exact build, use a tag like `1.4.0.1-rel307`.
+- `1.4.0`, `1.4` and `latest` move to each newer release. A tag that ends in a build number, like `1.4.0.1-rel308`, names one build and never moves: use it to stay on exactly that build.
 
 | Tag | Follows |
 |---|---|
-| `1.4.0.1-rel307` | One build, never changes |
-| `1.4.0.1` | This version, never changes |
-| `1.4.0` | Fixes to 1.4.0 (now 1.4.0.1) |
+| `1.4.0.1-rel308` | This exact build, never changes |
+| `1.4.0.1` | This version (build rel-308) |
+| `1.4.0` | 1.4.0 and its fixes (now 1.4.0.1) |
 | `1.4` | 1.4.x releases |
 | `latest` | Every stable release |
 
@@ -134,7 +148,7 @@ Set `KMH_GAME_PORT` and `KMH_API_PORT` in `.env` to the ports the old server use
 ```sh
 docker volume create colony-nexus-data
 docker run --rm --user 0 -v colony-nexus-data:/data -v /path/to/old/server:/old:ro \
-  --entrypoint sh ghcr.io/knappe0/kmh-server-addon:1.4.0 -c 'cp -a /old/. /data/ && chown -R 10001:10001 /data'
+  --entrypoint sh ghcr.io/knappe0/kmh-server-addon:1.4.0.1 -c 'cp -a /old/. /data/ && chown -R 10001:10001 /data'
 ```
 
 3. Start the container. Setup backs the server up, then updates its program files to the image's version. The world and settings are kept.
@@ -147,7 +161,7 @@ docker run --rm --user 0 -v colony-nexus-data:/data -v /path/to/old/server:/old:
 
 ```sh
 docker run --rm --user 0 -v colony-nexus-data:/data -v /path/to/windows-copy:/old:ro \
-  --entrypoint sh ghcr.io/knappe0/kmh-server-addon:1.4.0 \
+  --entrypoint sh ghcr.io/knappe0/kmh-server-addon:1.4.0.1 \
   -c 'for d in Assets Configs KMH-Data kmh-extensions; do [ -d "/old/$d" ] && cp -a "/old/$d" /data/; done; chown -R 10001:10001 /data'
 ```
 
@@ -175,7 +189,7 @@ docker compose up -d
 **Unraid.**
 
 1. Go to Docker, then Add Container.
-2. Repository: `ghcr.io/knappe0/kmh-server-addon:1.4.0`.
+2. Repository: `ghcr.io/knappe0/kmh-server-addon:1.4.0.1`.
 3. Add two TCP ports (25555, 5099) and a path, `/data` to a share folder such as `/mnt/user/appdata/colony-nexus`.
 4. Add the `KMH_` variables you need.
 5. Set Extra Parameters to `--stop-signal SIGINT --stop-timeout 120`.
@@ -191,6 +205,10 @@ The container runs as user 10001, so give the folder to that user first: `chown 
 ## Offline first start
 
 Download RimWorld Together's `Server-linux-x64.zip` for your version elsewhere. Then mount it read-only and point `KMH_RWT_ZIP` at it, for example `-v /path/Server-linux-x64.zip:/import/rwt.zip:ro -e KMH_RWT_ZIP=/import/rwt.zip`. Setup checks it against the same pinned checksum.
+
+Without internet, the media tools download fails and the server starts without them. Set `KMH_MEDIA_TOOLS=false` to skip the attempt, or bring the tools in as described in "In-game video".
+
+An offline install is not offline play. The server must reach Colony Nexus Global once to register (privately by default), and every player signs in with Steam through Global before the server admits them. While Global is unreachable, only players who signed in on this server recently can join, and their sessions are not counted as verified.
 
 ## Security notes
 
@@ -217,3 +235,4 @@ You may not change the image, offer it to the public or to anyone outside your h
 | `KMH_MAX_PLAYERS must be a whole number...` (or another `KMH_` setting) | Fix that setting in `.env`, then `docker compose up -d` |
 | `Setup stopped` | `/data/Logs/setup-*.log` says why. Nothing was deleted. |
 | Unhealthy after the first start | `docker logs colony-nexus`. The first start needs internet access to GitHub, unless you use `KMH_RWT_ZIP`. |
+| `Media tools: the download did not finish` | The lines before it say why. The server runs without video conversion; the next start tries again. Set `KMH_MEDIA_TOOLS=false` to stop trying. |

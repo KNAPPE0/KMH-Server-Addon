@@ -57,7 +57,8 @@ namespace KMHServerAddon.Features.Chat
             Features.Discord.KmhChatDiscordBridge.RelayOutbound(msg);
             // Only lines typed here: relaying a bridged line would echo it back out through the other bridge.
             if (msg.Origin == "ingame" && msg.Channel == ChatChannels.Server)
-                Features.Discord.KmhWorldChatDiscordBridge.IngestInGame(from, msg.Body);
+                Features.Discord.KmhWorldChatDiscordBridge.IngestInGame(from, msg.Body,
+                    !string.IsNullOrEmpty(Features.Global.KmhVerifiedPlayers.IdFor(client)));
             RaisePosted(msg);
         }
 

@@ -26,7 +26,10 @@ namespace KMHServerAddon.AdminCommands
                 Add(DoctorLevel.Problem, "Colony Nexus is not serving players: " + Maintenance.KmhReadiness.Describe(),
                     "Read the boot log above this line; 'kmh status' shows the same state.");
             if (Persistence.JsonFileStore.DamageReported(out string damage))
-                Add(DoctorLevel.Problem, "A KMH-Data file is damaged: " + damage, "Restore it with 'kmh backups' and 'kmh restore <name>'.");
+                Add(DoctorLevel.Problem, "A KMH-Data file is damaged: " + damage,
+                    Persistence.JsonFileStore.DamageNamesLegacyTreasury()
+                        ? $"Run '{Persistence.JsonFileStore.LegacyTreasuryCommand}' - do not restore from backups for this."
+                        : "Restore it with 'kmh backups' and 'kmh restore <name>'.");
 
             try
             {

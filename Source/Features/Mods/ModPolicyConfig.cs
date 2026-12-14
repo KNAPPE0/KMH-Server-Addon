@@ -37,15 +37,20 @@ namespace KMHServerAddon.Features.Mods
         }
 
         // A setting below what RWT admits would refuse every player; a higher one is kept for an RWT newer than this build.
+        // Every RWT before 26.10.20.1 served 1.6, so a 1.7 left there by a downgrade is read as 1.6.
         public static string GameVersionFor(string configured, string rwtVersion)
         {
             string stated = GameVersionOf(configured);
-            return AdmitsOnly17(rwtVersion) && BelowOneSeven(stated) ? "1.7" : stated;
+            if (AdmitsOnly17(rwtVersion)) return BelowOneSeven(stated) ? "1.7" : stated;
+            return RwtVersionMatch(rwtVersion).Success && !BelowOneSeven(stated) ? DefaultRimWorldVersion : stated;
         }
+
+        private static System.Text.RegularExpressions.Match RwtVersionMatch(string rwtVersion)
+            => System.Text.RegularExpressions.Regex.Match(rwtVersion ?? "", @"^\s*(\d{1,4})\.(\d{1,4})\.(\d{1,4})\.(\d{1,4})");
 
         internal static bool AdmitsOnly17(string rwtVersion)
         {
-            System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(rwtVersion ?? "", @"^\s*(\d{1,4})\.(\d{1,4})\.(\d{1,4})\.(\d{1,4})");
+            System.Text.RegularExpressions.Match m = RwtVersionMatch(rwtVersion);
             if (!m.Success) return false;
             for (int i = 0; i < FirstRwtFor17.Length; i++)
             {
@@ -86,6 +91,10 @@ namespace KMHServerAddon.Features.Mods
                                   && loaded != null ? loaded : new ModPolicyConfig();
             cfg.Optional = cfg.Optional ?? Array.Empty<string>();
             cfg.Required = cfg.Required ?? Array.Empty<string>();
+            string stated = GameVersionOf(cfg.RimWorldVersion), served = cfg.GameVersion;
+            if (stated != served)
+                Diagnostics.ServerLog.Warn($"Mods.json: RimWorldVersion {stated} is not what RimWorld Together {RunningRwtVersion()} admits - "
+                                         + $"serving {served}. Set RimWorldVersion to {served} to silence this.");
             return cfg;
         }
 

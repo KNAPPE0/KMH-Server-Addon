@@ -46,6 +46,18 @@ namespace KMHServerAddon.Maintenance
 
             r.Add(("bans: an entry naming nobody is refused rather than banning everyone",
                    !BanStore.Add(new BanEntry { AtUnix = now }, out _), ""));
+
+            // I-111: an expired ban holds an IP address; it goes after the grace, while permanent and recent ones stay.
+            long day = 86400, grace = BanStore.ExpiredGraceDays * day;
+            BanStore.Add(new BanEntry { Username = "LongGone", Ip = "198.51.100.9", AtUnix = now - grace - 3 * day, ExpiresUnix = now - grace - day }, out _);
+            BanStore.Add(new BanEntry { Username = "Lapsed", AtUnix = now - 3 * day, ExpiresUnix = now - day }, out _);
+            BanStore.Add(new BanEntry { Username = "Forever", AtUnix = now - grace - 3 * day }, out _);
+            int pruned = BanStore.PruneExpired(now);
+            List<BanEntry> left = BanStore.SnapshotForTest();
+            bool gone = !left.Exists(b => b.Username == "LongGone");
+            bool kept = left.Exists(b => b.Username == "Lapsed") && left.Exists(b => b.Username == "Forever") && left.Exists(b => b.Username == "Alt");
+            r.Add(("bans: the daily prune drops a ban expired past the grace and keeps permanent and recently lapsed ones",
+                   pruned == 1 && gone && kept && !BanStore.DirtyForTest, $"pruned={pruned} gone={gone} kept={kept} dirty={BanStore.DirtyForTest}"));
         }
 
         private static void Tags(List<(string, bool, string)> r)

@@ -115,6 +115,50 @@ namespace KMHServerAddon.Maintenance
                 return (ok, ok ? "5 bought, 50 paid" : $"first={first}, second={second}, bought={bought}, paid={paid}, silver left {left}");
             });
 
+            Check("Marketplace: four buyers starting together on a one-unit listing - one buys it and pays once, the others keep their silver (20 rounds)", () =>
+            {
+                string seller = User();
+                string[] buyers = { User(), User(), User(), User() };
+                try
+                {
+                    if (!TreasuryStore.DepositItem(seller, "Steel", 20, "selftest seed")) return (false, "could not seed the seller");
+                    foreach (string b in buyers) if (!TreasuryStore.DepositSilver(b, 5000, "selftest seed")) return (false, "could not seed a buyer");
+                    for (int round = 1; round <= 20; round++)
+                    {
+                        long listing = MarketplaceStore.Post(seller, "Steel", 1, 100, "public", 0, out string why);
+                        if (listing == 0) return (false, $"round {round}: could not post the listing: {why}");
+                        var silver = new long[buyers.Length];
+                        var units = new int[buyers.Length];
+                        for (int i = 0; i < buyers.Length; i++) { silver[i] = TreasuryStore.GetPersonalSilver(buyers[i]); units[i] = TreasuryStore.UnitsOfForTest(buyers[i], "Steel"); }
+                        var bought = new Task<bool>[buyers.Length];
+                        using (var start = new System.Threading.Barrier(buyers.Length))
+                        {
+                            for (int i = 0; i < buyers.Length; i++)
+                            {
+                                string b = buyers[i];
+                                bought[i] = Task.Run(() => { start.SignalAndWait(30000); return MarketplaceStore.Buy(b, listing, 1, out _, out _, out _, "op-" + Guid.NewGuid().ToString("N")); });
+                            }
+                            if (!Task.WaitAll(bought, 60000)) return (false, $"round {round}: a buy never finished");
+                        }
+                        int won = 0, paid = 0, got = 0;
+                        for (int i = 0; i < buyers.Length; i++)
+                        {
+                            if (bought[i].Result) won++;
+                            if (TreasuryStore.GetPersonalSilver(buyers[i]) != silver[i]) paid++;
+                            got += TreasuryStore.UnitsOfForTest(buyers[i], "Steel") - units[i];
+                        }
+                        if (won != 1 || paid != 1 || got != 1)
+                            return (false, $"round {round}: {won} buy(s) went through, {paid} buyer(s) charged, {got} unit(s) delivered");
+                    }
+                    return (true, "20 rounds: one buy, one charge and one unit each");
+                }
+                finally
+                {
+                    TreasuryStore.PurgeOwnerForTest(seller);
+                    foreach (string b in buyers) TreasuryStore.PurgeOwnerForTest(b);
+                }
+            });
+
             Check("A refused buy leaves its id usable", () =>
             {
                 string seller = User(), buyer = User();

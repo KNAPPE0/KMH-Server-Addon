@@ -154,18 +154,20 @@ namespace KMHServerAddon.Features.Seasons
             if (bestCol != null && bestCol.Kills > 0)
                 list.Add(new SeasonRecordDto { Category = "Deadliest Colonist", Holder = $"{bestCol.Name} ({bestCol.Owner})", Detail = $"{bestCol.Kills} kills", Value = bestCol.Kills });
 
-            // GuildSummary is a struct, so the scan seeds from the first row rather than null.
+            // GuildSummary is a struct, so the scan seeds from the first row rather than null. As the guild boards: verified
+            // people once per account, unless the server ranks its simulated accounts too.
+            int Members(Guilds.GuildStore.GuildSummary g) => hideSimulatedGuilds ? g.RankedMembers : g.MemberCount;
             List<Guilds.GuildStore.GuildSummary> guilds = (allGuilds ?? new List<Guilds.GuildStore.GuildSummary>())
-                .FindAll(g => !(hideSimulatedGuilds && g.AllSimulated));
+                .FindAll(g => hideSimulatedGuilds ? g.RankedMembers > 0 : true);
             if (guilds.Count > 0)
             {
                 Guilds.GuildStore.GuildSummary topGuild = guilds[0], richGuild = guilds[0];
                 foreach (Guilds.GuildStore.GuildSummary g in guilds)
                 {
-                    if (g.MemberCount    > topGuild.MemberCount)    topGuild  = g;
+                    if (Members(g)       > Members(topGuild))       topGuild  = g;
                     if (g.TreasurySilver > richGuild.TreasurySilver) richGuild = g;
                 }
-                list.Add(new SeasonRecordDto { Category = "Top Guild",        Holder = topGuild.Name,  Detail = $"{topGuild.MemberCount} members", Value = topGuild.MemberCount });
+                list.Add(new SeasonRecordDto { Category = "Top Guild",        Holder = topGuild.Name,  Detail = $"{Members(topGuild)} members", Value = Members(topGuild) });
                 list.Add(new SeasonRecordDto { Category = "Highest Treasury", Holder = richGuild.Name, Detail = Util.SilverFmt.Format(richGuild.TreasurySilver), Value = richGuild.TreasurySilver });
             }
 

@@ -76,7 +76,7 @@ namespace KMHServerAddon.Features.Leaderboards
             P("streak",       "Contract streak",     "Contracts", LeaderboardUnit.Count,  LeaderboardSource.Verified, e => e.ContractStreak,
               "Contracts completed in a row since the last failure.", "in a row"),
             P("posted",       "Contracts posted",    "Contracts", LeaderboardUnit.Count,  LeaderboardSource.Verified, e => e.QuestsPosted,
-              "Contracts offered to other players.", "contract|contracts"),
+              "Contracts posted that another player completed.", "contract|contracts"),
             P("sites-built",  "Sites built",         "Sites",     LeaderboardUnit.Count,  LeaderboardSource.Verified, e => e.SitesBuilt,
               "New sites established.", "site|sites"),
             P("sites-held",   "Sites held",          "Sites",     LeaderboardUnit.Count,  LeaderboardSource.Verified, e => e.SitesOwned,

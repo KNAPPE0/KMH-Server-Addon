@@ -31,6 +31,7 @@ namespace KMHServerAddon.Maintenance
             ApiHelloProof(Check);
             ConsoleAndDiscordGates(Check);
             SharedDiscordChannel(Check);
+            OfficialRelayChannel(Check);
             BotCommands(Check);
             GuildRankLimits(Check, Fresh);
             ItemDepositClaims(Check, Fresh);
@@ -277,6 +278,89 @@ namespace KMHServerAddon.Maintenance
                 bool bot = Features.Discord.DiscordBridge.WorldCarries(cfg, ch, hasText: true, fromBot: true, relayUp: true);
                 bool text = Features.Discord.DiscordBridge.WorldCarries(cfg, ch, hasText: true, fromBot: false, relayUp: true);
                 return (!picture && !offline && !bot && text, $"picture={picture} globalOff={offline} bot={bot} text={text}");
+            });
+        }
+
+        private static void OfficialRelayChannel(Action<string, Func<(bool, string)>> Check)
+        {
+            Check("Discord: the official Global Chat channel is Global's: a server posts its chat there but takes nothing from it, and runs no world chat or in-game relay there", () =>
+            {
+                ulong official = Features.Discord.KmhOfficialRelay.ChannelId, other = 777000000000000007;
+                var cfg = new Features.Discord.DiscordConfig();
+                cfg.Channels.Chat = cfg.KmhChat.Channel = cfg.WorldChat.Channel = official.ToString();
+                cfg.WorldChat.RelayInGame = true;
+                bool worldOff = cfg.WorldChatChannelId == 0 && !cfg.WorldChatRelayInGameOn
+                                && !Features.Discord.DiscordBridge.WorldCarries(cfg, official, hasText: true, fromBot: false, relayUp: true);
+                bool postsStill = cfg.KmhChatChannelId == official && cfg.ChatBridgeChannelId == official;
+                bool takesNothing = !Features.Discord.DiscordBridge.RelaysInbound(official) && Features.Discord.DiscordBridge.RelaysInbound(other);
+                var elsewhere = new Features.Discord.DiscordConfig();
+                elsewhere.WorldChat.Channel = other.ToString();
+                elsewhere.WorldChat.RelayInGame = true;
+                bool othersKept = elsewhere.WorldChatChannelId == other && elsewhere.WorldChatRelayInGameOn;
+                var chatThere = new Features.Discord.DiscordConfig();
+                chatThere.WorldChat.Channel = other.ToString();
+                chatThere.WorldChat.RelayInGame = true;
+                chatThere.KmhChat.Channel = official.ToString();
+                var rwtThere = new Features.Discord.DiscordConfig();
+                rwtThere.WorldChat.Channel = other.ToString();
+                rwtThere.WorldChat.RelayInGame = true;
+                rwtThere.Channels.Chat = official.ToString();
+                worldOff = worldOff && !chatThere.WorldChatRelayInGameOn && !rwtThere.WorldChatRelayInGameOn;
+                othersKept = othersKept && Features.Discord.KmhWorldChatDiscordBridge.RelaysInGame(elsewhere, signedIntoGlobal: false)
+                             && !Features.Discord.KmhWorldChatDiscordBridge.RelaysInGame(elsewhere, signedIntoGlobal: true);
+                List<string> calls = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Discord.DiscordBridge", "HandleMessageAsync");
+                bool wired = calls.Contains("RelaysInbound");
+                return (worldOff && postsStill && takesNothing && othersKept && wired,
+                        $"world chat and in-game relay off there={worldOff}; own chat still posts there={postsStill}; nothing taken from it={takesNothing}; "
+                      + $"another channel keeps world chat and the in-game relay={othersKept}; the message handler asks={wired}");
+            });
+
+            Check("Discord: a person's line in the official Global Chat channel reaches neither chat bridge, while the same line in a server's own channels does", () =>
+            {
+                const ulong Guild = 111000000000000001, OwnKmh = 777000000000000008, OwnRwt = 777000000000000009;
+                ulong official = Features.Discord.KmhOfficialRelay.ChannelId;
+                var had = Features.Discord.DiscordBridge.Config;
+                var hadChannels = Features.Discord.DiscordCoordinatorLink.Channels;
+                ulong id = 9000;
+                Features.Discord.KmhDiscordMessage Person(string text, ulong ch) => new Features.Discord.KmhDiscordMessage
+                {
+                    Id = ++id, Content = text, GuildId = Guild,
+                    Author = new Features.Discord.KmhDiscordUser { Id = 666000000000000016, Username = "someone", Display = "someone" },
+                    Channel = new Features.Discord.KmhDiscordChannel(ch, false, (c, t, comp) => System.Threading.Tasks.Task.CompletedTask),
+                };
+                bool Relayed(string token)
+                    => Features.Chat.ChatStore.Recent(Features.Chat.ChatChannels.Server).Exists(m => m.Origin == "discord" && (m.Body ?? "").Contains(token));
+                Features.Discord.DiscordConfig Cfg(ulong rwt, ulong kmh)
+                {
+                    var c = new Features.Discord.DiscordConfig { Enabled = true };
+                    c.Bot.Token = "fixture-not-a-token"; c.Bot.GuildId = Guild.ToString(); c.Bot.RequireMention = false;
+                    c.Channels.Chat = rwt == 0 ? "" : rwt.ToString();
+                    c.KmhChat.Channel = kmh.ToString();
+                    return c;
+                }
+                try
+                {
+                    Features.Discord.DiscordCoordinatorLink.SetChannelsForTest(new Dictionary<string, ulong>());
+                    string onOfficial = "officialline" + Guid.NewGuid().ToString("N").Substring(0, 8), onOwn = "ownline" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                    int asked0 = Features.Discord.DiscordChatBridge.AskedForTest;
+                    Features.Discord.DiscordBridge.SetConfigForTest(Cfg(official, official));
+                    Features.Discord.DiscordBridge.HandleMessageForTest(Person(onOfficial, official)).Wait();
+                    int askedOfficial = Features.Discord.DiscordChatBridge.AskedForTest - asked0;
+                    Features.Discord.DiscordBridge.SetConfigForTest(Cfg(0, OwnKmh));
+                    Features.Discord.DiscordBridge.HandleMessageForTest(Person(onOwn, OwnKmh)).Wait();
+                    Features.Discord.DiscordBridge.SetConfigForTest(Cfg(OwnRwt, OwnKmh));
+                    int asked1 = Features.Discord.DiscordChatBridge.AskedForTest;
+                    Features.Discord.DiscordBridge.HandleMessageForTest(Person("rwtline", OwnRwt)).Wait();
+                    int askedOwn = Features.Discord.DiscordChatBridge.AskedForTest - asked1;
+                    bool officialKept = !Relayed(onOfficial) && askedOfficial == 0, ownKept = Relayed(onOwn) && askedOwn == 1;
+                    return (officialKept && ownKept, $"official channel: server chat {Relayed(onOfficial)}, RWT chat asked {askedOfficial} (want false/0); "
+                                                   + $"own channels: server chat {Relayed(onOwn)}, RWT chat asked {askedOwn} (want true/1)");
+                }
+                finally
+                {
+                    Features.Discord.DiscordBridge.SetConfigForTest(had);
+                    Features.Discord.DiscordCoordinatorLink.SetChannelsForTest(hadChannels);
+                }
             });
         }
 
@@ -1514,6 +1598,42 @@ namespace KMHServerAddon.Maintenance
                 finally { Features.Economy.EconomyConfig.ApplyForTest(prev); TreasuryHandler.ReapPreflightForTest(); KmhEconomyGuard.ResetForTest(); }
             });
 
+            Check("Maintenance and start-up: a quest-site sync the game sent on its own is refused without a notice; a player's own write still gets one", () =>
+            {
+                ServerClient c = Client(Fresh("qsgate"));
+                bool wasActive = KmhMaintenanceGate.IsActive;
+                KmhReadyState wasState = KmhReadiness.State;
+                var notices = new List<string>();
+                var hadOut = SubProtocol.KmhRouter.OutboundForTest;
+                SubProtocol.KmhRouter.OutboundForTest = (cl, k, d) => { if (k == SubProtocol.KmhProtocol.Kind.Notice) notices.Add(Newtonsoft.Json.JsonConvert.SerializeObject(d)); };
+                SubProtocol.KmhEnvelope Make(string kind) { var e = SubProtocol.KmhEnvelope.ParseForTest(new { tiles = new[] { 7 }, layers = new[] { 0 } }); e.Kind = kind; return e; }
+                string gated = Features.FeaturesConfig.Current.FirstDisabled(Features.FeaturesConfig.FeaturesForKind(SubProtocol.KmhProtocol.Kind.QuestSiteSync));
+                var counts = new List<int>();
+                try
+                {
+                    KmhReadiness.ResetForTest(KmhReadyState.Ready);
+                    foreach (bool starting in new[] { true, false })
+                    {
+                        if (starting) KmhReadiness.ResetForTest(KmhReadyState.Recovering);
+                        else { KmhReadiness.ResetForTest(KmhReadyState.Ready); KmhMaintenanceGate.EnterOwner(); }
+                        SubProtocol.KmhRouter.Redeliver(c, Make(SubProtocol.KmhProtocol.Kind.QuestSiteSync), false);
+                        counts.Add(notices.Count);
+                        SubProtocol.KmhRouter.Redeliver(c, Make("kmh.selftest.player-write"), false);
+                        counts.Add(notices.Count);
+                        if (!starting && !wasActive) KmhMaintenanceGate.ReleaseOwner();
+                    }
+                }
+                finally
+                {
+                    SubProtocol.KmhRouter.OutboundForTest = hadOut;
+                    KmhReadiness.ResetForTest(wasState);
+                    if (!wasActive && KmhMaintenanceGate.IsActive) KmhMaintenanceGate.ReleaseOwner();
+                }
+                bool ok = gated == null && !wasActive && counts.Count == 4 && counts[0] == 0 && counts[1] == 1 && counts[2] == 1 && counts[3] == 2
+                       && notices.TrueForAll(n => n.Contains("negative"));
+                return (ok, $"feature gate {gated ?? "open"}; notices after start-up sync, write, maintenance sync, write: {string.Join(",", counts)}");
+            });
+
             Check("Downgrade export: refused outside maintenance and while an approved deposit can still land", () =>
             {
                 string user = Fresh("dgx");
@@ -1992,6 +2112,64 @@ namespace KMHServerAddon.Maintenance
                 }
             });
 
+            // I-137: approved goods already left the colony, so a vault write failing on arrival must hold the deposit, not drop it.
+            Check("Deposits: an approved deposit whose vault write fails is held and lands once at the next start", () =>
+            {
+                string u = Fresh("dlunrec");
+                var prev = Pin(1000, 10, 10);
+                ServerClient c = Client(u);
+                var hadOut = SubProtocol.KmhRouter.OutboundForTest;
+                int told = 0;
+                SubProtocol.KmhRouter.OutboundForTest = (cl, k, d) =>
+                {
+                    if (k == SubProtocol.KmhProtocol.Kind.Notice && (Newtonsoft.Json.Linq.JObject.FromObject(d)["text"]?.ToString() ?? "").Contains("kept safe")) told++;
+                };
+                var enforcement = Features.Enforcement.EnforcementConfig.Current;
+                bool hadEnforcement = enforcement.Enabled;
+                try
+                {
+                    enforcement.Enabled = false;
+                    if (!SubProtocol.KmhRouter.IsRegistered(SubProtocol.KmhProtocol.Kind.TreasuryDepositSilver)) TreasuryHandler.Register();
+                    SubProtocol.KmhHandshakeHandler.MarkCompatible(c);
+                    Features.Treasury.TreasuryAccess.Grant(u, DateTime.UtcNow.Ticks);
+                    string token = TreasuryHandler.IssuePreflightForTest(c, u, "silver", 40, "", 0), txn = Guid.NewGuid().ToString("N");
+                    SubProtocol.KmhEnvelope deposit = SubProtocol.KmhEnvelope.TryParse(new SubProtocol.KmhEnvelope(
+                        SubProtocol.KmhProtocol.Kind.TreasuryDepositSilver, new { amount = 40, txn_id = txn, deposit_token = token }).Serialize());
+                    string treasury = System.IO.Path.GetFullPath(KmhDataPaths.TreasuryDir);
+                    int pendingDuring;
+                    bool rowOpen;
+                    using (JsonFileStore.FailWritesForTest(p => System.IO.Path.GetFullPath(p).StartsWith(treasury, StringComparison.OrdinalIgnoreCase) ? "injected: disk full" : null))
+                    {
+                        SubProtocol.KmhRouter.HandleInbound(c, deposit);
+                        pendingDuring = TreasuryStore.UnconfirmedDepositCount(u);
+                        rowOpen = Transactions.KmhTransactionRepository.ForPlayer(u).Exists(t => t.TargetKind == Transactions.KmhTransactionRepository.TargetHeldDeposit
+                                                                                               && !Transactions.KmhTxStateMachine.IsTerminal(t.State));
+                    }
+                    JsonFileStore.ClearFailureStateForTest();
+                    TreasuryHandler.ForgetHeldForTest();
+                    Transactions.KmhTransactionRepository.LoadFromDisk();
+                    Transactions.KmhTransactionRepository.RecoverPendingForTest(u);
+                    Transactions.KmhTransactionRepository.LoadFromDisk();
+                    Transactions.KmhTransactionRepository.RecoverPendingForTest(u);
+                    int landed = TreasuryStore.UnconfirmedDepositCount(u);
+                    bool closed = Transactions.KmhTransactionRepository.ForPlayer(u).TrueForAll(t => t.State == Transactions.KmhTxState.Confirmed);
+                    bool ok = pendingDuring == 0 && rowOpen && told == 1 && landed == 1 && TreasuryStore.KnowsTxn(u, txn) && closed;
+                    return (ok, $"pending while writes fail={pendingDuring} held row={rowOpen} told={told} pending after two starts={landed} row closed={closed}");
+                }
+                finally
+                {
+                    TreasuryHandler.ForgetHeldForTest();
+                    JsonFileStore.ClearFailureStateForTest();
+                    enforcement.Enabled = hadEnforcement;
+                    SubProtocol.KmhRouter.OutboundForTest = hadOut;
+                    Features.Economy.EconomyConfig.ApplyForTest(prev);
+                    TreasuryHandler.ReapPreflightForTest();
+                    TreasuryStore.DiscardPendingForTest(u);
+                    TreasuryStore.PurgeOwnerForTest(u);
+                    KmhEconomyGuard.ResetForTest();
+                }
+            });
+
             // A stop never ends maintenance: what it holds must land before the stores are written, or it is lost silently.
             Check("Deposits: one held through maintenance lands when the server stops, before its final save", () =>
             {
@@ -2428,6 +2606,39 @@ namespace KMHServerAddon.Maintenance
                     GuildStore.Leave(owner, out _);
                     TreasuryStore.PurgeOwnerForTest(owner);
                     TreasuryStore.PurgeOwnerForTest(cheat);
+                    TreasuryStore.PurgeOwnerForTest(guild);
+                }
+            });
+
+            // The ledger knew only donations, so a donor who took theirs back out was clawed back from the others' silver.
+            Check("Freeze undo: silver the frozen member already withdrew is not taken again from the other members", () =>
+            {
+                string cheat = Fresh("frzd"), other = Fresh("frzq");
+                string guild = "Withdrawn " + Guid.NewGuid().ToString("N").Substring(0, 6);
+                var lines = new List<string>();
+                try
+                {
+                    if (!GuildStore.CreateGuildAndJoinAsAdmin(cheat, guild, out string why)) return (false, "seed: " + why);
+                    // A member: a wipe empties a guild its target is alone in, which would take the 800 whatever the clawback did.
+                    if (!GuildStore.SetOpenJoin(cheat, true, out why) || !GuildStore.JoinGuild(other, guild, out why)) return (false, "join: " + why);
+                    TreasuryStore.DepositGuildSilverOnce(guild, "selftest-seed-" + Guid.NewGuid().ToString("N"), 800, other, "selftest seed");
+                    TreasuryStore.DepositGuildSilverOnce(guild, "selftest-seed-" + Guid.NewGuid().ToString("N"), 500, cheat, "selftest seed");
+                    Features.Guilds.Contributions.KmhGuildContributionLedger.RecordSilver(guild, cheat, 500);
+                    if (!GuildStore.WithdrawFromGuild(cheat, 500, out string drew)) return (false, "withdraw: " + drew);
+                    KmhEconomyGuard.Freeze(cheat, "selftest", "selftest", out _);
+                    KmhEconomyGuardCommands.Freeze(new[] { "freeze", cheat, "undo", "confirm" }, "selftest", lines.Add);
+                    long vault = TreasuryStore.GetGuildSilver(guild);
+                    bool ok = vault == 800;
+                    return (ok, ok ? "the others' 800 stayed in the vault" : $"the vault holds {vault} of the others' 800 - IT CLAWED BACK SILVER THE MEMBER HAD ALREADY TAKEN");
+                }
+                finally
+                {
+                    KmhEconomyGuard.ResetForTest();
+                    Features.Economy.EconomyResetStore.Forget(cheat);
+                    GuildStore.Leave(other, out _);
+                    GuildStore.Leave(cheat, out _);
+                    TreasuryStore.PurgeOwnerForTest(cheat);
+                    TreasuryStore.PurgeOwnerForTest(other);
                     TreasuryStore.PurgeOwnerForTest(guild);
                 }
             });

@@ -71,6 +71,21 @@ namespace KMHServerAddon.Features.PlayerStats
                 return _entries.TryGetValue(n, out PlayerLeaderboardEntry e) ? (string.IsNullOrEmpty(e?.Username) ? n : e.Username) : null;
         }
 
+        // A season reset empties the standings but not RWT's accounts, so a player not seen since still resolves,
+        // to the spelling RWT signs them in with.
+        public static string KnownOrAccountName(string username)
+        {
+            string known = KnownName(username);
+            if (known != null) return known;
+            string n = (username ?? "").Trim();
+            if (n.Length == 0 || n.Length > Util.KmhSafe.MaxUsernameLength) return null;
+            Dictionary<string, Identity.StaffRegistry.RwtAccount> all = Identity.StaffRegistry.Accounts(TimeSpan.FromMinutes(1));
+            if (all == null) return null;
+            if (all.ContainsKey(n)) return n;
+            foreach (string account in all.Keys) if (Identity.StaffRegistry.SameAccount(account, n)) return account;
+            return null;
+        }
+
         // Most recently here first: whoever a player wants to @ was on last night, not named with an A.
         public static List<string> UsernamesByLastSeen()
         {
@@ -870,6 +885,15 @@ namespace KMHServerAddon.Features.PlayerStats
             lock (_lock)
                 if (_entries.TryGetValue(username, out PlayerLeaderboardEntry e)) change(e);
             MarkStats();
+        }
+
+        // Nets a withdrawal off one name, never below zero; returns what that name could not cover.
+        internal static long NetSilverDonated(string username, long amount)
+        {
+            if (string.IsNullOrEmpty(username) || amount <= 0) return Math.Max(0, amount);
+            long left = amount;
+            UpdateEntry(username, e => { long take = Math.Min(Math.Max(0, e.SilverDonated), left); e.SilverDonated -= take; left -= take; });
+            return left;
         }
 
         public static void AddSilverDonated(string username, long delta)

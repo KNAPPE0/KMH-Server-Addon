@@ -111,11 +111,11 @@ namespace KMHServerAddon.Persistence
                     // Length from the handle the copy reads: a store replacing the file meanwhile (Linux allows it) left a
                     // live size that never matched the copy, and the backup failed verification for good.
                     long len;
-                    using (var src = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    using (var src = OpenForCopy(file))
                     using (var dst = new FileStream(to, FileMode.Create, FileAccess.Write, FileShare.None))
                     {
-                        len = src.Length;
                         src.CopyTo(dst);
+                        len = dst.Length;   // what was copied: an append during the copy grows the source past its opening size
                     }
                     // A copy takes the folder's access list, not the key's own.
                     if (Features.Global.KmhServerKey.IsKeyFile(to)) Features.Global.KmhServerKey.Restrict(to);
@@ -779,6 +779,7 @@ namespace KMHServerAddon.Persistence
             // Regenerable and wiped at boot anyway, so copying it adds up to CacheMaxMegabytes to every backup.
             if (IsUnder(root, path, "MediaCache")) return false;
             if (IsUnder(root, path, "Support")) return false;   // a redacted copy of what this backup already holds
+            if (IsUnder(root, path, "Tools")) return false;     // media tool binaries, downloaded again by get-media-tools
             return true;
         }
 
@@ -790,7 +791,7 @@ namespace KMHServerAddon.Persistence
 
         internal static bool SurvivesRestore(string root, string path)
             => IsSnapshotArtifact(root, path) || IsUnder(root, path, "Debug")
-            || IsUnder(root, path, "Support") || IsUnder(root, path, "MediaCache");
+            || IsUnder(root, path, "Support") || IsUnder(root, path, "MediaCache") || IsUnder(root, path, "Tools");
 
         // Only the first folder below root counts, or a server installed under one named Debug filters out every file.
         private static bool IsUnder(string root, string path, string folder)
@@ -819,6 +820,8 @@ namespace KMHServerAddon.Persistence
             string stamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss");
             string claims = Path.Combine(KmhDataPaths.BackupRoot, ".claims");
             Directory.CreateDirectory(claims);
+            // A claim matters only until its folder exists; one a day old guards nothing.
+            PruneClaims(claims, DateTime.UtcNow.AddDays(-1));
             for (int attempt = 0; attempt < 25; attempt++)
             {
                 string name = attempt == 0
@@ -837,6 +840,23 @@ namespace KMHServerAddon.Persistence
                 return candidate;
             }
             throw new IOException($"no free backup folder for '{stamp}-{safeReason}' after 25 attempts");
+        }
+
+        // Lets a store replace its file and a log append while the copy reads (Windows refuses both under FileShare.Read);
+        // the copy keeps reading the version it opened.
+        internal static FileStream OpenForCopy(string file)
+            => new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+
+        internal static int PruneClaims(string claims, DateTime olderThanUtc)
+        {
+            int n = 0;
+            try
+            {
+                foreach (string f in Directory.GetFiles(claims))
+                    try { if (File.GetLastWriteTimeUtc(f) < olderThanUtc) { File.Delete(f); n++; } } catch (Exception) { }
+            }
+            catch (Exception) { }
+            return n;
         }
 
         private static string SafeReason(string reason)

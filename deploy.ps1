@@ -56,14 +56,42 @@ function Assert-PayloadsEmbedded {
     Write-Host "[deploy] Payload embedding OK - both new-generation payloads are inside $([System.IO.Path]::GetFileName($AssemblyPath))."
 }
 
+# The bundle's own file list: a text search also finds the name in the bundled deps.json, bundled or not.
+function Get-BundleEntries {
+    param([string]$Exe)
+
+    $bytes = [System.IO.File]::ReadAllBytes($Exe)
+    $latin = [System.Text.Encoding]::GetEncoding(28591)
+    [byte[]]$sig = 0x8b, 0x12, 0x02, 0xb9, 0x6a, 0x61, 0x20, 0x38, 0x72, 0x7b, 0x93, 0x02, 0x14, 0xd7, 0xa0, 0x32,
+                   0x13, 0xf5, 0xb9, 0xe6, 0xef, 0xae, 0x33, 0x18, 0xee, 0x3b, 0x2d, 0xce, 0x24, 0xb3, 0x6a, 0xae
+    $at = $latin.GetString($bytes).IndexOf($latin.GetString($sig), [System.StringComparison]::Ordinal)
+    if ($at -lt 8) { throw "$([System.IO.Path]::GetFileName($Exe)) is not a single-file bundle (no bundle signature)." }
+    $headerOffset = [System.BitConverter]::ToInt64($bytes, $at - 8)
+    if ($headerOffset -le 0 -or $headerOffset -ge $bytes.Length) { throw "$([System.IO.Path]::GetFileName($Exe)) has an invalid bundle header offset." }
+    $ms = New-Object System.IO.MemoryStream(, $bytes)
+    $ms.Position = $headerOffset
+    $br = New-Object System.IO.BinaryReader($ms)
+    $major = $br.ReadUInt32(); [void]$br.ReadUInt32()
+    $count = $br.ReadInt32(); [void]$br.ReadString()
+    if ($major -ge 2) { [void]$br.ReadInt64(); [void]$br.ReadInt64(); [void]$br.ReadInt64(); [void]$br.ReadInt64(); [void]$br.ReadUInt64() }
+    $names = New-Object System.Collections.Generic.List[string]
+    for ($k = 0; $k -lt $count; $k++) {
+        [void]$br.ReadInt64(); [void]$br.ReadInt64()
+        if ($major -ge 6) { [void]$br.ReadInt64() }
+        [void]$br.ReadByte()
+        $names.Add([System.IO.Path]::GetFileName($br.ReadString()))
+    }
+    if ($names.Count -eq 0) { throw "$([System.IO.Path]::GetFileName($Exe)) lists no bundled files." }
+    return ,$names
+}
+
 # Without Newtonsoft.Json the addon dies on first load.
 function Assert-NewtonsoftPresent {
-    param([string]$Path, [string]$BundleExe)
+    param([string]$Path, [string[]]$Bundled)
 
     # Single-file builds bundle it, so there is no loose DLL to find.
-    if ($BundleExe) {
-        $bytes = [System.IO.File]::ReadAllBytes($BundleExe)
-        if ([System.Text.Encoding]::UTF8.GetString($bytes).IndexOf("Newtonsoft.Json.dll") -lt 0) {
+    if ($Bundled) {
+        if ($Bundled -notcontains "Newtonsoft.Json.dll") {
             throw "Single-file executable does not bundle Newtonsoft.Json.dll."
         }
         Write-Host "[deploy] Dependency OK - Newtonsoft.Json.dll bundled into the executable."
@@ -79,12 +107,11 @@ function Assert-NewtonsoftPresent {
 
 # The Discord leaderboard image needs these; a server missing one boots and fails only when it draws.
 function Assert-ImageDepsPresent {
-    param([string]$Path, [string]$BundleExe)
+    param([string]$Path, [string[]]$Bundled)
 
     $needed = @("SixLabors.ImageSharp.dll", "SixLabors.Fonts.dll", "SixLabors.ImageSharp.Drawing.dll", "SixLabors.PolygonClipper.dll", "System.IO.Hashing.dll")
-    if ($BundleExe) {
-        $text = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($BundleExe))
-        $missing = @($needed | Where-Object { $text.IndexOf($_) -lt 0 })
+    if ($Bundled) {
+        $missing = @($needed | Where-Object { $Bundled -notcontains $_ })
         if ($missing.Count -gt 0) { throw "Single-file executable does not bundle $($missing -join ', ') - the leaderboard image could not be drawn." }
         Write-Host "[deploy] Dependency OK - $($needed -join ', ') bundled into the executable."
         return
@@ -193,12 +220,12 @@ Assert-NoUnexpectedBinaries -Path $publish
 $singleFile = -not $SelfContained
 if ($singleFile) {
     Assert-PayloadsEmbedded -AssemblyPath $exe
-    Assert-NewtonsoftPresent -BundleExe $exe
-    Assert-ImageDepsPresent -BundleExe $exe
+    $bundled = Get-BundleEntries -Exe $exe
+    Assert-NewtonsoftPresent -Bundled $bundled
+    Assert-ImageDepsPresent -Bundled $bundled
 
     # The zip ships no loose KMH.Sdk.Server.dll, so without it in the exe SDK-referencing extensions fail to load.
-    $exeBytes = [System.IO.File]::ReadAllBytes($exe)
-    if ([System.Text.Encoding]::UTF8.GetString($exeBytes).IndexOf("KMH.Sdk.Server.dll") -lt 0) {
+    if ($bundled -notcontains "KMH.Sdk.Server.dll") {
         throw "Single-file executable does not bundle KMH.Sdk.Server.dll - extensions would fail to load."
     }
     Write-Host "[deploy] SDK bundling OK - KMH.Sdk.Server.dll is inside the executable."

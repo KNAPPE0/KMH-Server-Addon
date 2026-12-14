@@ -91,10 +91,12 @@ namespace KMHServerAddon.Features.Global
                 if (listed)
                     found.Add(new GlobalFinding
                     {
-                        Level = GlobalFindingLevel.Warn,
+                        Level = GlobalFindingLevel.Info,
                         Code = "GLOBAL-NO-ADDRESS",
-                        Message = "No public address is set, so the browser shows this server but cannot offer Join.",
-                        Action = "Set PublicHost in KMH-Data/Config/Global.json to the hostname players connect to.",
+                        Message = "No address is published: the browser lists this server without Join, and players use RimWorld Together's "
+                                + "Direct Connect with the address you give them. Signed-in players are verified either way.",
+                        Action = "Optional: set PublicHost in KMH-Data/Config/Global.json to list the address. A tunnel or a forwarded "
+                               + "port players use goes in JoinAddresses, which is never sent to Global.",
                     });
             }
             else if (IsPrivateHost(host))

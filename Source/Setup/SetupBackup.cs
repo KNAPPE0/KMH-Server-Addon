@@ -57,10 +57,13 @@ namespace KMHServerAddon.Setup
             {
                 string src = Path.Combine(dir, folder.Replace('/', Path.DirectorySeparatorChar));
                 if (!Directory.Exists(src)) continue;
+                bool data = string.Equals(folder, Persistence.KmhDataPaths.FolderName, StringComparison.OrdinalIgnoreCase);
                 foreach (string f in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories))
                 {
                     string rel = Path.GetRelativePath(dir, f).Replace('\\', '/');
                     if (rel.EndsWith(".setup-tmp", StringComparison.Ordinal)) continue;
+                    // The server's own rule: no media cache, debug logs or snapshot archive; a restore carries them across.
+                    if (data && !Persistence.KmhDataBackup.WouldBackUp(src, f)) continue;
                     try
                     {
                         using var input = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
@@ -207,7 +210,18 @@ namespace KMHServerAddon.Setup
         }
 
         internal static bool SafeRelative(string rel) =>
-            !string.IsNullOrEmpty(rel) && !Path.IsPathRooted(rel) && !rel.Split('/', '\\').Any(s => s == ".." || s == ".");
+            // ":" is a drive or an NTFS stream, neither of which a package path names.
+            !string.IsNullOrEmpty(rel) && !Path.IsPathRooted(rel) && rel.IndexOf(':') < 0 && !rel.Split('/', '\\').Any(s => s == ".." || s == ".");
+
+        // The last word on a write: whatever a path says, the file it names lands inside the folder.
+        internal static string Inside(string root, string rel)
+        {
+            string to = Path.GetFullPath(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar)));
+            string top = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (!to.StartsWith(top, SetupServer.Windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                throw new SetupAbort($"The path {rel} would land outside {root}; nothing was written there.");
+            return to;
+        }
 
         private static bool InDataFolder(string rel) =>
             SetupServer.DataFolders.Contains(rel.Split('/')[0], StringComparer.OrdinalIgnoreCase);
@@ -218,7 +232,7 @@ namespace KMHServerAddon.Setup
             using ZipArchive z = ZipFile.OpenRead(zipPath);
             foreach (string rel in entries)
             {
-                string to = Path.Combine(dir, rel.Replace('/', Path.DirectorySeparatorChar));
+                string to = Inside(dir, rel);
                 Directory.CreateDirectory(Path.GetDirectoryName(to));
                 z.GetEntry(rel).ExtractToFile(to, overwrite: true);
             }
@@ -240,7 +254,34 @@ namespace KMHServerAddon.Setup
                 Unpark(dir, parked, ex);
                 throw new SetupAbort($"The restore failed ({ex.GetType().Name}: {ex.Message}); the data that was there is back in place.");
             }
+            CarryExcluded(dir, parked, io);
             return parked;
+        }
+
+        // What no backup holds rides across from the data moved aside, as in the server's own restore; best effort,
+        // after the swap, so a failure here never undoes the restore.
+        internal static void CarryExcluded(string dir, string parked, SetupIo io)
+        {
+            string live = Path.Combine(parked, Persistence.KmhDataPaths.FolderName), restored = Path.Combine(dir, Persistence.KmhDataPaths.FolderName);
+            if (!Directory.Exists(live) || !Directory.Exists(restored)) return;
+            foreach (string entry in Directory.GetDirectories(live))
+            {
+                if (!Persistence.KmhDataBackup.SurvivesRestore(live, entry)) continue;
+                try { MergeMove(entry, Path.Combine(restored, Path.GetFileName(entry))); }
+                catch (Exception ex) { io?.Warn($"{Path.GetFileName(entry)} stayed in {Path.GetRelativePath(dir, entry)} ({ex.Message}); move it into KMH-Data by hand if you need it."); }
+            }
+        }
+
+        // Never overwrites: a file an older backup put back wins over the moved-aside copy.
+        private static void MergeMove(string src, string dst)
+        {
+            if (!Directory.Exists(dst)) { Directory.Move(src, dst); return; }
+            foreach (string f in Directory.GetFiles(src))
+            {
+                string to = Path.Combine(dst, Path.GetFileName(f));
+                if (!File.Exists(to)) File.Move(f, to);
+            }
+            foreach (string d in Directory.GetDirectories(src)) MergeMove(d, Path.Combine(dst, Path.GetFileName(d)));
         }
 
         private static string Park(string dir)
@@ -482,9 +523,9 @@ namespace KMHServerAddon.Setup
                     if (e.FullName.EndsWith("/", StringComparison.Ordinal)) continue;
                     string rel = e.FullName.Replace('\\', '/');
                     if (!SafeRelative(rel)) throw new SetupAbort($"The package contains an unsafe path ({rel}).");
-                    string to = Path.Combine(dir, rel.Replace('/', Path.DirectorySeparatorChar));
+                    string to = Inside(dir, rel);
                     // Colony Nexus's shipped KMH-Data files (notes) are added only where missing: owner data wins.
-                    if (rel.Split('/')[0] == "KMH-Data") { if (!File.Exists(to)) { Directory.CreateDirectory(Path.GetDirectoryName(to)); e.ExtractToFile(to); written++; } continue; }
+                    if (string.Equals(rel.Split('/')[0], "KMH-Data", StringComparison.OrdinalIgnoreCase)) { if (!File.Exists(to)) { Directory.CreateDirectory(Path.GetDirectoryName(to)); e.ExtractToFile(to); written++; } continue; }
                     PutProgramFile(to, added.Contains(rel) ? null : Path.Combine(replaced, rel), replaced + "-superseded", rel, t => e.ExtractToFile(t));
                     written++;
                 }
@@ -509,7 +550,7 @@ namespace KMHServerAddon.Setup
         {
             using ZipArchive z = pkg.Open();
             return z.Entries.Select(e => e.FullName.Replace('\\', '/'))
-                .Where(rel => !rel.EndsWith("/", StringComparison.Ordinal) && SafeRelative(rel) && rel.Split('/')[0] != "KMH-Data").ToList();
+                .Where(rel => !rel.EndsWith("/", StringComparison.Ordinal) && SafeRelative(rel) && !string.Equals(rel.Split('/')[0], "KMH-Data", StringComparison.OrdinalIgnoreCase)).ToList();
         }
 
         // Files in use can be renamed but not overwritten, so the old one moves aside first; a failed write moves it back.

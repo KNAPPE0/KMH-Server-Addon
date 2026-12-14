@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Published release tag, for example v1.4.0"
+        description: "Published release tag, for example v1.4.0 or v1.4.0.1-rel308"
         required: true
       publish:
         description: "Push the image to GitHub Packages once every check passes (still needs the ghcr-release approval)"
@@ -56,8 +56,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::'$TAG' is not a release tag like v1.4.0 or v1.3.1.2."; exit 1; }
-          version="${TAG#v}"
+          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?)(-rel([0-9]+))?$ ]] \
+            || { echo "::error::'$TAG' is not a release tag like v1.4.0, v1.3.1.2 or v1.4.0.1-rel308."; exit 1; }
+          # A -rel<n> tag is a new build of the version it names; its files keep that version's names.
+          version="${BASH_REMATCH[1]}"
+          build="${BASH_REMATCH[4]:+rel-${BASH_REMATCH[4]}}"
+          printf 'TAG_VERSION=%s\nTAG_BUILD=%s\n' "$version" "$build" >> "$GITHUB_ENV"
           gh release download "$TAG" -D dist -p SHA256SUMS -p colony-nexus-setup.sh -p Colony-Nexus-Server-Setup.exe \
             -p "KMH-ColonyNexus-ServerAddon-v${version}-linux-x64-selfcontained.zip" -p "KMH-ColonyNexus-ServerAddon-v${version}-win-x64-selfcontained.zip"
 
@@ -67,7 +71,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          bash docker/test/check-release.sh dist "${TAG#v}" | tee -a "$GITHUB_OUTPUT"
+          out="$(bash docker/test/check-release.sh dist "$TAG_VERSION")"
+          printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
+          if [ -n "$TAG_BUILD" ] && ! grep -qx "build=$TAG_BUILD" <<<"$out"; then
+            echo "::error::$TAG names build $TAG_BUILD, but its package is $(grep '^build=' <<<"$out")."; exit 1
+          fi
           echo "created=$(gh release view "$TAG" --json publishedAt --jq .publishedAt)" >> "$GITHUB_OUTPUT"
 
       - name: Decide which tags this release may move
@@ -87,8 +95,9 @@ jobs:
           if [ "$publishable" = true ] && [ "$pre" = false ] && on_production "$(git rev-list -n1 "refs/tags/$TAG")"; then stable=true; fi
           moving=""
           if [ "$stable" = true ]; then
+            # v1.4.0.1-rel308 counts as 1.4.0.1.
             mapfile -t all < <(gh release list --exclude-drafts --exclude-pre-releases --limit 500 --json tagName --jq '.[].tagName' \
-              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$' | sed 's/^v//')
+              | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?)(-rel[0-9]+)?$/\1/p')
             highest() { grep -E "^${1//./\\.}" | sort -V | tail -n1; }
             IFS=. read -r a b c d <<<"$VERSION"
             [ "$(printf '%s\n' "${all[@]}" | highest "")" = "$VERSION" ] && moving="latest"
@@ -315,6 +324,16 @@ jobs:
             [ "$(jq -r '."games.knappe0.colonynexus.package-sha256" // empty' <<<"$labels")" = "$PACKAGE_SHA256" ] \
               && [ "$(jq -r '."org.opencontainers.image.revision" // empty' <<<"$labels")" = "$GITHUB_SHA" ]
           }
+          # A later build of the same version (v1.4.0.1-rel308 after rel-307) takes over that version's tag; an older or equal
+          # build never does, and its own exact tag stays where it is.
+          older_build_there() {
+            local labels have n
+            labels="$(docker buildx imagetools inspect "$IMAGE:$1" --format '{{json .Image.Config.Labels}}' 2>/dev/null)" || return 1
+            have="$(jq -r '."org.opencontainers.image.version" // empty' <<<"$labels")"
+            n="${have#"$VERSION"-rel-}"
+            [ "$n" != "$have" ] && [[ "$n" =~ ^[0-9]+$ ]] && [[ "${BUILD#rel-}" =~ ^[0-9]+$ ]] && [ "${BUILD#rel-}" -gt "$n" ] \
+              && echo "$IMAGE:$1 held $have; build $BUILD supersedes it" >> "$GITHUB_STEP_SUMMARY"
+          }
           push() { docker tag colony-nexus:candidate "$IMAGE:$1"; docker push "$IMAGE:$1"; echo "pushed $IMAGE:$1" >> "$GITHUB_STEP_SUMMARY"; }
           exact="$VERSION-${BUILD//-/}"
           same_or_new "$exact" || { echo "::error::$IMAGE:$exact already holds a different build. A fix gets a new version; tags are never reused."; exit 1; }
@@ -323,6 +342,6 @@ jobs:
             echo "Not a final release on Production: only $exact was pushed." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          same_or_new "$VERSION" || { echo "::error::$IMAGE:$VERSION already holds a different build."; exit 1; }
+          same_or_new "$VERSION" || older_build_there "$VERSION" || { echo "::error::$IMAGE:$VERSION already holds a different, not older build."; exit 1; }
           push "$VERSION"
           for t in $MOVING; do push "$t"; done

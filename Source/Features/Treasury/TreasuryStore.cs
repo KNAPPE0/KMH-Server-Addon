@@ -918,6 +918,7 @@ namespace KMHServerAddon.Features.Treasury
             var outList = new List<Items.KmhThingPayload>();
             if (src == null) return outList;
             var byKey = new Dictionary<string, Items.KmhThingPayload>(StringComparer.Ordinal);
+            var members = new Dictionary<Items.KmhThingPayload, List<Items.KmhThingPayload>>();
             foreach (Items.KmhThingPayload p in src)
             {
                 if (p == null) continue;
@@ -925,12 +926,16 @@ namespace KMHServerAddon.Features.Treasury
                 if (byKey.TryGetValue(key, out Items.KmhThingPayload row))
                 {
                     row.StackCount = Util.KmhSafe.AddSaturating(row.StackCount, p.StackCount);
+                    members[row].Add(p);
                     continue;
                 }
                 Items.KmhThingPayload copy = Items.KmhItemService.CloneWithoutBlob(p);
                 byKey[key] = copy;
+                members[copy] = new List<Items.KmhThingPayload> { p };
                 outList.Add(copy);   // the first row of a group represents it and carries its fingerprint
             }
+            // Every stack a take may draw from: a row of mixed freshness shows its range, not its first stack's.
+            foreach (Items.KmhThingPayload row in outList) row.Facts = Items.KmhItemFacts.Of(members[row]);
             return outList;
         }
 
@@ -1724,11 +1729,11 @@ namespace KMHServerAddon.Features.Treasury
                 if (!_vaults.TryGetValue(ownerKey, out TreasurySnapshot v)) return (0, 0);
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
                 Dictionary<string, TreasurySnapshot> guildsBefore = GuildRollbackPointsLocked(v,
-                    d => ReconcileVerdictFor(d.TxnId, d.CreatedUtcTicks, have, keep, cutoff) == ReconcileVerdict.Commit);
+                    d => ReconcileVerdictFor(d.TxnId, d.CreatedUtcTicks, have, keep, cutoff, d.OpenedLedger, ledgerId) == ReconcileVerdict.Commit);
                 foreach (Dto.PendingDeposit d in new List<Dto.PendingDeposit>(v.PendingDeposits))
                 {
                     if (d.State != Dto.PendingDeposit.StatePending) continue;
-                    switch (ReconcileVerdictFor(d.TxnId, d.CreatedUtcTicks, have, keep, cutoff))
+                    switch (ReconcileVerdictFor(d.TxnId, d.CreatedUtcTicks, have, keep, cutoff, d.OpenedLedger, ledgerId))
                     {
                         case ReconcileVerdict.Commit:
                             if (d.Fee > 0) (fees ??= new List<string>()).Add(OweFeeLocked(FeeMarkerFor(ownerKey, d.TxnId), d.Fee, username, $"treasury deposit fee ({username})"));
@@ -1755,10 +1760,13 @@ namespace KMHServerAddon.Features.Treasury
 
         // Pure so the item-loss invariant is testable; the clause order is what keeps unsaved goods from reverting.
         internal static ReconcileVerdict ReconcileVerdictFor(string txnId, long createdTicks,
-            HashSet<string> committed, HashSet<string> unsavedGoodsGone, long cutoffTicks)
+            HashSet<string> committed, HashSet<string> unsavedGoodsGone, long cutoffTicks, string rowLedger = "", string reportLedger = "")
         {
             if (committed != null && committed.Contains(txnId)) return ReconcileVerdict.Commit;
             if (unsavedGoodsGone != null && unsavedGoodsGone.Contains(txnId)) return ReconcileVerdict.Keep;
+            // Another colony's save says nothing about this one's goods: its own reconcile, or the 30-day sweep, decides.
+            if (!string.IsNullOrEmpty(rowLedger) && !string.IsNullOrEmpty(reportLedger)
+                && !string.Equals(rowLedger, reportLedger, StringComparison.Ordinal)) return ReconcileVerdict.Keep;
             return createdTicks < cutoffTicks ? ReconcileVerdict.Revert : ReconcileVerdict.Keep;
         }
 
@@ -2393,7 +2401,8 @@ namespace KMHServerAddon.Features.Treasury
             string sha = Sha256OfFile(KmhDataPaths.TreasuryFile);
             if (sha != null && sha == _legacySha256) { SetLegacyAsideLocked(); return; }
             string why = "a single-file Treasury.json sits beside the vault store, so an older build may have run on this data. "
-                       + "Adopt it with 'kmh treasury-store import-legacy confirm' at the console, or move it out of the Treasury folder";
+                       + "Adopt it with '" + JsonFileStore.LegacyTreasuryCommand + "' at the console, or move it out of the Treasury folder; "
+                       + "do NOT restore from backups for this";
             JsonFileStore.NoteStoreDamage(KmhDataPaths.TreasuryFile, why);
             Diagnostics.ServerLog.Error("Treasury: " + why + ".");
         }

@@ -328,6 +328,179 @@ namespace KMHServerAddon.Features.Guilds
                 finally { GuildStore.Leave(donor, out _); TreasuryStore.PurgeOwnerForTest(donor); Drop(oA, g); }
             });
 
+            long Donated(string u) => PlayerStats.PlayerStatsStore.BuildSnapshot().Entries.Find(e => e?.Username == u)?.SilverDonated ?? 0;
+            long Tally(string u) => GuildStore.BuildEnvelopeFor(u).Guild?.Members.Find(x => x.Username == u)?.SilverContributed ?? -1;
+
+            // 'leave' refused an Owner of a populated guild, so a vanished Owner kept the guild leaderless for good.
+            Check("Guild staff: removing an absent Owner hands the guild to its senior member instead of failing", () =>
+            {
+                (string o, string g) = Seed(1);
+                string m = User("m");
+                var lines = new List<string>();
+                try
+                {
+                    if (!GuildStore.AddMember(m, g)) return (false, "member");
+                    Maintenance.KmhPlayerCleanup.RemoveGuilds(o, true, lines.Add);
+                    bool gone = string.IsNullOrEmpty(GuildStore.CurrentGuildOf(o));
+                    bool heir = string.Equals(GuildStore.RankOf(m), GuildMemberDto.RankOwner, StringComparison.OrdinalIgnoreCase)
+                             && string.Equals(GuildStore.CurrentGuildOf(m), g, StringComparison.OrdinalIgnoreCase);
+                    return (gone && heir, $"ownerRemoved={gone} heirOwnsGuild={heir} :: {string.Join(" | ", lines)}");
+                }
+                finally { GuildStore.Leave(m, out _); TreasuryStore.PurgeOwnerForTest(m); Drop(o, g); }
+            });
+
+            // The last member gets the vault back on disband, so create-donate-leave was free "Silver donated".
+            Check("Guild stats: a disband that hands the vault back to its last member takes the donation stat back too", () =>
+            {
+                (string o, string g) = Seed(500);
+                try
+                {
+                    GuildStore.FinalizeDonation(o, g, 500, GuildStore.IncarnationOf(g));
+                    long donated = Donated(o);
+                    bool left = GuildStore.Leave(o, out string why);
+                    long after = Donated(o);
+                    bool ok = donated == 500 && left && after == 0;
+                    return (ok, $"donated {donated}, after the disband {after} (want 0), left={left} ({why})");
+                }
+                finally { GuildStore.Leave(o, out _); TreasuryStore.PurgeOwnerForTest(o); TreasuryStore.PurgeOwnerForTest(g); PlayerStats.PlayerStatsStore.RemoveUser(o); }
+            });
+
+            // The tally only grew, so a member who took their silver back still owned a share of what the others put in.
+            Check("Guild shares: a withdrawal nets the member's donated tally, and a new season zeroes every tally", () =>
+            {
+                (string o, string g) = Seed(1000);
+                string m = CappedMember(o, g);
+                try
+                {
+                    GuildStore.FinalizeDonation(m, g, 400, GuildStore.IncarnationOf(g));
+                    GuildStore.FinalizeDonation(o, g, 600, GuildStore.IncarnationOf(g));
+                    bool drew = GuildStore.WithdrawFromGuild(m, 300, out string why);
+                    long afterDraw = Tally(m);
+                    Restart();
+                    long reloaded = Tally(m);
+                    GuildStore.ClearForNewSeason();
+                    bool ok = drew && afterDraw == 100 && reloaded == 100 && Tally(m) == 0 && Tally(o) == 0;
+                    return (ok, $"withdrew={drew} ({why}); tally after taking 300 of 400 = {afterDraw}, after a reload {reloaded} (want 100); after the season m={Tally(m)} o={Tally(o)}");
+                }
+                finally
+                {
+                    GuildStore.Leave(m, out _); TreasuryStore.PurgeOwnerForTest(m); Drop(o, g);
+                    PlayerStats.PlayerStatsStore.RemoveUser(m); PlayerStats.PlayerStatsStore.RemoveUser(o);
+                }
+            });
+
+            // The escrow netted the tally and ledger down; its refund put the silver back but left them netted.
+            Check("Guild shares: a refunded connected escrow gives back the tally and ledger credit its escrow took", () =>
+            {
+                (string o, string g) = Seed(1000);
+                string marker = "selftest-escrow-" + Guid.NewGuid().ToString("N");
+                try
+                {
+                    GuildStore.FinalizeDonation(o, g, 1000, GuildStore.IncarnationOf(g));
+                    bool took = GuildStore.EscrowForFederation(o, 400, marker, out _, out string why);
+                    long during = Tally(o);
+                    bool back = GuildStore.RefundFederationEscrow(g, 400, o, marker + GuildStore.RefundSuffix, DateTime.UtcNow.Ticks);
+                    long ledger = Contributions.KmhGuildContributionLedger.SummaryFor(g, o).Silver;
+                    bool ok = took && back && during == 600 && Tally(o) == 1000 && ledger == 1000;
+                    return (ok, $"escrow={took} ({why}) tally {during} -> after refund {Tally(o)} (want 1000), ledger {ledger} (want 1000)");
+                }
+                finally { Drop(o, g); PlayerStats.PlayerStatsStore.RemoveUser(o); }
+            });
+
+            // Donating under one name and withdrawing under another of the same account kept the donation on the board.
+            Check("Guild stats: a withdrawal by another name of the same Global account nets that account's donation", () =>
+            {
+                (string o, string g) = Seed(1000);
+                string a1 = User("a"), a2 = User("a"), id = "selftest-global-twin-" + Guid.NewGuid().ToString("N");
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                try
+                {
+                    Global.KmhKnownIdentities.Learn(a1, id, now);
+                    Global.KmhKnownIdentities.Learn(a2, id, now);
+                    if (!GuildStore.SaveSettings(o, new GuildSettingsDto { MemberDailyWithdrawCap = 500 })) return (false, "cap");
+                    if (!GuildStore.AddMember(a1, g) || !GuildStore.AddMember(a2, g)) return (false, "members");
+                    GuildStore.FinalizeDonation(a1, g, 300, GuildStore.IncarnationOf(g));
+                    long donated = Donated(a1);
+                    bool drew = GuildStore.WithdrawFromGuild(a2, 300, out string why);
+                    bool ok = donated == 300 && drew && Donated(a1) == 0;
+                    return (ok, $"donated {donated}; withdrew as the other name={drew} ({why}); donated after {Donated(a1)} (want 0)");
+                }
+                finally
+                {
+                    foreach (string u in new[] { a1, a2 }) { GuildStore.Leave(u, out _); TreasuryStore.PurgeOwnerForTest(u); PlayerStats.PlayerStatsStore.RemoveUser(u); }
+                    Drop(o, g);
+                }
+            });
+
+            // Repair kept one guild in the map but left the other guild's row: unkickable, and its Owner could never leave.
+            Check("Guild repair: a member listed by a second guild loses only the stale row, so that guild's Owner can leave again", () =>
+            {
+                (string oA, string gA) = Seed(1);
+                (string oB, string gB) = Seed(1);
+                try
+                {
+                    GuildStore.InjectMemberRowForTest(gB, oA, GuildMemberDto.RankMember);
+                    GuildStore.RepairMembership(out List<string> notes);
+                    bool stale = GuildStore.ListsMemberForTest(gB, oA), kept = GuildStore.ListsMemberForTest(gA, oA);
+                    bool mapped = string.Equals(GuildStore.CurrentGuildOf(oA), gA, StringComparison.OrdinalIgnoreCase);
+                    bool canLeave = GuildStore.Leave(oB, out string why);
+                    bool ok = !stale && kept && mapped && canLeave;
+                    return (ok, $"staleRowGone={!stale} keptAtHome={kept} mapped={mapped} otherOwnerLeft={canLeave} ({why}) :: {string.Join(" | ", notes)}");
+                }
+                finally { Drop(oB, gB); Drop(oA, gA); }
+            });
+
+            // Standings are emptied by a season reset, so an invite or mail to anyone offline since then was refused.
+            Check("Guild invite: a player not seen since the season reset is found by their RWT account, a stranger is not", () =>
+            {
+                string away = User("away");
+                var accounts = new Dictionary<string, Identity.StaffRegistry.RwtAccount>(StringComparer.Ordinal)
+                    { { away, new Identity.StaffRegistry.RwtAccount(false, false) } };
+                try
+                {
+                    Identity.StaffRegistry.AccountsForTest(accounts);
+                    string found = PlayerStats.PlayerStatsStore.KnownOrAccountName("  " + away.ToUpperInvariant() + " ");
+                    bool none = PlayerStats.PlayerStatsStore.KnownOrAccountName(User("nobody")) == null;
+                    bool wired = Maintenance.KmhIlReader.CallsMadeBy(typeof(GuildHandler).FullName, "OnInvite").Contains("KnownOrAccountName")
+                              && Maintenance.KmhIlReader.CallsMadeBy(typeof(Patches.Patch_PM_Chat_GuildCommands).FullName, "HandleInvite").Contains("KnownOrAccountName")
+                              && Maintenance.KmhIlReader.CallsMadeBy(typeof(Mail.MailHandler).FullName, "OnSend").Contains("KnownOrAccountName");
+                    bool ok = found == away && none && wired;
+                    return (ok, $"found '{found}' (want '{away}'), stranger refused={none}, invite/chat/mail wired={wired}");
+                }
+                finally { Identity.StaffRegistry.AccountsForTest(null); }
+            });
+
+            // The tile was taken whatever the rule, and never checked against quest sites as Set Hall is.
+            Check("Guild create: a hall is never placed on a reserved quest-site tile; a server requiring one refuses it", () =>
+            {
+                string q = User("q"), o1 = User("o"), o2 = User("o"), g1 = Name(), g2 = Name();
+                int tile = 770000 + new Random().Next(0, 9999);
+                bool require = Economy.EconomyConfig.Current.GuildHall.RequireToCreateGuild;
+                try
+                {
+                    World.QuestSiteStore.Replace(q, new[] { tile }, null, null, DateTime.UtcNow);
+                    bool made = GuildStore.CreateGuildAndJoinAsAdmin(o1, g1, out string why1, tile);
+                    bool noHall = GuildStore.AllGuildHallStatus().Exists(x => string.Equals(x.Name, g1, StringComparison.OrdinalIgnoreCase) && !x.HasHall);
+                    Economy.EconomyConfig.Current.GuildHall.RequireToCreateGuild = true;
+                    bool refused = !GuildStore.CreateGuildAndJoinAsAdmin(o2, g2, out string why2, tile);
+                    bool ok = made && noHall && refused;
+                    return (ok, $"created={made} ({why1}) withoutHall={noHall}; required-hall create refused={refused} ({why2})");
+                }
+                finally
+                {
+                    Economy.EconomyConfig.Current.GuildHall.RequireToCreateGuild = require;
+                    World.QuestSiteStore.ClearForTest(q);
+                    Drop(o1, g1); Drop(o2, g2);
+                }
+            });
+
+            // A wipe, reset or repair changes guilds behind the players' backs; the one re-push list must carry the guild view.
+            Check("Guild view: the shared re-push sends every connected player's guild again", () =>
+            {
+                bool wired = Maintenance.KmhIlReader.CallsMadeBy(typeof(Maintenance.KmhRepush).FullName, "All").Contains("BroadcastAll");
+                return (wired, wired ? "" : "KmhRepush.All never re-sends guilds - an heir's Hall stays stale");
+            });
+
             return r;
         }
     }

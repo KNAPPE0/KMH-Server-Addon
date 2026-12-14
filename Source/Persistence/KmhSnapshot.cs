@@ -158,8 +158,20 @@ namespace KMHServerAddon.Persistence
                     ? new List<Features.Guilds.Contributions.KmhGuildContribution>()
                     : Features.Guilds.Contributions.KmhGuildContributionLedger.ForPlayer(g, user);
             });
-            Gather(data, included, warnings, "ledger", () => TransactionLedger.ReadRecent(200, user));
+            Gather(data, included, warnings, "ledger", () => LedgerFor(user));
         }
+
+        // Set for one 'snapshot all': the ledger read once rather than once per player.
+        private static Dictionary<string, List<string>> _ledgerByUser;
+
+        private static List<string> LedgerFor(string user)
+        {
+            Dictionary<string, List<string>> all = _ledgerByUser;
+            if (all == null) return TransactionLedger.ReadRecent(LedgerLines, user);
+            return all.TryGetValue(user ?? "", out List<string> l) ? l : new List<string>();
+        }
+
+        internal const int LedgerLines = 200;
 
         // Coverage seam. Callers pass a username that cannot exist, so no store is created by asking.
         public static List<string> PlayerStoreKeys(string username)
@@ -253,11 +265,18 @@ namespace KMHServerAddon.Persistence
             try { foreach (var e in Features.PlayerStats.PlayerStatsStore.BuildSnapshot().Entries) if (!string.IsNullOrEmpty(e.Username)) users.Add(e.Username); }
             catch (Exception ex) { failures?.Add($"enumerate players: {ex.Message}"); }
 
-            foreach (string u in users)
+            // Lines written while this runs are in the next snapshot, not this one's ledger list.
+            try { _ledgerByUser = TransactionLedger.ReadRecentByUser(LedgerLines); }
+            catch (Exception ex) { failures?.Add($"ledger: {ex.Message}"); }
+            try
             {
-                if (SnapshotPlayer(u, matchTimestamp, null, out _, out string pErr)) written++;
-                else failures?.Add($"{u}: {pErr}");
+                foreach (string u in users)
+                {
+                    if (SnapshotPlayer(u, matchTimestamp, null, out _, out string pErr)) written++;
+                    else failures?.Add($"{u}: {pErr}");
+                }
             }
+            finally { _ledgerByUser = null; }
             return written;
         }
 

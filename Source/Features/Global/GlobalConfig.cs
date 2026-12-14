@@ -59,6 +59,10 @@ namespace KMHServerAddon.Features.Global
         // Blank publishes no address: KMH never guesses, since a wrong one sends every browser player to someone else.
         public string PublicHost       { get; set; } = "";
 
+        // Addresses players also reach this server by (a tunnel, a forwarded port, a second IP), as host:port. Never sent
+        // to Global: this server checks them itself when Global cannot match the address a signed-in player used.
+        public string[] JoinAddresses  { get; set; } = Array.Empty<string>();
+
         public ListingSettings Listing { get; set; } = new ListingSettings();
 
         // Operational counters only, and only when asked: never player names, addresses or file paths.
@@ -191,6 +195,8 @@ namespace KMHServerAddon.Features.Global
             PublicHost = (PublicHost ?? "").Trim();
             // A scheme or a path here would be pasted straight into a connect box that wants host only.
             if (PublicHost.IndexOf('/') >= 0 || PublicHost.IndexOf(':') >= 0 || PublicHost.Length > 190) PublicHost = "";
+            JoinAddresses = Array.FindAll(JoinAddresses ?? Array.Empty<string>(), a => KmhReachedAddress.TrySplit(a, out _, out _));
+            if (JoinAddresses.Length > 16) { string[] j = JoinAddresses; Array.Resize(ref j, 16); JoinAddresses = j; }
             ListingSettings l = Listing ??= new ListingSettings();
             // An empty list matches no language filter; seed from the machine's culture, not a hardcoded English.
             l.Languages ??= Array.Empty<string>();

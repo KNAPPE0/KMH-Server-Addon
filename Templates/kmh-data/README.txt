@@ -18,7 +18,7 @@ Config/. The addon creates the rest on first run:
     World.json         global event / quest scheduler tuning
     Maintenance.json   automatic-backup + boot integrity-scan settings
     Transport.json     KMH API transport (port, auth, client debug uplink); limits in Advanced
-    Features.json      turn whole systems on/off, and the fourth game speed (FourthSpeed)
+    Features.json      turn whole systems on/off, the fourth game speed (FourthSpeed), and RWT direct trades (RwtDirectTrades, off)
     Chat.json          KMH chat retention, rate limits, image/video policy
     Mail.json          player mail limits + optional attachment fee
     Federation.json    Guild Federation on this server - local bonus ceilings, objective rewards

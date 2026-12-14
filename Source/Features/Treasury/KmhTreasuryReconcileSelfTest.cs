@@ -110,6 +110,27 @@ namespace KMHServerAddon.Features.Treasury
             }
             finally { TreasuryStore.PurgeOwnerForTest(who); }
 
+            // I-126 end to end: colony M's connection stamps its deposit; colony L's reconcile leaves it, M's own reverts it.
+            string twoColonies = "kmh-selftest-ledger2-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            var hadOutL = SubProtocol.KmhRouter.OutboundForTest;
+            try
+            {
+                SubProtocol.KmhRouter.OutboundForTest = (cl, kind, data) => { };
+                var mConn = new ServerClient(null, null, createListener: false);
+                mConn.GetData<UserFile>(new UserFile { Username = twoColonies });
+                TreasuryHandler.ConfirmForTest(mConn, SubProtocol.KmhEnvelope.ParseForTest(new { txn_ids = new string[0], epoch = 0, ledger = M }));
+                string stamp = TreasuryHandler.ConnectionLedger(mConn);
+                string txn = Guid.NewGuid().ToString("N");
+                bool opened = TreasuryStore.BeginPendingDeposit(twoColonies, new Dto.PendingDeposit
+                    { TxnId = txn, Kind = Dto.PendingDeposit.KindSilver, Silver = 5, OpenedLedger = stamp });
+                System.Threading.Thread.Sleep(30);
+                var (_, byOther) = TreasuryStore.ReconcileDeposits(twoColonies, null, null, 0, L, 0);
+                var (_, byOwn) = TreasuryStore.ReconcileDeposits(twoColonies, null, null, 0, M, 0);
+                r.Add(("Reconcile: a connection's colony stamps its deposit; another colony's reconcile leaves it, its own reverts it",
+                       opened && stamp == M && byOther == 0 && byOwn == 1, $"stamped={stamp == M} opened={opened} reverted by other={byOther} by own={byOwn}"));
+            }
+            finally { SubProtocol.KmhRouter.OutboundForTest = hadOutL; TreasuryStore.PurgeOwnerForTest(twoColonies); }
+
             // A colony argument the handler drops silently falls back to the player-wide rule.
             string src = Maintenance.KmhSourceProbe.Read(System.IO.Path.Combine("Features", "Treasury", "TreasuryHandler.cs"));
             if (src == null)
@@ -390,6 +411,14 @@ namespace KMHServerAddon.Features.Treasury
                 (v = TreasuryStore.ReconcileVerdictFor("X", young, committed, unsaved, cutoff)) == TreasuryStore.ReconcileVerdict.Keep, v.ToString()));
             r.Add(("Reconcile: null sets don't throw, old unknown reverts",
                 (v = TreasuryStore.ReconcileVerdictFor("X", old, null, null, cutoff)) == TreasuryStore.ReconcileVerdict.Revert, v.ToString()));
+            // I-126: colony B's save cannot speak for colony A's deposit; A's own reconcile still reverts a real rollback.
+            string la = new string('a', 32), lb = new string('b', 32);
+            TreasuryStore.ReconcileVerdict other = TreasuryStore.ReconcileVerdictFor("X", old, committed, unsaved, cutoff, la, lb);
+            TreasuryStore.ReconcileVerdict own = TreasuryStore.ReconcileVerdictFor("X", old, committed, unsaved, cutoff, la, la);
+            TreasuryStore.ReconcileVerdict unknown = TreasuryStore.ReconcileVerdictFor("X", old, committed, unsaved, cutoff, "", lb);
+            r.Add(("Reconcile: another colony's report keeps an old deposit; its own colony or an unknown one still reverts",
+                other == TreasuryStore.ReconcileVerdict.Keep && own == TreasuryStore.ReconcileVerdict.Revert && unknown == TreasuryStore.ReconcileVerdict.Revert,
+                $"other={other} own={own} unknown={unknown}"));
 
             bool backwards = TreasuryStore.SaveGenerationWentBackwards(seen: 12, incoming: 7);
             bool forward   = !TreasuryStore.SaveGenerationWentBackwards(seen: 7, incoming: 12);

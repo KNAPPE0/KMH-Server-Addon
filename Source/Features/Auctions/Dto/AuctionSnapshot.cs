@@ -36,6 +36,8 @@ namespace KMHServerAddon.Features.Auctions.Dto
         [JsonProperty("post_tx", NullValueHandling = NullValueHandling.Ignore)] public string PostTxId { get; set; }
         [JsonProperty("state_fingerprint")]   public string StateFingerprint  { get; set; } = "";
         [JsonProperty("state_note")]          public string StateNote         { get; set; } = "";
+        // Wire copies only: ingredients and freshness of the escrowed stacks, derived on the server.
+        [JsonProperty("item_facts", NullValueHandling = NullValueHandling.Ignore)] public Items.KmhItemFacts ItemFacts { get; set; }
 
         public AuctionDto ShallowClone() => (AuctionDto)MemberwiseClone();
     }

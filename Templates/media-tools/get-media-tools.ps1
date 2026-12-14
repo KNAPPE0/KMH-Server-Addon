@@ -1,11 +1,14 @@
 # Fetches yt-dlp, ffmpeg and ffprobe for the KMH video server into a Tools folder KMH already searches.
-# Usage: .\get-media-tools.ps1 [-Rid linux-arm64] [-Dest D:\server] [-Force]   (default: this machine, Tools\ here)
+# Usage: .\get-media-tools.ps1 [-Rid linux-arm64] [-Dest D:\server] [-Force] [-YtDlpMaxDays 14]   (default: this machine, Tools\ here)
+# -YtDlpMaxDays also replaces a yt-dlp older than that many days (ffmpeg is kept): an old one stops fetching from YouTube.
 # No net on the server? Run it elsewhere and copy the whole Tools folder beside KMHServerAddon.exe.
 param(
     [ValidateSet('win-x64', 'win-x86', 'win-arm64', 'linux-x64', 'linux-arm64', 'linux-arm')]
     [string]$Rid,
     [string]$Dest = $PSScriptRoot,
-    [switch]$Force
+    [switch]$Force,
+    [ValidateRange(0, 3650)]
+    [int]$YtDlpMaxDays = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -85,7 +88,9 @@ $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("kmh-tools-" + [Guid]::NewGu
 New-Item -ItemType Directory -Path $tmp -Force | Out-Null
 try {
     $ytOut = Join-Path $tools $ytName
-    if ((Test-Path $ytOut) -and -not $Force) {
+    $ytStale = $YtDlpMaxDays -gt 0 -and (Test-Path $ytOut) -and
+               ((Get-Item $ytOut).LastWriteTimeUtc -lt [DateTime]::UtcNow.AddDays(-$YtDlpMaxDays))
+    if ((Test-Path $ytOut) -and -not $Force -and -not $ytStale) {
         Write-Host "[tools] $ytName already present - re-run with -Force to replace it"
     }
     elseif ($Rid -eq 'linux-arm') {
@@ -96,11 +101,14 @@ try {
              Where-Object { $_.Name -eq 'yt-dlp' -or $_.Name -like 'yt-dlp_*' } | Select-Object -First 1
         if (-not $f) { throw "no yt-dlp binary inside $(Split-Path $ytUrl -Leaf)" }
         Copy-Item $f.FullName $ytOut -Force
+        # Its age is when it was fetched, not the archive's date, or -YtDlpMaxDays would replace it on every run.
+        (Get-Item $ytOut).LastWriteTimeUtc = [DateTime]::UtcNow
     }
     else {
         $ytTmp = Join-Path $tmp (Split-Path $ytUrl -Leaf)
         Fetch $ytUrl $ytTmp $ytSums 'SHA256' | Out-Null
         Copy-Item $ytTmp $ytOut -Force
+        (Get-Item $ytOut).LastWriteTimeUtc = [DateTime]::UtcNow
     }
 
     $ffOut = Join-Path $tools $ffName

@@ -123,7 +123,7 @@ namespace KMHServerAddon.Features.Discord
             // Never defaults on: world chat reaches every KMH server, far beyond the guild whose owner enabled it.
             public bool   RelayBots   { get; set; } = false;
 
-            // In-game chat is carried to world chat as well, so a player with no Discord still takes part.
+            // In-game chat of players not signed in to Global is carried to world chat as well; signed-in players post there themselves.
             public bool   RelayInGame { get; set; } = false;
         }
 
@@ -147,14 +147,21 @@ namespace KMHServerAddon.Features.Discord
 
         [JsonIgnore] public ulong ChatBridgeChannelId      => Chan(Kmh.Discord.Wire.KmhChannelRole.Chat, Channels?.Chat);
         [JsonIgnore] public ulong KmhChatChannelId         => Chan(Kmh.Discord.Wire.KmhChannelRole.KmhChat, KmhChat?.Channel);
-        [JsonIgnore] public ulong WorldChatChannelId       => Chan(Kmh.Discord.Wire.KmhChannelRole.WorldChat, WorldChat?.Channel);
+        // Global runs world chat on the official channel itself, so a server's own world-chat bridge stays off there.
+        [JsonIgnore] public ulong WorldChatChannelId
+        {
+            get { ulong c = Chan(Kmh.Discord.Wire.KmhChannelRole.WorldChat, WorldChat?.Channel); return KmhOfficialRelay.Is(c) ? 0 : c; }
+        }
+        [JsonIgnore] public bool  WorldChatOnOfficialRelay => KmhOfficialRelay.Is(Chan(Kmh.Discord.Wire.KmhChannelRole.WorldChat, WorldChat?.Channel));
         [JsonIgnore] public bool  KmhChatToDiscordOn       => KmhChat?.ToDiscord ?? true;
         [JsonIgnore] public bool  KmhChatFromDiscordOn     => KmhChat?.FromDiscord ?? true;
         [JsonIgnore] public bool  KmhChatRelayBotsOn       => KmhChat?.RelayBots ?? false;
         [JsonIgnore] public bool  WorldChatToDiscordOn     => WorldChat?.ToDiscord ?? true;
         [JsonIgnore] public bool  WorldChatFromDiscordOn   => WorldChat?.FromDiscord ?? true;
         [JsonIgnore] public bool  WorldChatRelayBotsOn     => WorldChat?.RelayBots ?? false;
-        [JsonIgnore] public bool  WorldChatRelayInGameOn   => WorldChat?.RelayInGame ?? false;
+        // Chat already posted into the official channel by this server reaches Global Chat there; relaying it too doubled it.
+        [JsonIgnore] public bool  WorldChatRelayInGameOn   => (WorldChat?.RelayInGame ?? false) && !WorldChatOnOfficialRelay
+                                                              && !KmhOfficialRelay.Is(KmhChatChannelId) && !KmhOfficialRelay.Is(ChatBridgeChannelId);
         [JsonIgnore] public ulong AnnouncementsChannelId   => Chan(Kmh.Discord.Wire.KmhChannelRole.Announcements, Channels?.Announcements);
         [JsonIgnore] public ulong PlayerAnnounceChannelId  => AnnouncementsChannelId;
         [JsonIgnore] public ulong LinkAnnounceChannelId    => AnnouncementsChannelId;

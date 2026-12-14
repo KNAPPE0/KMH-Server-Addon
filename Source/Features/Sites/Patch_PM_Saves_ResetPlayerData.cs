@@ -13,6 +13,8 @@ namespace KMHServerAddon.Features.Sites
         {
             try
             {
+                // The reset save held the quests too.
+                if (World.QuestSiteStore.DropOwner(username) > 0) { World.QuestSiteStore.SaveToDisk(); World.QuestSiteHandler.BroadcastSnapshot(); }
                 int sites = SiteStore.RemoveWorkerEverywhere(username);
                 if (sites == 0) return;
                 SiteHandler.BroadcastSnapshot();

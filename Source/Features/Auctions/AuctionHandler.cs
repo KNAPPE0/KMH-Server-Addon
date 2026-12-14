@@ -112,6 +112,19 @@ namespace KMHServerAddon.Features.Auctions
             }
         }
 
+        // Told only once the purge is saved, so a refused save that is retried never tells anyone twice.
+        internal static void NotifyPurged(System.Collections.Generic.List<(string Bidder, string Item, int Qty, long Silver)> voided,
+                                          System.Collections.Generic.List<(string Seller, string Item, int Qty)> retracted)
+        {
+            using var notices = Notifications.KmhNotify.GatherOnThisThread();
+            foreach ((string bidder, string item, int qty, long silver) in voided)
+                NotifyUser(bidder, "neutral", "Auction voided",
+                    $"The auction ({qty}x {ItemName(item)}) you were leading was voided because its seller's data was reset. Your bid of {Util.SilverFmt.Format(silver)} is returned to your treasury.");
+            foreach ((string seller, string item, int qty) in retracted)
+                NotifyUser(seller, "neutral", "Auction bid withdrawn",
+                    $"The leading bid on your auction ({qty}x {ItemName(item)}) was withdrawn because the bidder's data was reset. The auction goes on with no bid.");
+        }
+
         // Queued when offline, because an auction settles on the sweeper while both parties may be away.
         private static void NotifyUser(string user, string level, string title, string text)
             => Notifications.KmhNotify.ToUser(user, level, title, text);

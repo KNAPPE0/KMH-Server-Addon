@@ -21,6 +21,8 @@ namespace KMHServerAddon.Maintenance
             ("playerstats-save",   "writes display stats already in memory; moves no value"),
             ("video-cache-sweep",  "a file cache, not authoritative state"),
             ("history-prune",      "trims history rows, moves no value"),
+            ("ledger-prune",       "deletes ledger day files past the kept window; moves no value"),
+            ("ban-prune",          "drops bans expired a month ago; changes no admission and moves no value"),
             ("treasury-check",     "writes a vault change already committed in memory; moves no value"),
             ("treasury-blob-sweep","deletes payload files no vault references; moves no value"),
             ("scheduled-backup",   "only reads, and a freeze is exactly when an owner wants a recent backup"),
