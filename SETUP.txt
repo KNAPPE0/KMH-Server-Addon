@@ -579,7 +579,7 @@ carries your value across.
 
 Four version numbers, deliberately separate - don't read one from another:
   Public version        1.4.0.1      what the release is called
-  Build tag             rel-308      the exact binary, for a bug report
+  Build tag             rel-309      the exact binary, for a bug report
   Wire protocol         v4           which clients this server talks to
   RWT compatibility     its own list (above) - unrelated to all three
 

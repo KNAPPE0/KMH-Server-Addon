@@ -43,6 +43,22 @@ $tagMatch = Select-String -Path $project -Pattern "<ReleaseTag>([^<]+)</ReleaseT
 $releaseTag = if ($tagMatch) { $tagMatch.Matches[0].Groups[1].Value } else { "v$version" }
 if ($releaseTag -cnotmatch "^v$([regex]::Escape($version))(-rel[0-9]+)?$") { throw "ReleaseTag '$releaseTag' is not v$version or v$version-rel<n>." }
 
+# Release rule: client and server builds are released as a pair with one number. ReleaseTag rel<n>, KmhVersion.BuildTag
+# rel-<n> and KmhVersion.ClientBuild <n> must agree, and the client release with the same tag must already be published.
+$kmhVersionText = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Source\KmhVersion.cs'))
+$relOfTag = [regex]::Match($releaseTag, '-rel([0-9]+)$').Groups[1].Value
+if ($relOfTag) {
+    $relOfBuild = [regex]::Match($kmhVersionText, 'BuildTag\s*=\s*"rel-([0-9]+)"').Groups[1].Value
+    $relOfClient = [regex]::Match($kmhVersionText, 'ClientBuild\s*=\s*([0-9]+)\s*;').Groups[1].Value
+    if ($relOfBuild -ne $relOfTag -or $relOfClient -ne $relOfTag) {
+        throw "Release rule: ReleaseTag rel$relOfTag, KmhVersion.BuildTag rel-$relOfBuild and KmhVersion.ClientBuild $relOfClient must be one number."
+    }
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    try { $null = Invoke-RestMethod -Uri "https://api.github.com/repos/KNAPPE0/KMH-Patch/releases/tags/$releaseTag" -Headers @{ 'User-Agent' = 'kmh-release-all' } -TimeoutSec 30 }
+    catch { throw "Release rule: the client release $releaseTag is not published in KNAPPE0/KMH-Patch; publish the matching client build first." }
+    Write-Host "[release] Paired with client release $releaseTag (build $relOfTag)." -ForegroundColor Green
+}
+
 $existing = @(Get-ChildItem $releases -File -ErrorAction SilentlyContinue |
     Where-Object {
         $_.Name -like "KMH-ColonyNexus-ServerAddon-v$version-*.zip" -or

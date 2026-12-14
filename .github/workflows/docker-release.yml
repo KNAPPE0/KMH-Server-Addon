@@ -65,6 +65,22 @@ jobs:
           gh release download "$TAG" -D dist -p SHA256SUMS -p colony-nexus-setup.sh -p Colony-Nexus-Server-Setup.exe \
             -p "KMH-ColonyNexus-ServerAddon-v${version}-linux-x64-selfcontained.zip" -p "KMH-ColonyNexus-ServerAddon-v${version}-win-x64-selfcontained.zip"
 
+      - name: Check the client and server builds are a pair
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [ -n "$TAG_BUILD" ] || exit 0
+          n="${TAG_BUILD#rel-}"
+          src="$(git show "refs/tags/$TAG:Source/KmhVersion.cs")"
+          grep -qE "BuildTag[[:space:]]*=[[:space:]]*\"rel-${n}\"" <<<"$src" \
+            || { echo "::error::KmhVersion.BuildTag at $TAG is not rel-${n}."; exit 1; }
+          grep -qE "ClientBuild[[:space:]]*=[[:space:]]*${n}[[:space:]]*;" <<<"$src" \
+            || { echo "::error::KmhVersion.ClientBuild at $TAG is not ${n}: client and server builds are released as a pair."; exit 1; }
+          gh release view "$TAG" -R KNAPPE0/KMH-Patch --json tagName >/dev/null \
+            || { echo "::error::No client release $TAG in KNAPPE0/KMH-Patch: publish the matching client build first."; exit 1; }
+          echo "Paired with client release $TAG (build $n)."
+
       - name: Check them
         id: files
         env:

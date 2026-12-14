@@ -9,7 +9,7 @@ namespace KMHServerAddon.Maintenance
 
         private static readonly string[] Hotfix =
         {
-            "New in v1.4.0.1 (build rel-308; players need build rel-308 or newer of the Colony Nexus mod):",
+            "New in v1.4.0.1 (build rel-309; players need build rel-309 or newer of the Colony Nexus mod):",
             "  - Every player must be signed in with Steam, confirmed through Colony Nexus Global. A server that is not registered admits nobody: 'kmh global private' registers it unlisted (setup does this by default).",
             "  - The wire protocol is now v4: players on v1.4.0 or rel-307 (v3) are refused with a message to update Colony Nexus through the Steam Workshop and restart RimWorld. Saves and player data are not affected.",
             "  - Gifts, trades and market payments are kept in a journal until the games involved have saved them. 'setup rollback' stops while any is unsettled ('kmh inspect transfers').",
@@ -33,7 +33,7 @@ namespace KMHServerAddon.Maintenance
         private static readonly string[] Release =
         {
             "New in v1.4.0:",
-            "  - v1.4.0 kept protocol v3, so v1.3.1 clients still connected to it; v1.4.0.1 build rel-308 moves to v4 (above), so every player needs that build.",
+            "  - v1.4.0 kept protocol v3, so v1.3.1 clients still connected to it; v1.4.0.1 moves to v4 (above), so every player needs the matching 1.4.0.1 build.",
             "  - Fourth game speed for every player with the 1.4.0 client, on by default. FourthSpeed=false in Config/Features.json keeps it for RimWorld Together admins in development mode; 'kmh reload features' applies a change live. Server timers run on real time, so a faster game earns nothing faster.",
             "  - Discord linking, redesigned: players link Discord once on their Colony Nexus account, and this server asks each of them in game before it uses that link. /kmh link codes keep working while LegacyCodeLinking is on. Discord Administrators are moderators only while Roles.TrustGuildAdministrators is true; an updated server keeps true, so nothing changes until you turn it off.",
             "  - 'kmh doctor' now checks the Discord bot and every Discord id, and warns when no owner is set or when Colony Nexus players never reach the API port; 'kmh discord test' posts a test line.",

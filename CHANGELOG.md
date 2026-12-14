@@ -3,6 +3,21 @@
 All notable changes to the KMH: Colony Nexus Server Addon. Versions follow the KMH build number shared with the
 KMH: Colony Nexus client.
 
+## v1.4.0.1, build rel-309
+
+The server build that pairs with client build rel-309 (the Config Enforcement restart-loop fix in the mod). Protocol v4,
+config, data and saves are unchanged from rel-308; no wipe.
+
+- The server now admits Colony Nexus 1.4.0.1 clients from build rel-309 on; a rel-308 client is asked to update through
+  the Steam Workshop, with the same message as before.
+- Build identifiers are rel-309 (`KmhVersion.BuildTag`, the assembly's informational version, the setup downloads and
+  the Docker tag `1.4.0.1-rel309`).
+- Release rule: client and server builds are released as a pair with one build number. `release-all.ps1` and the
+  release workflow refuse a `v<version>-rel<n>` server release unless `KmhVersion.BuildTag` is `rel-<n>`,
+  `KmhVersion.ClientBuild` is `<n>` and the client release with the same tag is published.
+- No other server behaviour changes. This build was compiled and packaged by the normal release script; no separate
+  test cycle was run for it.
+
 ## v1.4.0.1, build rel-308
 
 Colony Nexus v1.4.0.1. Its exact build identifier is rel-308 (the same build as the rel-308 client); it replaces build
