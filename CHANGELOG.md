@@ -3,6 +3,16 @@
 All notable changes to the KMH: Colony Nexus Server Addon. Versions follow the KMH build number shared with the
 KMH: Colony Nexus client.
 
+## v1.4.0.1, build rel-310
+
+The server build that pairs with client build rel-310. Protocol v4, config, data and saves are unchanged from rel-309; no wipe.
+
+- Large modpacks are supported up to 4,096 mods. Before, a server running more than 512 mods published no load order ("order lists more than 512 mods"), and Colony Nexus Global refused its mod list (HTTP 400, KMH-SEC-503). The server now reads and publishes the whole order (up to 4,096 mods, and up to 1 MB of mod configuration).
+- A mod list that Global refuses because of its content is no longer uploaded again on every heartbeat. The server offers the same list again after an hour, or as soon as it changes. The log now names the field Global refused.
+- The server admits Colony Nexus 1.4.0.1 clients from build rel-310 on; a rel-309 client is asked to update through the Steam Workshop, with the same message as before.
+- Build identifiers are rel-310 (`KmhVersion.BuildTag`, the assembly's informational version, the setup downloads and the Docker tag `1.4.0.1-rel310`).
+- A server with more than 512 mods also needs Colony Nexus Global rel-310 to publish its mod list. Servers with 512 mods or fewer need nothing new from Global.
+
 ## v1.4.0.1, build rel-309
 
 The server build that pairs with client build rel-309 (the Config Enforcement restart-loop fix in the mod). Protocol v4,

@@ -11,10 +11,10 @@ namespace KMHServerAddon.Features.Mods
     // older RWT or before a world publishes one, which means no order to enforce, never an empty order.
     internal static class RwtModOrder
     {
-        // A load order is a list of package ids, not a document: anything beyond this is not an order.
-        internal const int MaxEntries = 512;
+        // Global's ceiling: large modpacks run 800+ mods. 4,096 ids of up to 190 characters fit the byte cap.
+        internal const int MaxEntries = 4096;
         internal const int MaxIdLength = 190;
-        internal const int MaxDataStringBytes = 256 * 1024;
+        internal const int MaxDataStringBytes = 1024 * 1024;
 
         internal sealed class Parsed
         {
@@ -60,6 +60,7 @@ namespace KMHServerAddon.Features.Mods
         {
             error = null;
             List<string> ids = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             try
             {
                 XmlReaderSettings settings = new XmlReaderSettings
@@ -87,7 +88,7 @@ namespace KMHServerAddon.Features.Mods
                             advance = false;
                             if (id.Length == 0 || id.Length > MaxIdLength) continue;
                             // A repeated id is one position, not two: RimWorld loads it once.
-                            if (!ids.Contains(id, StringComparer.OrdinalIgnoreCase)) ids.Add(id);
+                            if (seen.Add(id)) ids.Add(id);
                             if (ids.Count > MaxEntries) { error = $"order lists more than {MaxEntries} mods"; return new List<string>(); }
                         }
                     }

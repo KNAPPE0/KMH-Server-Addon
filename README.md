@@ -74,7 +74,7 @@ SmartScreen may ask you to confirm; compare its SHA-256 with the release's `SHA2
 checks; what the official servers run) and 26.11.2.1 (in-process checks), with 26.10.20.1 supported but not tested for
 this build; for RimWorld 1.6, 26.10.15.1 (tested). Players need the same release as the server.
 
-**Protocol v4:** Colony Nexus v1.4.0.1 (exact build rel-309) admits only rel-309 clients and newer. Client and server
+**Protocol v4:** Colony Nexus v1.4.0.1 (exact build rel-310) admits only rel-310 clients and newer. Client and server
 builds are released as a pair with one build number. Update the server add-on and tell your players to update the
 Colony Nexus mod; saves and `KMH-Data` stay compatible both ways.
 

@@ -16,9 +16,9 @@
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Version>1.4.0.1</Version>
-    <InformationalVersion>1.4.0.1+rel-309</InformationalVersion>
+    <InformationalVersion>1.4.0.1+rel-310</InformationalVersion>
     <!-- The GitHub release that holds this build's assets: v<Version>, or v<Version>-rel<n> for a later build of one version. -->
-    <ReleaseTag>v1.4.0.1-rel309</ReleaseTag>
+    <ReleaseTag>v1.4.0.1-rel310</ReleaseTag>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <AssemblyVersion>1.4.0.1</AssemblyVersion>
     <FileVersion>1.4.0.1</FileVersion>

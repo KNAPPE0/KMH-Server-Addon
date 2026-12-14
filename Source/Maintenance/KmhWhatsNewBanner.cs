@@ -9,7 +9,7 @@ namespace KMHServerAddon.Maintenance
 
         private static readonly string[] Hotfix =
         {
-            "New in v1.4.0.1 (build rel-309; players need build rel-309 or newer of the Colony Nexus mod):",
+            "New in v1.4.0.1 (build rel-310; players need build rel-310 or newer of the Colony Nexus mod):",
             "  - Every player must be signed in with Steam, confirmed through Colony Nexus Global. A server that is not registered admits nobody: 'kmh global private' registers it unlisted (setup does this by default).",
             "  - The wire protocol is now v4: players on v1.4.0 or rel-307 (v3) are refused with a message to update Colony Nexus through the Steam Workshop and restart RimWorld. Saves and player data are not affected.",
             "  - Gifts, trades and market payments are kept in a journal until the games involved have saved them. 'setup rollback' stops while any is unsettled ('kmh inspect transfers').",

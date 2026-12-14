@@ -102,14 +102,14 @@ docker compose up -d
 At start the container sees that the image is newer than the server in `/data`. Setup then backs the server up and updates it; the world and your settings are kept.
 
 - To update only when you choose, set `KMH_AUTO_UPDATE=false`.
-- Colony Nexus v1.4.0.1 (build rel-309) speaks wire protocol v4 and admits rel-309 clients and newer: update the image AND tell your players to update the Colony Nexus mod (a v1.4.0 or rel-307 client is refused with a message to update through the Steam Workshop). Saves and `/data` stay compatible both ways.
+- Colony Nexus v1.4.0.1 (build rel-310) speaks wire protocol v4 and admits rel-310 clients and newer: update the image AND tell your players to update the Colony Nexus mod (an older client, such as rel-309, is refused with a message to update through the Steam Workshop). Saves and `/data` stay compatible both ways.
 - From this release on, players must sign in with Steam, and the server checks each join with Colony Nexus Global. A server that never registered admits nobody after the update: run `docker exec colony-nexus colony-nexus console kmh global private` once (privately, never listed), then `kmh global status` to check.
-- `1.4.0`, `1.4` and `latest` move to each newer release. A tag that ends in a build number, like `1.4.0.1-rel309`, names one build and never moves: use it to stay on exactly that build.
+- `1.4.0`, `1.4` and `latest` move to each newer release. A tag that ends in a build number, like `1.4.0.1-rel310`, names one build and never moves: use it to stay on exactly that build.
 
 | Tag | Follows |
 |---|---|
-| `1.4.0.1-rel309` | This exact build, never changes |
-| `1.4.0.1` | This version (build rel-309) |
+| `1.4.0.1-rel310` | This exact build, never changes |
+| `1.4.0.1` | This version (build rel-310) |
 | `1.4.0` | 1.4.0 and its fixes (now 1.4.0.1) |
 | `1.4` | 1.4.x releases |
 | `latest` | Every stable release |

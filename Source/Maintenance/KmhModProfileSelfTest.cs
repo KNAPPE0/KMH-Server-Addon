@@ -566,6 +566,29 @@ namespace KMHServerAddon.Maintenance
                 return (!p.Trusted && p.Order.Count == 0, p.Failure);
             });
 
+            // A real 836-mod pack was refused whole at 512, so it published no order at all.
+            Check("mod order: a large modpack's order is read whole, and the largest one fits the byte cap", () =>
+            {
+                System.Text.StringBuilder sb = new System.Text.StringBuilder("<ModsConfigData><version>1.6</version><activeMods>");
+                for (int i = 0; i < 836; i++) sb.Append("<li>someauthor.largepackmod").Append(i).Append("</li>");
+                sb.Append("</activeMods></ModsConfigData>");
+                RwtModOrder.Parsed p = RwtModOrder.Read(sb.ToString(), null);
+                int largest = "<ModsConfigData><activeMods></activeMods></ModsConfigData>".Length
+                            + RwtModOrder.MaxEntries * ("<li></li>".Length + RwtModOrder.MaxIdLength);
+                return (p.Trusted && p.Order.Count == 836 && p.Order[835] == "someauthor.largepackmod835"
+                        && largest <= RwtModOrder.MaxDataStringBytes,
+                        $"read {p.Order.Count} ({p.Failure}), largest {largest} of {RwtModOrder.MaxDataStringBytes} bytes");
+            });
+
+            Check("mod profile: a list Global refuses as content is held, not re-uploaded every heartbeat", () =>
+            {
+                bool held = KmhGlobalService.IsFinalProfileRefusal(400) && KmhGlobalService.IsFinalProfileRefusal(413);
+                bool retried = !KmhGlobalService.IsFinalProfileRefusal(401) && !KmhGlobalService.IsFinalProfileRefusal(409)
+                            && !KmhGlobalService.IsFinalProfileRefusal(429) && !KmhGlobalService.IsFinalProfileRefusal(503);
+                return (held && retried && KmhGlobalService.RefusedProfileRetry >= TimeSpan.FromMinutes(30),
+                        $"held={held}, transient retried={retried}, hold {KmhGlobalService.RefusedProfileRetry}");
+            });
+
             Check("mod order: the document is read with no external entity resolution", () =>
             {
                 string xxe = "<!DOCTYPE d [<!ENTITY e SYSTEM " + Quote("file:///etc/passwd")

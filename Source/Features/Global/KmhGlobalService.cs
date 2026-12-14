@@ -314,6 +314,12 @@ namespace KMHServerAddon.Features.Global
 
         // Sent only when the revision moves: republishing every beat would be the browser's largest traffic source.
         private static long _refusedProfileRevision = -1;
+        // A list Global refused as content is not re-uploaded every beat; an hour still picks up a Global that now takes it.
+        internal static readonly TimeSpan RefusedProfileRetry = TimeSpan.FromHours(1);
+        private static long _heldProfileRevision = -1;
+        private static DateTime _heldProfileUntilUtc;
+
+        internal static bool IsFinalProfileRefusal(int status) => status == 400 || status == 413;
 
         private static async Task<long> PushModProfileAsync(KmhGlobalClient client, long publishedRevision,
                                                             CancellationToken ct)
@@ -321,6 +327,7 @@ namespace KMHServerAddon.Features.Global
             Mods.ModProfileSnapshot snap = Mods.ModProfile.Current;
             // Unknown means RWT has not read its own mod config yet; publishing that would claim a policy.
             if (snap.Policy == Mods.ModPolicy.Unknown || snap.Revision == publishedRevision) return publishedRevision;
+            if (snap.Revision == _heldProfileRevision && DateTime.UtcNow < _heldProfileUntilUtc) return publishedRevision;
 
             ModProfileBody body = new ModProfileBody
             {
@@ -350,13 +357,18 @@ namespace KMHServerAddon.Features.Global
         {
             if (!r.Ok)
             {
-                // Retried every beat; said once per mod list so a refused list is not silent.
+                bool final = !r.Unreachable && IsFinalProfileRefusal(r.Status);
+                if (final) { _heldProfileRevision = snap.Revision; _heldProfileUntilUtc = DateTime.UtcNow + RefusedProfileRetry; }
+                // Said once per mod list so a refused list is not silent.
                 if (!r.Unreachable && snap.Revision != _refusedProfileRevision)
                 {
                     _refusedProfileRevision = snap.Revision;
                     string why = string.IsNullOrEmpty(r.ErrorCode) ? r.Status.ToString() : r.Status + ", " + r.ErrorCode;
+                    if (r.Args != null && r.Args.TryGetValue("field", out string field) && !string.IsNullOrEmpty(field)) why += ", field " + field;
                     ServerLog.Warn($"Global: Colony Nexus did not accept this server's mod list (HTTP {why}). "
-                                 + "Players see its mods as unknown or out of date until it does; it is retried with every heartbeat.");
+                                 + "Players see its mods as unknown or out of date until it does; "
+                                 + (final ? "the same list is offered again in an hour, or as soon as it changes."
+                                          : "it is retried with every heartbeat."));
                 }
                 else ServerLog.Verbose($"Global: mod profile push refused ({r.ErrorCode}).");
                 return publishedRevision;
