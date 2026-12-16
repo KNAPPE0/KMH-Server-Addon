@@ -272,10 +272,10 @@ Then run KMHServerAddon.exe (NOT the RWT server).
 There are two downloads per platform, and which one you took decides what is in
 the zip:
 
-  KMH-ColonyNexus-ServerAddon-v1.4.0.1-<platform>.zip
+  KMH-ColonyNexus-ServerAddon-v1.4.0.2-<platform>.zip
     One KMHServerAddon.exe with everything inside it. Needs .NET 10 on the host.
 
-  KMH-ColonyNexus-ServerAddon-v1.4.0.1-<platform>-selfcontained.zip
+  KMH-ColonyNexus-ServerAddon-v1.4.0.2-<platform>-selfcontained.zip
     Carries .NET 10 with it, so nothing to install - but it is a folder of files,
     and KMHServerAddon.exe is only a small launcher that will not start without
     them. Extract the whole thing and keep it together.
@@ -329,6 +329,27 @@ name it looked for, which one it picked, and why it skipped the others - so a
 After an RWT update Colony Nexus re-reads the server automatically; its .rwt-runtime/
 cache is keyed to the exact server file, so a stale cache can't survive an
 upgrade. Deleting .rwt-runtime/ is always safe - it is rebuilt on next start.
+
+Updating to 1.4.0.2
+-------------------
+From 1.4.0.1 (any build). Coming from 1.4.0, read "Updating to 1.4.0.1" below
+as well.
+
+  1. Players need the 1.4.0.2 Colony Nexus mod (build rel-317) first: a 1.4.0.2
+     server asks every older client, rel-310 included, to update through the
+     Steam Workshop and restart RimWorld. The 1.4.0.2 mod still plays on 1.4.0.1
+     servers, so players can update before you do. Wire protocol v4, config
+     schema 8 and the data format are unchanged; saves and KMH-Data stay
+     compatible both ways.
+  2. 'setup update --package <the 1.4.0.2 zip>' (or the download scripts, or
+     Update in the setup program) takes a full backup and keeps the replaced
+     program files for 'setup rollback'.
+
+Configs and stores stay as they are. Treasury.MaxItemDepositQtyPerTx now
+bounds item withdrawals too (see Economy.json below).
+
+Going back to 1.4.0.1: 'setup rollback' (Undo the last update in the setup
+program). Players on the 1.4.0.2 mod keep playing on it.
 
 Updating to 1.4.0.1
 -------------------
@@ -578,8 +599,8 @@ renames one World.json key (the quest activity window, now in minutes) and
 carries your value across.
 
 Four version numbers, deliberately separate - don't read one from another:
-  Public version        1.4.0.1      what the release is called
-  Build tag             rel-309      the exact binary, for a bug report
+  Public version        1.4.0.2      what the release is called
+  Build tag             rel-317      the exact binary, for a bug report
   Wire protocol         v4           which clients this server talks to
   RWT compatibility     its own list (above) - unrelated to all three
 
@@ -1012,7 +1033,10 @@ Config (KMH-Data/Config/)
                         Treasury.MaxItemDepositQtyPerTx (5,000) reject an absurd single
                         deposit (anti-mint). Keep them generous - the client removes the
                         goods before sending, so a legit deposit at or under the cap must
-                        never be rejected. 0 disables a cap.
+                        never be rejected. 0 disables a cap. The item cap also bounds one
+                        item withdrawal from a personal or guild vault: a larger request is
+                        refused whole with a message, and players' pickers (1.4.0.2 and
+                        newer) stop at it.
 
                         ANTI-CHEAT (the AntiCheat block). A client decides what its colony
                         holds, so a memory editor such as Cheat Engine can create goods.

@@ -172,7 +172,7 @@ namespace KMHServerAddon.Features.Leaderboards
                           && !PlayerStatsStore.CountsBetween(a1, nobody) && PlayerStatsStore.CountsBetween(a1, "")
                           && !PlayerStatsStore.CountsBetween(a2, idle) && !PlayerStatsStore.CountsBetween(idle, b);
                 using (Simulation.SimulatedAccounts.UseForTest(file)) pairs &= !PlayerStatsStore.CountsBetween(a2, b);
-                bool wired = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Marketplace.MarketplaceStore", "Buy", 7).Contains("CountsBetween")
+                bool wired = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Marketplace.MarketplaceStore", "Buy", 8).Contains("CountsBetween")
                           && Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Quests.QuestStore", "Approve").Contains("CountCompletion");
                 return (got == $"1:{a2} 2:{b}" && pairs && wired, $"board '{got}', pairs {pairs}, market wired {wired}");
             });

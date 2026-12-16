@@ -5,14 +5,14 @@ namespace KMHServerAddon
     {
         public const string Build        = "1.4.0";
         // What operators read; a patch release raises it while clients keep matching on Build.
-        public const string Display      = "1.4.0.1";
+        public const string Display      = "1.4.0.2";
         // Names the exact working build behind a public version, so a stale binary is identifiable from a log line.
-        public const string BuildTag     = "rel-310";
+        public const string BuildTag     = "rel-317";
         // The client release this server ships beside; an older client is asked to update. Pinned by contract §102.
-        public const string Client       = "1.4.0.1";
+        public const string Client       = "1.4.0.2";
         // A client of that release older than this build is refused. Paired with the client release: equals the rel number of BuildTag (release-all.ps1).
-        public const int    ClientBuild  = 310;
-        // What Global lists and a client is told: release and build tag, since rel-307 to rel-310 are all 1.4.0.1.
+        public const int    ClientBuild  = 317;
+        // What Global lists and a client is told: release and build tag, since rel-307 to rel-310 are all 1.4.0.1 and rel-317 starts 1.4.0.2.
         public const string Reported     = Display + "+" + BuildTag;
         public const int    ConfigSchema = 8;
         public static int   DataSchema   => Persistence.KmhDataMeta.CurrentFormat;

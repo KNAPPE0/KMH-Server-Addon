@@ -8,6 +8,7 @@ namespace KMHServerAddon.Features.Marketplace.Dto
     {
         // Monotonic under the store lock: two transports can deliver snapshots out of order, and the client drops the older one.
         [JsonProperty("revision")] public long Revision { get; set; } = 0;
+        [JsonProperty("exact_qty_supported")] public bool ExactQtySupported { get; set; }
         [JsonProperty("listings")]                  public List<MarketplaceListing> Listings { get; set; } = new List<MarketplaceListing>();
         [JsonProperty("house_silver_pool")]         public long HouseSilverPool         { get; set; } = 0;
         [JsonProperty("lifetime_trades_completed")] public long LifetimeTradesCompleted { get; set; } = 0;
@@ -23,6 +24,9 @@ namespace KMHServerAddon.Features.Marketplace.Dto
         [JsonProperty("item_def_name")]       public string ItemDefName     { get; set; } = "";
         [JsonProperty("remaining_qty")]       public int    RemainingQty    { get; set; } = 0;
         [JsonProperty("original_qty")]        public int    OriginalQty     { get; set; } = 0;
+        // Wire hint only. A listing of identical indivisible lots can be bought only in whole lots.
+        [JsonProperty("qty_step", DefaultValueHandling = DefaultValueHandling.Ignore)]
+        [System.ComponentModel.DefaultValue(1)] public int QtyStep { get; set; } = 1;
         [JsonProperty("unit_price_silver")]   public int    UnitPriceSilver { get; set; } = 0;   // rounded display / old-client fallback
         // Canonical price in milli-silver (1000 = 1 silver); 0 on an old listing means derive it from UnitPriceSilver.
         [JsonProperty("unit_price_milli")]    public int    UnitPriceMilli  { get; set; } = 0;
@@ -43,6 +47,10 @@ namespace KMHServerAddon.Features.Marketplace.Dto
         [JsonProperty("state_note")]          public string StateNote        { get; set; } = "";
         // Wire copies only: ingredients and freshness of the escrowed stacks, derived on the server.
         [JsonProperty("item_facts", NullValueHandling = NullValueHandling.Ignore)] public Items.KmhItemFacts ItemFacts { get; set; }
+        [JsonProperty("condition_hp", DefaultValueHandling = DefaultValueHandling.Ignore)]
+        [System.ComponentModel.DefaultValue(-1)] public int ConditionHp { get; set; } = -1;
+        [JsonProperty("condition_max_hp", DefaultValueHandling = DefaultValueHandling.Ignore)]
+        [System.ComponentModel.DefaultValue(-1)] public int ConditionMaxHp { get; set; } = -1;
 
         // Bumped under the store lock on every reserve or release, so a cancel can tell its recorded listing is unchanged.
         [JsonIgnore] internal long Changes;

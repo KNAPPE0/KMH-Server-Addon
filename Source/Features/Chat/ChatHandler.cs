@@ -52,6 +52,7 @@ namespace KMHServerAddon.Features.Chat
                     KmhRouter.Notify(client, "negative", reason ?? "Message couldn't be sent.");
                 return;
             }
+            msg.SenderDeveloper = Features.Global.KmhDevelopers.Is(client);
             Diagnostics.ServerLog.Info(LogLine(msg.Channel, from, msg.Body));
             Broadcast(msg);
             Features.Discord.KmhChatDiscordBridge.RelayOutbound(msg);

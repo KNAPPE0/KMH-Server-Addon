@@ -15,13 +15,13 @@
     <Nullable>disable</Nullable>
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Version>1.4.0.1</Version>
-    <InformationalVersion>1.4.0.1+rel-310</InformationalVersion>
+    <Version>1.4.0.2</Version>
+    <InformationalVersion>1.4.0.2+rel-317</InformationalVersion>
     <!-- The GitHub release that holds this build's assets: v<Version>, or v<Version>-rel<n> for a later build of one version. -->
-    <ReleaseTag>v1.4.0.1-rel310</ReleaseTag>
+    <ReleaseTag>v1.4.0.2-rel317</ReleaseTag>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
-    <AssemblyVersion>1.4.0.1</AssemblyVersion>
-    <FileVersion>1.4.0.1</FileVersion>
+    <AssemblyVersion>1.4.0.2</AssemblyVersion>
+    <FileVersion>1.4.0.2</FileVersion>
     <IntermediateOutputPath>obj\$(RwtFlavor)\$(Configuration)\</IntermediateOutputPath>
     <!-- Shipped binaries name no folder on the machine that built them. -->
     <PathMap>$(MSBuildProjectDirectory)=/_/</PathMap>

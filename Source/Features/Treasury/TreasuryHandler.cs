@@ -355,8 +355,10 @@ namespace KMHServerAddon.Features.Treasury
                 // Checked before the client takes the goods out: at commit a new kind past the cap has nowhere to go.
                 if (!isPayload && TreasuryStore.NewItemKeyOverCap(username, itemDef))
                 { reason = $"Your vault already holds {TreasuryStore.MaxItemKeysPerVault} kinds of item - withdraw some first."; return false; }
-                // Room for every stack asked for: the client takes the goods out as soon as this approves.
-                if (isPayload && (reason = TreasuryStore.SavedRoomRefusal(username, TreasuryStore.SavedCharsHeadroom, Math.Max(1, qty))) != null) return false;
+                // Before capture only the unit count is known. No admissible deposit can have
+                // more payloads than either its units or the per-deposit payload limit.
+                if (isPayload && (reason = TreasuryStore.SavedRoomRefusal(username, TreasuryStore.SavedCharsHeadroom,
+                        Math.Min(qty, MaxPayloadsPerDeposit))) != null) return false;
                 // Not needs_payload: the full-state path would take it as an item just the same.
                 if (Items.KmhItemSafety.IsSilverDef(itemDef)) { reason = Items.KmhItemSafety.SilverAsItemRefusal; return false; }
                 if (!isPayload && !Items.KmhItemSafety.IsCompactDepositSafe(Util.ItemKey.DefOf(itemDef), out reason)) { needsPayload = true; return false; }
@@ -1032,21 +1034,25 @@ namespace KMHServerAddon.Features.Treasury
                 new KMH.Sdk.Server.Hooks.KmhTreasuryWithdrawContext(username, isItem: true, vetoDef, req.Qty, silverAmount: 0));
             if (wv.Denied) { KmhRouter.Notify(client, "negative", wv.Reason); return; }
 
+            string overLimit = ItemWithdrawRefusal(req.Qty);
+            if (overLimit != null) { KmhRouter.Notify(client, "negative", overLimit); SendSnapshotTo(client); return; }
+
             var op = new Security.KmhOpClaim("treasury.withdraw_item", username, env);
             if (!op.Begin()) { SendSnapshotTo(client); return; }
 
-            // A fungible stack grants one representative blob whatever its count, so the cap can match the deposit cap.
+            // A single displayed row can deliver many physical stacks. Check the plan before the debit.
             if (!string.IsNullOrEmpty(req.Fingerprint))
             {
-                int qty = CappedItemQty(req.Qty);
+                int qty = req.Qty;
                 if (qty <= 0) { op.Release(); SendSnapshotTo(client); return; }
                 // The instances are only known once taken, so the id comes first and the vault keeps a pending take
                 // until the row naming them is written - the same order a full-state listing uses.
                 Transactions.KmhTransaction ptx = Transactions.KmhTransactionRepository.PrepareTake(
                     username, Transactions.KmhTxType.Withdrawal, "withdraw full-state item(s)", 0);
+                bool tooLarge = false, rowShort = false;
                 System.Collections.Generic.List<Items.KmhThingPayload> granted = ptx == null ? null
-                    : TreasuryStore.WithdrawPayloadsForTxn(username, req.Fingerprint, qty, ptx.TakeMarker, note: "",
-                                                          refundMarker: ptx.RefundMarker);
+                    : TreasuryStore.WithdrawPayloadsForDelivery(username, req.Fingerprint, qty, ptx.TakeMarker,
+                                                               ptx.RefundMarker, env.GetInt("stack_limit_hint"), out tooLarge, out rowShort);
                 if (granted != null && granted.Count > 0)
                 {
                     int taken = 0; foreach (var g in granted) taken += g.StackCount;
@@ -1075,14 +1081,16 @@ namespace KMHServerAddon.Features.Treasury
                 {
                     op.Release();
                     // Almost always a row the player drained a moment ago, so say that rather than implying a mismatch.
-                    KmhRouter.Notify(client, "negative", "Nothing left to withdraw from that row - your vault view has been refreshed.");
+                    KmhRouter.Notify(client, "negative", tooLarge ? TreasuryStore.DeliveryTooLarge
+                        : rowShort ? RowShort
+                        : "Nothing left to withdraw from that row - your vault view has been refreshed.");
                     SendSnapshotTo(client);
                 }
                 return;
             }
 
             string itemDefName = req.ItemDefName ?? "";
-            int    legacyQty   = CappedItemQty(req.Qty);
+            int    legacyQty   = req.Qty;
             if (string.IsNullOrEmpty(itemDefName) || legacyQty <= 0) { op.Release(); return; }
             var legs = new System.Collections.Generic.Dictionary<string, int> { { itemDefName, legacyQty } };
             Transactions.KmhTransaction itx = Transactions.KmhTransactionRepository.OpenWithdrawal(
@@ -1112,11 +1120,23 @@ namespace KMHServerAddon.Features.Treasury
             }
         }
 
-        // Capped like a deposit, so one request never owes an unbounded delivery.
-        internal static int CappedItemQty(int qty)
+        // Bounded like a deposit (Treasury.MaxItemDepositQtyPerTx; 0 = no limit), so one request never owes an unbounded
+        // delivery. Over the limit nothing is taken: a player who chose an amount gets exactly that or a refusal, never less.
+        internal static int ItemWithdrawLimit()
         {
             int cap = Features.Economy.EconomyConfig.Current.Treasury.MaxItemDepositQtyPerTx;
-            return cap > 0 ? System.Math.Min(qty, cap) : qty;
+            return cap > 0 ? cap : 0;
+        }
+
+        internal const string OverWithdrawLimit =
+            "That withdrawal is over the server's per-withdrawal limit ({0}). Nothing was taken - choose a smaller quantity.";
+        internal const string RowShort =
+            "That row no longer holds the amount you chose - nothing was taken. Your vault view has been refreshed.";
+
+        internal static string ItemWithdrawRefusal(int qty)
+        {
+            int cap = ItemWithdrawLimit();
+            return cap > 0 && qty > cap ? string.Format(OverWithdrawLimit, cap) : null;
         }
 
         // The one "send this client its vault" every board handler uses after it moves value.

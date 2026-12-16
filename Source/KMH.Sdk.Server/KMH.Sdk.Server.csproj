@@ -9,13 +9,13 @@
     <Nullable>disable</Nullable>
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Version>1.4.0.1</Version>
-    <InformationalVersion>1.4.0.1+rel-310</InformationalVersion>
+    <Version>1.4.0.2</Version>
+    <InformationalVersion>1.4.0.2+rel-317</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <!-- Shipped binaries name no folder on the machine that built them. -->
     <PathMap>$(MSBuildProjectDirectory)=/_/</PathMap>
-    <AssemblyVersion>1.4.0.1</AssemblyVersion>
-    <FileVersion>1.4.0.1</FileVersion>
+    <AssemblyVersion>1.4.0.2</AssemblyVersion>
+    <FileVersion>1.4.0.2</FileVersion>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
   </PropertyGroup>

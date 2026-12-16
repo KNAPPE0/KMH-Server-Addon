@@ -26,7 +26,7 @@ namespace KMHServerAddon.Features.Mail
                 SendSnapshotToUsername(sender);
                 SendSnapshotToUsername(recipient);
                 Features.Notifications.KmhNotify.ToUser(sender, "neutral", "Mail attachment returned",
-                    $"{recipient} never opened your mail, so the {Describe(t.Silver, t.ItemUnits, t.GearCount)} you attached is back in your treasury.");
+                    $"{recipient} never opened your mail. Your treasury received {Describe(t)} back.");
             }
         }
 
@@ -56,7 +56,7 @@ namespace KMHServerAddon.Features.Mail
             // What was escrowed, read back from the message: the request's own counts are the client's word.
             MailStore.AttachTotals sent = MailStore.TotalsOf(id);
             bool hasAttach = sent.Any;
-            string desc = Describe(sent.Silver, sent.ItemUnits, sent.GearCount);
+            string desc = Describe(sent);
 
             KmhRouter.Notify(client, "positive", hasAttach ? $"Mail sent to {to} with {desc} attached." : $"Mail sent to {to}.");
             if (hasAttach) Treasury.TreasuryHandler.SendSnapshotTo(client);   // goods escrowed out of the sender's treasury
@@ -103,7 +103,7 @@ namespace KMHServerAddon.Features.Mail
             if (!MailStore.Claim(user, id, out MailStore.AttachTotals t, out string sender, out string reason))
             { KmhRouter.Notify(client, "negative", reason ?? "Nothing to accept."); return; }
 
-            string desc = Describe(t.Silver, t.ItemUnits, t.GearCount);
+            string desc = Describe(t);
             KmhRouter.Notify(client, "positive", $"Accepted {desc}.");
             Treasury.TreasuryHandler.SendSnapshotTo(client);
             SendSnapshotToUsername(user);
@@ -118,7 +118,7 @@ namespace KMHServerAddon.Features.Mail
             if (!MailStore.Decline(user, id, out MailStore.AttachTotals t, out string sender, out string reason))
             { KmhRouter.Notify(client, "negative", reason ?? "Nothing to return."); return; }
 
-            KmhRouter.Notify(client, "neutral", $"Returned {Describe(t.Silver, t.ItemUnits, t.GearCount)} to {sender}.");
+            KmhRouter.Notify(client, "neutral", $"Returned {Describe(t)} to {sender}.");
             SendSnapshotToUsername(user);
             NotifyRefunded(sender, user, t, "declined your mail");
         }
@@ -130,7 +130,7 @@ namespace KMHServerAddon.Features.Mail
             if (!MailStore.Recall(user, id, out MailStore.AttachTotals t, out string recipient, out string reason))
             { KmhRouter.Notify(client, "negative", reason ?? "Nothing to recall."); return; }
 
-            KmhRouter.Notify(client, "positive", $"Recalled {Describe(t.Silver, t.ItemUnits, t.GearCount)} from your mail to {recipient}.");
+            KmhRouter.Notify(client, "positive", $"Recalled {Describe(t)} from your mail to {recipient}.");
             Treasury.TreasuryHandler.SendSnapshotTo(client);
             SendSnapshotToUsername(user);
             SendSnapshotToUsername(recipient);   // their copy has to stop showing the attachment
@@ -156,15 +156,14 @@ namespace KMHServerAddon.Features.Mail
             PushUser(sender);
             SendSnapshotToUsername(sender);
             Features.Notifications.KmhNotify.ToUser(sender, "neutral", "Mail attachment returned",
-                $"{actor} {what}; {Describe(t.Silver, t.ItemUnits, t.GearCount)} is back in your treasury.");
+                $"{actor} {what}. Your treasury received {Describe(t)} back.");
         }
 
-        private static string Describe(long silver, int itemUnits, int gearCount)
+        internal static string Describe(MailStore.AttachTotals t)
         {
             List<string> parts = new List<string>();
-            if (silver    > 0) parts.Add($"{Util.SilverFmt.Format(silver)} silver");
-            if (itemUnits > 0) parts.Add($"{itemUnits} item(s)");
-            if (gearCount > 0) parts.Add($"{gearCount} gear");
+            if (t.Silver > 0) parts.Add($"{Util.SilverFmt.Format(t.Silver)} silver");
+            if (t.TotalUnits > 0) parts.Add(t.TotalUnits == 1 ? "1 item" : $"{t.TotalUnits} items");
             return parts.Count > 0 ? string.Join(" + ", parts) : "the attachment";
         }
 

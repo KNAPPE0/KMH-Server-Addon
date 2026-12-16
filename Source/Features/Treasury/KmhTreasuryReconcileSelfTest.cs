@@ -336,12 +336,217 @@ namespace KMHServerAddon.Features.Treasury
             }
         }
 
+        private static void SavedStackRows(List<(string, bool, string)> r)
+        {
+            // A full stack has map fields. The last piece split off the source stack has none.
+            Items.KmhThingPayload Food(string def, int count, int hp, long rot, string extra = "")
+            {
+                string id = def + count;
+                var p = new Items.KmhThingPayload
+                {
+                    DefName = def, DisplayLabel = def, StackCount = count, Mergeable = true, Splittable = true,
+                    Fidelity = Items.KmhThingPayload.FidelityFull, HitPoints = hp, MaxHitPoints = 60, RotProgressTicks = rot,
+                    ScribeXml = $"<kmhthing><t Class=\"ThingWithComps\"><def>{def}</def><id>{id}</id>"
+                        + (count == 50 ? "" : "\n  <map>0</map>\n  <pos>(2, 0, 1)</pos>\n  <spawnedTick>87</spawnedTick>\n")
+                        + $"<health>{hp}</health><stackCount>{count}</stackCount><questTags IsNull=\"True\" />"
+                        + $"<despawnedTick>-1</despawnedTick><rotProg>{rot}</rotProg>{extra}</t></kmhthing>"
+                };
+                p.Fingerprint = Items.KmhItemSafety.GetStateFingerprint(p);
+                return p;
+            }
+
+            string who = "kmh-selftest-food-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            try
+            {
+                var unknownWear = TreasuryStore.GroupForDisplay(new List<Items.KmhThingPayload>
+                    { Food("RawRice", 2250, 53, 60000), Food("RawRice", 50, 20, 45000), Food("RawRice", 50, -1, 30000) });
+                // Known 2250@53 and 50@20 average to 52; counting the unknown stack as -1 would show 51.
+                r.Add(("Food: a stack of unknown condition does not lower the condition an older client is shown",
+                    unknownWear.Count == 1 && unknownWear[0].StackCount == 2350 && unknownWear[0].HitPoints == 52,
+                    $"rows={unknownWear.Count} hp={unknownWear.FirstOrDefault()?.HitPoints}"));
+                var rice = Food("RawRice", 2250, 53, 60000);
+                var piece = Food("RawRice", 50, 8, 30000);
+                var flour = Food("Flour", 1650, 52, 42000);
+                var flourPiece = Food("Flour", 50, 52, 36000);
+                var old = new List<Items.KmhThingPayload> { rice, piece, flour, flourPiece };
+                var xml = old.Select(p => p.ScribeXml).ToArray();
+                TreasuryStore.SeedSavedForTest(who, old, pending: false);
+                TreasuryStore.CompactFungiblePayloads();
+                var snap = TreasuryStore.GetSnapshotFor(who);
+                var row = snap.ItemPayloads.FirstOrDefault(p => p.DefName == "RawRice");
+                r.Add(("Food: existing 2250+50 rice and 1650+50 flour display two rows with original wear and freshness",
+                    snap.ItemPayloads.Count == 2 && row?.StackCount == 2300 && row.Fingerprint == rice.Fingerprint
+                    && row.Facts?.HpMin == 8 && row.Facts.HpMax == 53 && row.Facts.RotMin == 30000 && row.Facts.RotMax == 60000
+                    && snap.ItemPayloads.Any(p => p.DefName == "Flour" && p.StackCount == 1700
+                        && p.Facts?.RotMin == 36000 && p.Facts.RotMax == 42000)
+                    && TreasuryStore.StoredPayloadsForTest(who).Select(p => p.ScribeXml).SequenceEqual(xml),
+                    $"rows={snap.ItemPayloads.Count} rice={row?.StackCount}"));
+                var granted = TreasuryStore.WithdrawPayloads(who, row?.Fingerprint, 2251);
+                var left = TreasuryStore.StoredPayloadsForTest(who);
+                r.Add(("Food: take across rice stacks preserves each batch and leaves flour alone",
+                    granted?.Count == 2 && granted[0].StackCount == 2250 && granted[0].HitPoints == 53
+                    && granted[1].StackCount == 1 && granted[1].HitPoints == 8 && granted[1].RotProgressTicks == 30000
+                    && granted[1].ScribeXml == xml[1] && left.Count == 3 && left[0].StackCount == 49
+                    && left[0].Fingerprint == piece.Fingerprint && left[0].HitPoints == 8 && left[0].ScribeXml == xml[1]
+                    && left.Where(p => p.DefName == "Flour").Sum(p => p.StackCount) == 1700, $"remaining={left.Count}"));
+                int added = TreasuryStore.DepositPayloads(who, new() { Food("RawRice", 2250, 53, 60000), Food("RawRice", 50, 8, 30000) });
+                var log = TreasuryStore.GetSnapshotFor(who).RecentTransactions;
+                r.Add(("Food: a batch logs incoming units once even if the saved stack grows during insertion",
+                    added == 2300 && log.Count == 2 && log[0].Amount == 2251 && log[1].Amount == 2300
+                    && log[1].ItemDefName.StartsWith("2300x "), $"added={added} log={log.Count}"));
+            }
+            finally { TreasuryStore.PurgeOwnerForTest(who); }
+
+            string txn = Guid.NewGuid().ToString("N");
+            who = "kmh-selftest-fold-" + txn.Substring(0, 8);
+            try
+            {
+                var lots = new List<Items.KmhThingPayload> { Food("RawRice", 2250, 53, 60000), Food("RawRice", 50, 8, 30000) };
+                bool done = TreasuryStore.BeginPendingDeposit(who, new Dto.PendingDeposit
+                    { TxnId = txn, Kind = Dto.PendingDeposit.KindPayload, ItemDefName = "RawRice", Qty = 2300, Payloads = lots })
+                    && TreasuryStore.ConfirmDeposits(who, new[] { txn }) == 1;
+                // A later deposit is unrelated to the reversal, even when folded into the same stack.
+                int extra = TreasuryStore.DepositPayloads(who, new() { Food("RawRice", 75, 53, 60000) });
+                (int current, _) = TreasuryStore.ReverseRolledBackCommits(who, new[] { txn }, null, 0);
+                (int undone, _) = TreasuryStore.ReverseRolledBackCommits(who, Array.Empty<string>(), null, 0);
+                var remaining = TreasuryStore.StoredPayloadsForTest(who).Sum(p => p.StackCount);
+                r.Add(("Food: rollback of 2250+50 cannot debit the final 50 twice from a later deposit",
+                    done && extra == 75 && lots[0].StackCount == 2250 && lots[1].StackCount == 50
+                    && current == 0 && undone == 1 && remaining == 75, $"current={current} undone={undone} remaining={remaining}"));
+            }
+            finally { TreasuryStore.PurgeOwnerForTest(who); Recovery.RecoveryStore.ClearUser(who); }
+
+            var distinct = new[] { "<mod><id>A</id></mod>", "<mod><id>B</id></mod>",
+                "<mod><health>8</health></mod>", "<mod><health>53</health></mod>",
+                "<ingredients><li>Meat_Human</li></ingredients>", "<ingredients><li>RawCorn</li></ingredients>" }
+                .Select(x => Food("Flour", 50, 52, 36000, x)).ToList();
+            r.Add(("Food: ingredients and nested IDs or health prevent both display grouping and physical merging",
+                TreasuryStore.GroupForDisplay(distinct).Count == distinct.Count
+                && !Items.KmhItemSafety.CanMergeFungible(distinct[0], distinct[1])
+                && !Items.KmhItemSafety.CanMergeFungible(distinct[2], distinct[3]), ""));
+            var saved = Food("RawRice", 50, 53, 60000);
+            var other = Food("RawRice", 75, 53, 60000);
+            other.MaxHitPoints = 80;
+            bool blocked = !Items.KmhItemSafety.CanMergeFungible(saved, other);
+            other.MaxHitPoints = 60;
+            other.StackCount = int.MaxValue;
+            r.Add(("Food: preserve incompatible durability scales and refuse an overflowing physical fold",
+                blocked && !Items.KmhItemSafety.CanMergeFungible(saved, other), ""));
+        }
+
+        private static void WoodStacks(List<(string, bool, string)> r)
+        {
+            Items.KmhThingPayload Wood(int id, int count = 75, int hp = 150, string extra = "") => new()
+            {
+                DefName = "WoodLog", DisplayLabel = "Wood", StackCount = count, Splittable = count > 1,
+                HitPoints = hp, MaxHitPoints = 150, Fidelity = Items.KmhThingPayload.FidelityFull,
+                ScribeXml = $"<kmhthing><t Class=\"ThingWithComps\"><def>WoodLog</def><id>WoodLog{id}</id>"
+                    + (count == 1 ? "" : $"<map>0</map><pos>({id}, 0, 9)</pos><spawnedTick>{id}</spawnedTick>")
+                    + $"<health>{hp}</health><stackCount>{count}</stackCount>{extra}"
+                    + "<verbTracker><verbs IsNull=\"True\" /></verbTracker></t></kmhthing>"
+            };
+            string who = "kmh-selftest-wood-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            foreach (string def in new[] { "Beer", "ElephantTusk", "ThrumboHorn", "MastodonTusk", "AlphaThrumboHorn" })
+            {
+                int cap = def == "Beer" ? 25 : 10;
+                var lots = new List<Items.KmhThingPayload> { Wood(1, cap), Wood(2, 1), Wood(3, cap, extra: "<styleDef>Carved</styleDef>") };
+                foreach (var p in lots) { p.DefName = def; p.ScribeXml = p.ScribeXml.Replace("WoodLog", def); }
+                var grouped = TreasuryStore.GroupForDisplay(lots);
+                r.Add(($"Saved stacks: {def} includes a singleton and keeps styles separate",
+                    grouped.Count == 2 && grouped[0].StackCount == cap + 1, $"rows={grouped.Count}"));
+            }
+            r.Add(("Board: a saved listing drops the stale first-stack quantity, keeping its condition",
+                Items.KmhItemSafety.ListingNote(new() { Wood(1), Wood(2) }, "75x Wood") == ""
+                && Items.KmhItemSafety.ListingNote(new() { Wood(3, 25, 120) }, "75x Wood") == "120/150hp", ""));
+            try
+            {
+                var stacks = Enumerable.Range(1, 5).Select(i => Wood(i)).ToList();
+                string txn = Guid.NewGuid().ToString("N");
+                bool once = TreasuryStore.BeginPendingDeposit(who, new Dto.PendingDeposit
+                    { TxnId = txn, Kind = Dto.PendingDeposit.KindPayload, Payloads = stacks })
+                    && TreasuryStore.ConfirmDeposits(who, new[] { txn }) == 1
+                    && TreasuryStore.ConfirmDeposits(who, new[] { txn }) == 0;
+                var stored = TreasuryStore.StoredPayloadsForTest(who);
+                var snap = TreasuryStore.GetSnapshotFor(who);
+                var row = snap.ItemPayloads.FirstOrDefault();
+                r.Add(("Wood: five saved stacks share one 375-unit row and deposit entry, even after a retry",
+                    once && stored.Count == 5 && stored.Select(p => p.Fingerprint).Distinct().Count() == 5
+                    && stored.All(p => p.StackCount == 75)
+                    && stored.Select(p => p.ScribeXml).SequenceEqual(Enumerable.Range(1, 5).Select(i => Wood(i).ScribeXml))
+                    && snap.ItemPayloads.Count == 1 && row.StackCount == 375 && string.IsNullOrEmpty(row.ScribeXml)
+                    && snap.RecentTransactions.Count == 1 && snap.RecentTransactions[0].Amount == 375
+                    && snap.RecentTransactions[0].ItemDefName == "375x Wood",
+                    $"stored={stored.Count} rows={snap.ItemPayloads.Count} activity={snap.RecentTransactions.Count}"));
+
+                var take = TreasuryStore.WithdrawPayloads(who, row?.Fingerprint, 76);
+                snap = TreasuryStore.GetSnapshotFor(who);
+                var last = snap.RecentTransactions.LastOrDefault();
+                r.Add(("Wood: withdrawing 76 takes 75 and 1, logs 76 and leaves 299",
+                    take?.Count == 2 && take[0].StackCount == 75 && take[1].StackCount == 1
+                    && snap.ItemPayloads.Count == 1 && snap.ItemPayloads[0].StackCount == 299
+                    && last?.Amount == 76 && last.ItemDefName == "76x Wood", last?.ItemDefName));
+
+                int added = TreasuryStore.DepositPayloads(who, new() { Wood(6), Wood(7, 1) });
+                snap = TreasuryStore.GetSnapshotFor(who);
+                r.Add(("Wood: a separate direct deposit includes a singleton and logs only its own units",
+                    added == 76 && snap.ItemPayloads.Count == 1 && snap.ItemPayloads[0].StackCount == 375
+                    && snap.RecentTransactions.Count == 3 && snap.RecentTransactions[2].ItemDefName == "76x Wood",
+                    $"added={added} activity={snap.RecentTransactions.Count}"));
+
+                var rows = TreasuryStore.GroupForDisplay(new() { Wood(1), Wood(2), Wood(3, hp: 120),
+                    Wood(4, extra: "<questTags><li>quest</li></questTags>"),
+                    Wood(5, extra: "<mod><id>A</id></mod>"), Wood(6, extra: "<mod><id>B</id></mod>") });
+                r.Add(("Wood: wear, quest tags and nested mod IDs stay separate",
+                    rows.Count == 5 && rows[0].StackCount == 150, $"rows={rows.Count}"));
+
+                TreasuryStore.DepositPayloads(who, new() { Wood(8, hp: 120), Wood(9, hp: 100) });
+                var clean = TreasuryStore.WithdrawPayloads(who, snap.ItemPayloads.FirstOrDefault()?.Fingerprint, 400);
+                var remaining = TreasuryStore.GetSnapshotFor(who);
+                r.Add(("Wood: an oversized take stops before damaged stacks and preserves their separate entries",
+                    clean?.Sum(p => p.StackCount) == 375 && clean.All(p => p.HitPoints == 150 && p.StackCount <= 75)
+                    && remaining.ItemPayloads.Count == 2 && remaining.RecentTransactions.Count == 6
+                    && remaining.RecentTransactions.Last().ItemDefName == "375x Wood",
+                    $"remaining rows={remaining.ItemPayloads.Count}"));
+                TreasuryStore.TryWithdrawMatchingPayloads(who, "WoodLog", "", 0, false, true, 100, "");
+                last = TreasuryStore.GetSnapshotFor(who).RecentTransactions.LastOrDefault();
+                r.Add(("Wood: a filtered take across conditions reports the full count without claiming one condition",
+                    last?.Amount == 100 && last.ItemDefName == "100x WoodLog (mixed)", last?.ItemDefName));
+            }
+            finally { TreasuryStore.PurgeOwnerForTest(who); }
+        }
+
+        private static void WholeLotChoices(List<(string, bool, string)> r)
+        {
+            Items.KmhThingPayload Lot(int id, int count = 5, bool split = false, int ticks = 12) => new()
+            {
+                DefName = "Wastepack", StackCount = count, Splittable = split, Fidelity = Items.KmhThingPayload.FidelityFull,
+                ScribeXml = $"<kmhthing><t><def>Wastepack</def><id>Wastepack{id}</id><stackCount>{count}</stackCount><dissolveTicks>{ticks}</dissolveTicks></t></kmhthing>"
+            };
+            var rows = TreasuryStore.GroupForDisplay(new() { Lot(1), Lot(2) });
+            var facts = rows.FirstOrDefault()?.Facts;
+            string wire = Newtonsoft.Json.JsonConvert.SerializeObject(facts);
+            var old = Newtonsoft.Json.JsonConvert.DeserializeObject<Items.KmhItemFacts>("{}");
+            r.Add(("Whole lots: a row of two indivisible fives offers 5 or 10, without inventing health or freshness",
+                rows.Count == 1 && rows[0].StackCount == 10 && facts?.QtyStep == 5 && facts.RotMin == -1
+                && facts.RotMax == -1 && facts.HpMin == -1 && facts.HpMax == -1
+                && (int?)Newtonsoft.Json.Linq.JObject.Parse(wire)["qty_step"] == 5 && old.QtyStep == 1
+                && !Newtonsoft.Json.JsonConvert.SerializeObject(old).Contains("qty_step"), wire));
+            int Step(params Items.KmhThingPayload[] stacks) => Items.KmhItemFacts.QuantityStep(stacks);
+            r.Add(("Whole lots: mixed sizes, different states, single units and splittable goods impose no common step",
+                Step(Lot(1), Lot(2, 3)) == 1 && TreasuryStore.GroupForDisplay(new() { Lot(1), Lot(2, ticks: 99) }).Count == 2 && Step(Lot(1, 1)) == 1
+                && Step(Lot(1), Lot(2, split: true), Lot(3)) == 1
+                && Items.KmhItemFacts.Of(new[] { Lot(1, split: true) }) == null, ""));
+        }
+
         public static List<(string, bool, string)> Run()
         {
             var r = new List<(string, bool, string)>();
             PendingBacklog(r);
             LedgerScopedRollback(r);
             UncertainReversal(r);
+            WoodStacks(r);
+            SavedStackRows(r);
+            WholeLotChoices(r);
             SaveGenerationOnDisk(r);
             long now    = DateTime.UtcNow.Ticks;
             long cutoff = now - TimeSpan.FromSeconds(120).Ticks;

@@ -291,6 +291,57 @@ namespace KMHServerAddon.Features.Guilds
                 finally { Drop(g, o); }
             });
 
+            Check("Guild vault: reject a merged stack exceeding the colony's delivery limit before reserving the withdrawal", () =>
+            {
+                (string o, string g, string id) = Seed(0);
+                try
+                {
+                    if (!TreasuryStore.ReturnGuildGoodsOnce(g, id, "gv-seed:" + g, null, new[] { Medicine(2001) }, "selftest seed")) return (false, "seed payload");
+                    string fp = TreasuryStore.GuildGoodsFor(g).Payloads[0].Fingerprint;
+                    bool reserved = false;
+                    GuildStore.AfterItemWithdrawCheckForTest = _ => reserved = true;
+                    var res = GuildStore.WithdrawItemFromGuild(o, null, fp, 2001, default, out string why,
+                        out OutboundDelivery d, stackLimitHint: 2);
+                    int left = TreasuryStore.GuildGoodsFor(g).Payloads[0].StackCount;
+                    return (res == GuildStore.ItemWithdrawOutcome.Refused && why == TreasuryStore.DeliveryTooLarge
+                        && !reserved && d == null && Owed(o) == 0 && left == 2001, $"outcome={res} ({why}) left={left}");
+                }
+                finally { Drop(g, o); }
+            });
+
+            Check("Guild vault: over the per-withdrawal limit or past what the row holds is refused whole, never a smaller delivery", () =>
+            {
+                (string o, string g, string id) = Seed(0);
+                var hadCfg = Features.Economy.EconomyConfig.Current;
+                try
+                {
+                    if (!TreasuryStore.ReturnGuildGoodsOnce(g, id, "gv-seed:" + g, null, new[] { Medicine(300) }, "selftest seed")) return (false, "seed payload");
+                    string fp = TreasuryStore.GuildGoodsFor(g).Payloads[0].Fingerprint;
+                    var cfg = new Features.Economy.EconomyConfig();
+                    cfg.Treasury.MaxItemDepositQtyPerTx = 100;
+                    Features.Economy.EconomyConfig.ApplyForTest(cfg);
+                    bool reserved = false;
+                    GuildStore.AfterItemWithdrawCheckForTest = _ => reserved = true;
+                    var over = GuildStore.WithdrawItemFromGuild(o, null, fp, 101, default, out string whyOver, out OutboundDelivery d1);
+                    cfg.Treasury.MaxItemDepositQtyPerTx = 0;
+                    var past = GuildStore.WithdrawItemFromGuild(o, null, fp, 301, default, out string whyPast, out OutboundDelivery d2);
+                    int left = TreasuryStore.GuildGoodsFor(g).Payloads[0].StackCount;
+                    bool refused = over == GuildStore.ItemWithdrawOutcome.Refused && whyOver.Contains("(100)")
+                        && past == GuildStore.ItemWithdrawOutcome.Refused && whyPast == GuildStore.GuildRowShort
+                        && !reserved && d1 == null && d2 == null && Owed(o) == 0 && left == 300;
+                    GuildStore.AfterItemWithdrawCheckForTest = null;
+                    var all = GuildStore.WithdrawItemFromGuild(o, null, fp, 300, default, out string whyAll, out OutboundDelivery d3);
+                    bool exact = all == GuildStore.ItemWithdrawOutcome.Delivered && KmhPayloadEscrow.TotalUnits(d3.Payloads) == 300;
+                    return (refused && exact, $"over={over} ({whyOver}) past={past} ({whyPast}) left={left} reserved={reserved} all={all} ({whyAll})");
+                }
+                finally
+                {
+                    Features.Economy.EconomyConfig.ApplyForTest(hadCfg);
+                    GuildStore.AfterItemWithdrawCheckForTest = null;
+                    Drop(g, o);
+                }
+            });
+
             Check("Guild vault: a full-state take whose row no longer matches the vault takes nothing", () =>
             {
                 (string o, string g, string id) = Seed(0);

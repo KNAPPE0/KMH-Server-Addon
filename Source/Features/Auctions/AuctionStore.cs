@@ -356,7 +356,7 @@ namespace KMHServerAddon.Features.Auctions
                         CurrentBid = 0, HighBidder = "", BidCount = 0, ListedUtcTicks = now,
                         EndsUtcTicks = now + TimeSpan.FromHours(hours).Ticks,
                         Visibility = Guilds.GuildVisibility.Normalize(visibility),
-                        EscrowPayloads = escrow, StateFingerprint = fingerprint, StateNote = Items.KmhItemSafety.DescribeStateForLedger(meta),
+                            EscrowPayloads = escrow, StateFingerprint = fingerprint, StateNote = Items.KmhItemSafety.ListingNote(escrow),
                     };
                     saved = SaveToDisk();
                     if (!saved) _byId.Remove(id);
@@ -932,6 +932,7 @@ namespace KMHServerAddon.Features.Auctions
         {
             AuctionDto c = a.ShallowClone();
             c.ItemFacts = Items.KmhItemFacts.Of(a.EscrowPayloads);
+            c.StateNote = Items.KmhItemSafety.ListingNote(a.EscrowPayloads, a.StateNote);
             c.EscrowPayloads = null;
             c.PostTxId = null;
             return c;

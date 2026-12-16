@@ -278,9 +278,9 @@ namespace KMHServerAddon.Maintenance
             g.Settings.MarketplaceSaleTaxPercent = 25;
 
             var copy = Features.Guilds.GuildStore.CopyForTest(g);
-            // Silver and the treasury flag are read live from the treasury, never carried over from the guild record.
+            // Silver, the treasury flag and the withdrawal limit are read live, never carried over from the guild record.
             var r = KmhCopyCoverage.Check("Guilds", g, copy,
-                "GuildSilver", "PendingDonationsSilver", "GuildTreasuryEnabled");
+                "GuildSilver", "PendingDonationsSilver", "GuildTreasuryEnabled", "MaxItemWithdrawQty");
             r.Add(("Guilds: a copied guild keeps its hall",
                    copy.Hall != null && copy.Hall.HasHall && copy.Hall.Tile == 4242 && copy.Hall.RadiusTiles == 10,
                    "no hall on the wire reads as 'no hall -> unrestricted' on the client"));

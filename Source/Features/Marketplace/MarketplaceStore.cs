@@ -45,6 +45,14 @@ namespace KMHServerAddon.Features.Marketplace
         {
             MarketplaceListing c = l.ShallowClone();
             c.ItemFacts = Items.KmhItemFacts.Of(l.EscrowPayloads);
+            c.StateNote = Items.KmhItemSafety.ListingNote(l.EscrowPayloads, l.StateNote);
+            c.QtyStep = Items.KmhItemFacts.QuantityStep(l.EscrowPayloads);
+            var first = l.EscrowPayloads?.Find(p => p != null && p.StackCount > 0);
+            if (first != null && first.HitPoints >= 0 && first.MaxHitPoints > 0)
+            {
+                c.ConditionHp = first.HitPoints;
+                c.ConditionMaxHp = first.MaxHitPoints;
+            }
             c.EscrowPayloads = null;
             c.PostTxId = null;
             return c;
@@ -54,7 +62,7 @@ namespace KMHServerAddon.Features.Marketplace
 
         public static MarketplaceSnapshot BuildSnapshot(string callerUsername)
         {
-            MarketplaceSnapshot s = new MarketplaceSnapshot();
+            MarketplaceSnapshot s = new MarketplaceSnapshot { ExactQtySupported = true };
             Guilds.GuildVisibility.Reach reach = Guilds.GuildStore.ReachOf(callerUsername,
                 string.IsNullOrEmpty(callerUsername) ? null : SellersWithGuildOnlyListings());
             lock (_lock)
@@ -119,8 +127,8 @@ namespace KMHServerAddon.Features.Marketplace
             int priceSilver = (int)System.Math.Round(milli / 1000.0);   // rounded display / old clients
             if (!CheckUnderpricing(itemDefName, sellerUsername, milli, out reason)) return 0;
 
-            // Guards the whole-listing total, so no partial buy can overflow to a negative cost.
-            if ((long)milli * qty / 1000 > int.MaxValue)
+            // Use the same rounded-up total that a buyer of the whole listing would pay.
+            if (CostOf(milli, qty) > int.MaxValue)
             { reason = "That listing's total value is too large - lower the quantity or price."; return 0; }
 
             // A client may request a shorter window, but never a longer one than the config allows.
@@ -228,7 +236,7 @@ namespace KMHServerAddon.Features.Marketplace
             if (milli > cfg.Marketplace.MaxUnitPriceMilli)
             { reason = $"Maximum unit price is {cfg.Marketplace.MaxUnitPrice:0.###} silver."; return 0; }
             int priceSilver = (int)System.Math.Round(milli / 1000.0);
-            if ((long)milli * qty / 1000 > int.MaxValue)
+            if (CostOf(milli, qty) > int.MaxValue)
             { reason = "That listing's total value is too large - lower the quantity or price."; return 0; }
 
             int lifetimeHours = expiresInHours > 0
@@ -291,7 +299,7 @@ namespace KMHServerAddon.Features.Marketplace
                         Visibility        = Guilds.GuildVisibility.Normalize(visibility),
                         EscrowPayloads    = escrow,
                         StateFingerprint  = fingerprint,
-                        StateNote         = Items.KmhItemSafety.DescribeStateForLedger(meta),
+                        StateNote         = Items.KmhItemSafety.ListingNote(escrow),
                     };
                     saved = SaveToDisk();
                     if (!saved) _byId.Remove(assignedId);
@@ -492,10 +500,24 @@ namespace KMHServerAddon.Features.Marketplace
                 Transactions.KmhTransactionRepository.TargetListing);
         }
 
-        // Removes the listing only if no purchase reserved or released units since the return was recorded, or a buy in
-        // that gap is refunded as well; on a change the record is aborted and taken again.
+        // A persisted cancellation is recovered using the listing's absence as evidence.
+        // Until it is committed or aborted, a second close or a full sale must not remove that listing.
+        private static readonly HashSet<long> Closing = new();
+
         private static Transactions.KmhTransaction CloseWithReturn(long listingId, Func<MarketplaceListing, bool> mayClose, string why,
                                                                    string recordedPhase, out MarketplaceListing closed, out int qty)
+        {
+            closed = null; qty = 0;
+            lock (_lock)
+                if (!_byId.TryGetValue(listingId, out var current) || !mayClose(current) || !Closing.Add(listingId))
+                    return null;
+            try { return RecordClose(listingId, mayClose, why, recordedPhase, out closed, out qty); }
+            finally { lock (_lock) Closing.Remove(listingId); }
+        }
+
+        // A partial purchase or release can change the refund while it is being recorded.
+        private static Transactions.KmhTransaction RecordClose(long listingId, Func<MarketplaceListing, bool> mayClose, string why,
+                                                               string recordedPhase, out MarketplaceListing closed, out int qty)
         {
             closed = null; qty = 0;
             for (int attempt = 0; attempt < 8; attempt++)
@@ -618,44 +640,65 @@ namespace KMHServerAddon.Features.Marketplace
             lock (_lock) return _releasedBuys.Contains(txId);
         }
 
-        // Runs before anything else can touch a listing: a record whose transaction never landed is units that
-        // are in no listing, no vault and no ledger, which is the one outcome with nobody to complain to.
+        // Credit an interrupted reservation once. The treasury commits the same counterparty marker
+        // as normal purchase recovery, so a crash before the marketplace save cannot pay twice.
+        private static bool ReturnReservation(PendingReserve p)
+        {
+            if (Economy.KmhEconomyReset.Resetting(p.Seller)) return true;
+            if (string.IsNullOrEmpty(p.TxId) || string.IsNullOrEmpty(p.Seller)) return false;
+            Dictionary<string, int> items = null;
+            if (p.Payloads == null || p.Payloads.Count == 0)
+            {
+                if (string.IsNullOrEmpty(p.ItemKey) || p.Qty <= 0) return false;
+                items = new Dictionary<string, int> { [p.ItemKey] = p.Qty };
+            }
+            string note = $"marketplace listing #{p.ListingId} - reservation interrupted before it was recorded";
+            // The treasury drops a payload that fails validation, so hold those first; each hold is keyed, so a retry finds it.
+            List<Items.KmhThingPayload> valid = null;
+            if (p.Payloads != null)
+            {
+                valid = new List<Items.KmhThingPayload>(p.Payloads.Count);
+                for (int i = 0; i < p.Payloads.Count; i++)
+                {
+                    Items.KmhThingPayload one = p.Payloads[i];
+                    if (one == null) continue;
+                    if (Items.KmhItemSafety.ValidatePayload(one)) { valid.Add(one); continue; }
+                    if (Recovery.RecoveryStore.HoldItemOnce(p.Seller, one, $"{p.TxId}:cp:held:{i}", note) == 0) return false;
+                }
+            }
+            if (!Treasury.TreasuryStore.DepositEscrowOnce(p.Seller, p.TxId + ":cp", 0, items, valid, note))
+                return false;
+            AtBuyPhaseForTest?.Invoke("reserve-refunded");
+            return true;
+        }
+
+        // Boot runs before trades. Leave unpaid records in the store for the next recovery attempt.
         public static void RecoverPendingReserves()
         {
-            List<PendingReserve> orphans = new List<PendingReserve>();
-            lock (_lock)
+            List<PendingReserve> pending;
+            lock (_lock) pending = new List<PendingReserve>(_pendingReserves.Values);
+            foreach (var p in pending)
             {
-                foreach (PendingReserve p in _pendingReserves.Values)
-                    if (p != null && Transactions.KmhTransactionRepository.Get(p.TxId) == null) orphans.Add(p);
-                _pendingReserves.Clear();
+                if (Transactions.KmhTransactionRepository.Get(p.TxId) == null && !ReturnReservation(p))
+                {
+                    Diagnostics.ServerLog.Warn($"Marketplace: return of reservation {p.TxId} is pending.");
+                    continue;
+                }
+                lock (_lock) _pendingReserves.Remove(p.TxId);
             }
-            if (orphans.Count == 0)
-            {
-                if (SaveToDisk()) return;
-                Diagnostics.ServerLog.Warn("Marketplace: could not clear settled reservation records; they are re-read next boot.");
-                return;
-            }
-
-            foreach (PendingReserve p in orphans)
-            {
-                // Listed in a save that is being destroyed: the units go with it, not into the new one.
-                if (Economy.KmhEconomyReset.Resetting(p.Seller)) continue;
-                string note = $"marketplace listing #{p.ListingId} - reservation interrupted before it was recorded";
-                if (p.Payloads != null && p.Payloads.Count > 0)
-                    foreach (Items.KmhThingPayload sp in p.Payloads)
-                        Items.KmhPayloadEscrow.Deliver(p.Seller, sp, note, "reserved units could not be returned to the seller");
-                else
-                    Items.KmhPayloadEscrow.DeliverCompact(p.Seller, p.ItemKey, p.Qty, note,
-                                                          "reserved units could not be returned to the seller");
-            }
-            SaveToDisk();
-            Diagnostics.ServerLog.Warn($"Marketplace: returned {orphans.Count} interrupted reservation(s) to their sellers.");
+            if (!SaveToDisk())
+                Diagnostics.ServerLog.Warn("Marketplace: could not clear settled reservation records. Recovery will retry on next boot.");
         }
 
         internal static void PlantPendingReserveForTest(string seller, string itemKey, int qty)
         {
             string tx = "selftest-reserve-" + Guid.NewGuid().ToString("N").Substring(0, 8);
             lock (_lock) _pendingReserves[tx] = new PendingReserve { TxId = tx, Seller = seller, ItemKey = itemKey, Qty = qty };
+        }
+
+        internal static void PlantPendingReserveForTest(string seller, string tx, List<Items.KmhThingPayload> payloads)
+        {
+            lock (_lock) _pendingReserves[tx] = new PendingReserve { TxId = tx, Seller = seller, Payloads = payloads };
         }
 
         // The caller saves: a reset writes this down as one of its steps.
@@ -669,16 +712,32 @@ namespace KMHServerAddon.Features.Marketplace
             return dropped;
         }
 
+        // PopUnits removes whole stacks and reduces the count on one split stack. Remember just the
+        // order and counts so a failed charge can undo both without copying the saved item data.
+        private readonly record struct EscrowBefore(long Changes, List<(Items.KmhThingPayload Item, int Count)> Lots)
+        {
+            public void Restore(MarketplaceListing listing)
+            {
+                listing.EscrowPayloads.Clear();
+                foreach (var (item, count) in Lots)
+                {
+                    item.StackCount = count;
+                    listing.EscrowPayloads.Add(item);
+                }
+            }
+        }
+
         private static void UnreserveLocked(MarketplaceListing listing, long listingId, int qtyToSell,
-                                            List<Items.KmhThingPayload> soldPayloads)
+                                            List<Items.KmhThingPayload> soldPayloads, EscrowBefore before)
         {
             listing.RemainingQty = Util.KmhSafe.AddSaturating(listing.RemainingQty, qtyToSell);
-            listing.Changes++;
             if (soldPayloads != null)
             {
-                listing.EscrowPayloads = listing.EscrowPayloads ?? new List<Items.KmhThingPayload>();
-                listing.EscrowPayloads.AddRange(soldPayloads);
+                // Never roll back a different buyer's intervening reservation.
+                if (listing.Changes == before.Changes + 1) before.Restore(listing);
+                else listing.EscrowPayloads.AddRange(soldPayloads);
             }
+            listing.Changes++;
             if (!_byId.ContainsKey(listingId)) _byId[listingId] = listing;   // our own full reserve removed it
         }
 
@@ -687,8 +746,24 @@ namespace KMHServerAddon.Features.Marketplace
         // The same seam for post and return paths, fired at the durable boundaries a crash can land between.
         internal static Action<string> AtStorePhaseForTest;
 
+        // A quote can only veto a sale. All quantities, identities and prices come from the locked listing.
+        internal readonly record struct PurchaseQuote(long PriceMilli, string Def, string Fingerprint, long ListedTicks)
+        {
+            internal bool Matches(MarketplaceListing listing, long unitMilli, int qty, long now)
+            {
+                if (qty <= 0 || qty > listing.RemainingQty || PriceMilli <= 0 || PriceMilli != unitMilli
+                    || string.IsNullOrEmpty(Def) || Def != listing.ItemDefName
+                    || Fingerprint != (listing.StateFingerprint ?? "") || ListedTicks < 0 || ListedTicks != listing.ListedUtcTicks
+                    || (listing.ExpiresUtcTicks > 0 && now >= listing.ExpiresUtcTicks)) return false;
+                if (listing.EscrowPayloads == null || listing.EscrowPayloads.Count == 0)
+                    return string.IsNullOrEmpty(listing.StateFingerprint);
+                // Simulate the same take before PopUnits can mutate a single physical stack.
+                return Items.KmhPayloadEscrow.DeliverableUnits(listing.EscrowPayloads, qty) == qty;
+            }
+        }
+
         public static bool Buy(string buyerUsername, long listingId, int qty, out string sellerUsername,
-                               out int boughtQty, out int paidSilver, string opId = "")
+                               out int boughtQty, out int paidSilver, string opId = "", PurchaseQuote? quote = null)
         {
             sellerUsername = null;
             boughtQty = 0;
@@ -706,6 +781,7 @@ namespace KMHServerAddon.Features.Marketplace
             bool removedOnReserve;
             Transactions.KmhTransaction tx;
             List<Items.KmhThingPayload> soldPayloads = null;
+            EscrowBefore before = default;
 
             // Read out first so the checks below run with no lock held, one of them being a third-party callback.
             string peekSeller, peekDef;
@@ -737,15 +813,20 @@ namespace KMHServerAddon.Features.Marketplace
             lock (_lock)
             {
                 if (!_byId.TryGetValue(listingId, out listing)) return false;
+                if (listing.Id != listingId || listing.SellerUsername != peekSeller || listing.ItemDefName != peekDef) return false;
                 if (string.Equals(listing.SellerUsername, buyerUsername, StringComparison.OrdinalIgnoreCase))
                     return false;
                 // Enforced on the action too, since a crafted client could target a hidden listing by id.
                 if (!reach.Sees(listing.SellerUsername, listing.SellerTreasuryKey, listing.Visibility))
                     return false;
                 qtyToSell = Math.Min(qty, listing.RemainingQty);
-                if (qtyToSell <= 0) return false;
+                if (qtyToSell <= 0 || (qtyToSell == listing.RemainingQty && Closing.Contains(listingId))) return false;
                 // Floored at 1, so a tiny sub-silver buy cannot round down to a free transfer.
                 long unitMilli = listing.UnitPriceMilli > 0 ? listing.UnitPriceMilli : (long)listing.UnitPriceSilver * 1000;
+                long now = DateTime.UtcNow.Ticks;
+                if (unitMilli <= 0 || (listing.ExpiresUtcTicks > 0 && now >= listing.ExpiresUtcTicks)) return false;
+                if (quote.HasValue && !quote.Value.Matches(listing, unitMilli, qty, now)) return false;
+                if (unitMilli > (long)int.MaxValue * 1000 / qtyToSell) return false;
                 long costL = CostOf(unitMilli, qtyToSell);
                 if (costL > int.MaxValue) return false;
                 cost = (int)costL;
@@ -753,9 +834,14 @@ namespace KMHServerAddon.Features.Marketplace
                 // Reserved atomically with the availability check, and payloads are popped so a rollback can restore them.
                 if (listing.EscrowPayloads != null && listing.EscrowPayloads.Count > 0)
                 {
+                    before = new EscrowBefore(listing.Changes, listing.EscrowPayloads.ConvertAll(p => (p, p.StackCount)));
                     soldPayloads = PopPayloadsLocked(listing, qtyToSell);
                     qtyToSell = 0; foreach (Items.KmhThingPayload sp in soldPayloads) qtyToSell += sp.StackCount;
-                    if (qtyToSell <= 0) return false;
+                    if (qtyToSell <= 0 || (quote.HasValue && qtyToSell != qty))
+                    {
+                        before.Restore(listing);
+                        return false;
+                    }
                     cost = (int)CostOf(unitMilli, qtyToSell);   // popped units never exceed the qty already checked above
                 }
                 listing.RemainingQty -= qtyToSell;
@@ -790,7 +876,7 @@ namespace KMHServerAddon.Features.Marketplace
                 if (!SaveToDisk())
                 {
                     _pendingReserves.Remove(tx.Id);
-                    UnreserveLocked(listing, listingId, qtyToSell, soldPayloads);
+                    UnreserveLocked(listing, listingId, qtyToSell, soldPayloads, before);
                     Diagnostics.ServerLog.Warn($"Marketplace: refused a buy on listing #{listingId} - the reservation could not be saved.");
                     return false;
                 }
@@ -802,10 +888,21 @@ namespace KMHServerAddon.Features.Marketplace
             // reservation record above, which boot recovery reads because no transaction will answer to its id.
             if (!Transactions.KmhTransactionRepository.Add(tx))
             {
+                PendingReserve closed = null;
                 lock (_lock)
                 {
-                    _pendingReserves.Remove(tx.Id);
-                    UnreserveLocked(listing, listingId, qtyToSell, soldPayloads);
+                    if (_byId.ContainsKey(listingId) || removedOnReserve)
+                    {
+                        _pendingReserves.Remove(tx.Id);
+                        UnreserveLocked(listing, listingId, qtyToSell, soldPayloads, before);
+                        SaveToDisk();
+                    }
+                    else _pendingReserves.TryGetValue(tx.Id, out closed);
+                }
+                // Never reopen a cancelled listing. Its unsold remainder already belongs to the seller.
+                if (closed != null && ReturnReservation(closed))
+                {
+                    lock (_lock) _pendingReserves.Remove(tx.Id);
                     SaveToDisk();
                 }
                 Diagnostics.ServerLog.Warn($"Marketplace: refused a buy on listing #{listingId} - the transaction record could not be saved.");
@@ -828,7 +925,7 @@ namespace KMHServerAddon.Features.Marketplace
                 {
                     if (_byId.ContainsKey(listingId) || removedOnReserve)
                     {
-                        UnreserveLocked(listing, listingId, qtyToSell, soldPayloads);
+                        UnreserveLocked(listing, listingId, qtyToSell, soldPayloads, before);
                         // Saved with the returned units, so boot never also refunds them to the seller.
                         NoteReleasedLocked(tx.Id);
                         released = SaveToDisk();

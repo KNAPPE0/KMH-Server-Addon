@@ -792,6 +792,14 @@ namespace KMHServerAddon.Maintenance
                            && !fromRelease.Contains("New in v1.4.0:") && !fromRelease.Contains("treasury-store export-legacy") && !fromRelease.Contains("REGENERATED");
             r.Add(("Banner: an update from v1.4.0 shows only this hotfix's notes", hotfixOnly, hotfixOnly ? "consistent" : fromRelease));
 
+            // From 1.4.0.1 its notes were already shown; from 1.4.0 they were not.
+            string from1401 = string.Join(" | ", KmhWhatsNewBanner.LinesFor("1.4.0.1"));
+            bool only1402 = from1401.Contains("New in v" + KmhVersion.Display) && from1401.Contains("unchanged")
+                         && !from1401.Contains("New in v1.4.0.1") && fromRelease.Contains("New in v1.4.0.1")
+                         && fromOld.Contains("New in v" + KmhVersion.Display) && fromOld.Contains("New in v1.4.0.1");
+            r.Add(("Banner: an update from v1.4.0.1 skips the 1.4.0.1 notes it already showed, and earlier updates still get them", only1402,
+                   only1402 ? "consistent" : $"from 1.4.0.1: {from1401}"));
+
             // The treasury moves on every update to 1.4.0, so the way back is named whatever the configs did.
             bool oldTreasury = fromOld.Contains("one file per vault") && fromOld.Contains("treasury-store export-legacy");
             r.Add(("Banner: an update from before v1.3.1 still names the treasury move and the way back", oldTreasury,

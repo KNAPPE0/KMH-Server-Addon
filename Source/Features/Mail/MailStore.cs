@@ -87,7 +87,7 @@ namespace KMHServerAddon.Features.Mail
 
             // Each entry is its own treasury withdrawal, so an unbounded map means unbounded lock and save work.
             Dictionary<string, int> gearSel = SanitizeItems(attachPayloadSel);
-            if (gearSel.Count > MaxAttachGearTypes) { reason = $"You can attach at most {MaxAttachGearTypes} pieces of gear to one message."; return 0; }
+            if (gearSel.Count > MaxAttachGearTypes) { reason = $"You can attach at most {MaxAttachGearTypes} different stored item rows to one message."; return 0; }
 
             long now = DateTime.UtcNow.Ticks;
 
@@ -153,10 +153,7 @@ namespace KMHServerAddon.Features.Mail
                 SettlePayout(evicted.Marker, evicted.Sender, evicted.Silver, evicted.Items, evicted.Payloads,
                              $"mail #{evicted.Id} evicted from a full inbox");
                 evictedSender = evicted.Sender;
-                evictedTotals = new AttachTotals
-                {
-                    Silver = evicted.Silver, ItemUnits = SumUnits(evicted.Items), GearCount = evicted.Payloads?.Count ?? 0,
-                };
+                evictedTotals = new AttachTotals(evicted.Silver, evicted.Items, evicted.Payloads);
             }
             return id;
         }
@@ -277,12 +274,21 @@ namespace KMHServerAddon.Features.Mail
             public bool Any => Silver > 0 || (Items != null && Items.Count > 0) || (Payloads != null && Payloads.Count > 0);
         }
 
-        public struct AttachTotals
+        public readonly struct AttachTotals
         {
-            public long Silver;
-            public int  ItemUnits;
-            public int  GearCount;
+            public readonly long Silver;
+            public readonly int ItemUnits;
+            public readonly int GearCount;   // SDK AttachedGear counts full-state payloads.
+            public readonly long TotalUnits; // Player notices count the units inside them too.
             public bool Any => Silver > 0 || ItemUnits > 0 || GearCount > 0;
+
+            public AttachTotals(long silver, Dictionary<string, int> items, List<Items.KmhThingPayload> payloads)
+            {
+                Silver = silver;
+                ItemUnits = SumUnits(items);
+                GearCount = payloads?.Count ?? 0;
+                TotalUnits = (long)ItemUnits + SumStacks(payloads);
+            }
         }
 
         private struct Payout
@@ -297,7 +303,7 @@ namespace KMHServerAddon.Features.Mail
         private static Payout PayoutLocked(MailMessage m, long id, string user, string kind, string note, out AttachTotals totals)
         {
             var p = new Payout { User = user, Note = note, Silver = m.AttachedSilver, Items = CopyItems(m.AttachedItems), Payloads = CopyPayloads(m.AttachedPayloads) };
-            totals = new AttachTotals { Silver = p.Silver, ItemUnits = SumUnits(p.Items), GearCount = p.Payloads?.Count ?? 0 };
+            totals = new AttachTotals(p.Silver, p.Items, p.Payloads);
             p.Marker = RecordPayoutLocked(user, id, kind, p.Silver, p.Items, p.Payloads, note);
             return p;
         }
@@ -411,7 +417,7 @@ namespace KMHServerAddon.Features.Mail
         {
             lock (_lock)
                 return _byId.TryGetValue(id, out MailMessage m) && m != null
-                    ? new AttachTotals { Silver = m.AttachedSilver, ItemUnits = SumUnits(m.AttachedItems), GearCount = m.AttachedPayloads?.Count ?? 0 }
+                    ? new AttachTotals(m.AttachedSilver, m.AttachedItems, m.AttachedPayloads)
                     : default;
         }
 
@@ -716,15 +722,10 @@ namespace KMHServerAddon.Features.Mail
             };
             if (m.AttachedPayloads != null)
             {
-                c.AttachedPayloads = new List<Items.KmhThingPayload>(m.AttachedPayloads.Count);
-                foreach (Items.KmhThingPayload p in m.AttachedPayloads)
-                {
-                    if (p == null) continue;
-                    Items.KmhThingPayload shown = Items.KmhItemService.CloneWithoutBlob(p);
-                    shown.DisplayLabel = Items.KmhItemSafety.LabelForNote(p.DisplayLabel);
-                    shown.Facts = Items.KmhItemFacts.Of(new[] { p });
-                    c.AttachedPayloads.Add(shown);
-                }
+                // Use the vault's equivalence rules and freshness ranges on copies only.
+                c.AttachedPayloads = Treasury.TreasuryStore.GroupForDisplay(m.AttachedPayloads);
+                foreach (Items.KmhThingPayload shown in c.AttachedPayloads)
+                    shown.DisplayLabel = Items.KmhItemSafety.LabelForNote(shown.DisplayLabel);
             }
             return c;
         }
@@ -755,9 +756,18 @@ namespace KMHServerAddon.Features.Mail
                     if (m.AttachedItems != null)
                         foreach (KeyValuePair<string, int> kv in m.AttachedItems)
                         { v.EscrowedOutItems.TryGetValue(kv.Key, out int c); v.EscrowedOutItems[kv.Key] = Util.KmhSafe.AddSaturating(c, kv.Value); }
+                    // As in the client vault, MarketValue is per unit. Only this player's display
+                    // uses the captured value. EscrowValueFor still uses the server's prices.
                     if (m.AttachedPayloads != null)
-                        foreach (Items.KmhThingPayload p in m.AttachedPayloads) if (p != null) v.EscrowedOutPayloadValue += Math.Max(0, p.MarketValue);
+                        foreach (Items.KmhThingPayload p in m.AttachedPayloads)
+                        {
+                            if (p == null || p.MarketValue <= 0 || p.StackCount <= 0) continue;
+                            long room = long.MaxValue - v.EscrowedOutPayloadValue;
+                            v.EscrowedOutPayloadValue += p.MarketValue > room / p.StackCount ? room : p.MarketValue * p.StackCount;
+                        }
                 }
+                // Existing clients sum the two long fields before adding compact goods.
+                v.EscrowedOutPayloadValue = Math.Min(v.EscrowedOutPayloadValue, long.MaxValue - v.EscrowedOutSilver);
             }
 
             v.Inbox.Sort((a, b) => b.SentUtcTicks.CompareTo(a.SentUtcTicks));
@@ -787,8 +797,8 @@ namespace KMHServerAddon.Features.Mail
                     int prior = m.AttachState;
                     if (TryResolveAttachment(m, AttachRefunded))
                     {
-                        refunded.Silver = m.AttachedSilver; items = CopyItems(m.AttachedItems); payloads = CopyPayloads(m.AttachedPayloads);
-                        refunded.ItemUnits = SumUnits(items); refunded.GearCount = payloads?.Count ?? 0;
+                        items = CopyItems(m.AttachedItems); payloads = CopyPayloads(m.AttachedPayloads);
+                        refunded = new AttachTotals(m.AttachedSilver, items, payloads);
                         // Discard also removes the message, so once saved this record alone names the sender's goods.
                         marker = RecordPayoutLocked(sender, id, "discard", refunded.Silver, items, payloads,
                                                     $"mail #{id} discarded with attachment");

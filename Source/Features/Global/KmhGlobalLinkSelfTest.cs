@@ -261,6 +261,32 @@ namespace KMHServerAddon.Features.Global
                 finally { GlobalConfig.Current.RegisteredServerId = priorId; }
             });
 
+            Check("Global link: only a session Global verified as a developer account marks its chat lines", () =>
+            {
+                var dev = new ServerClient(null, null, createListener: false);
+                var named = new ServerClient(null, null, createListener: false);
+                var other = new ServerClient(null, null, createListener: false);
+                try
+                {
+                    KmhDevelopers.OnHeartbeatResponse(Newtonsoft.Json.Linq.JToken.Parse("[{\"user_id\":\"selftest-dev\",\"steam_id64\":1}]"));
+                    KmhVerifiedPlayers.Record(dev, "selftest-dev", "selftest-devname");
+                    named.GetData<UserFile>(new UserFile { Username = "selftest-dev" });
+                    KmhVerifiedPlayers.Record(other, "selftest-other", "selftest-other");
+                    bool marks = KmhDevelopers.Is(dev) && !KmhDevelopers.Is(named) && !KmhDevelopers.Is(other) && !KmhDevelopers.Is(null);
+                    KmhDevelopers.OnHeartbeatResponse(null);
+                    bool cleared = !KmhDevelopers.Is(dev);
+                    string wire = Newtonsoft.Json.JsonConvert.SerializeObject(new Chat.Dto.ChatMessage { SenderDeveloper = true });
+                    bool sent = Maintenance.KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Chat.ChatHandler", "OnSend").Contains("Is");
+                    return (marks && cleared && wire.Contains("\"dev\":true") && sent,
+                            $"marks={marks} clearedByAGlobalThatSendsNone={cleared} wire={wire.Contains("\"dev\":true")} sendMarks={sent}");
+                }
+                finally
+                {
+                    KmhDevelopers.SetForTest(null);
+                    KmhVerifiedPlayers.Forget(dev); KmhVerifiedPlayers.Forget(other);
+                }
+            });
+
             return r;
         }
     }

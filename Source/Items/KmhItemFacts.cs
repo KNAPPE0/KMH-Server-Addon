@@ -17,6 +17,10 @@ namespace KMHServerAddon.Items
         // Rot progress of the least and most rotten stack in the row; -1 when no stack has a known freshness.
         [JsonProperty("rot_min", DefaultValueHandling = DefaultValueHandling.Ignore)][DefaultValue(-1L)] public long RotMin { get; set; } = -1;
         [JsonProperty("rot_max", DefaultValueHandling = DefaultValueHandling.Ignore)][DefaultValue(-1L)] public long RotMax { get; set; } = -1;
+        [JsonProperty("hp_min", DefaultValueHandling = DefaultValueHandling.Ignore)][DefaultValue(-1)] public int HpMin { get; set; } = -1;
+        [JsonProperty("hp_max", DefaultValueHandling = DefaultValueHandling.Ignore)][DefaultValue(-1)] public int HpMax { get; set; } = -1;
+        // A choice must cover whole lots when identical saved stacks cannot be split.
+        [JsonProperty("qty_step", DefaultValueHandling = DefaultValueHandling.Ignore)][DefaultValue(1)] public int QtyStep { get; set; } = 1;
 
         internal const int MaxIngredients = 24;
         private static readonly Regex DefNameShape = new Regex(@"^[A-Za-z0-9_.\-]{1,128}$", RegexOptions.CultureInvariant);
@@ -31,15 +35,43 @@ namespace KMHServerAddon.Items
         // Per blob instance: blobs never change, and every snapshot re-reads every stack in the vault.
         private static readonly ConditionalWeakTable<string, Blob> Parsed = new ConditionalWeakTable<string, Blob>();
 
+        // Operates only on a pre-grouped vault row or a single marketplace listing.
+        // Unrelated callers of Of() need item facts alone, even on old multi-unit gear.
+        internal static int QuantityStep(IList<KmhThingPayload> lots)
+        {
+            if (lots == null || lots.Count == 0 || lots[0] == null) return 1;
+            int step = lots[0].StackCount;
+            if (step <= 1) return 1;
+            foreach (var p in lots)
+                if (p == null || p.StackCount != step || KmhPayloadEscrow.IsSplittable(p)) return 1;
+            return step;
+        }
+
+        internal static KmhItemFacts ForGroup(IList<KmhThingPayload> lots)
+        {
+            var facts = Of(lots);
+            int step = QuantityStep(lots);
+            if (step <= 1) return facts;
+            facts ??= new KmhItemFacts();
+            facts.QtyStep = step;
+            return facts;
+        }
+
         public static KmhItemFacts Of(IEnumerable<KmhThingPayload> stacks)
         {
             if (stacks == null) return null;
             List<string> ingredients = null;
             long min = -1, max = -1;
+            int hpMin = int.MaxValue, hpMax = -1;
             bool recorded = false;
             foreach (KmhThingPayload p in stacks)
             {
                 if (p == null || p.StackCount < 1) continue;
+                if (p.HitPoints >= 0 && p.MaxHitPoints > 0)
+                {
+                    hpMin = Math.Min(hpMin, p.HitPoints);
+                    hpMax = Math.Max(hpMax, p.HitPoints);
+                }
                 Blob b = BlobOf(p.ScribeXml);
                 if (b != null)
                     foreach (string d in b.Ingredients)
@@ -54,9 +86,10 @@ namespace KMHServerAddon.Items
                 min = min < 0 ? rot : Math.Min(min, rot);
                 max = Math.Max(max, rot);
             }
-            // Gear never rots: a row with no ingredients and no recorded freshness has nothing to tell, and sends nothing.
-            if (ingredients == null && !recorded) return null;
-            return new KmhItemFacts { Ingredients = ingredients, RotMin = min, RotMax = max };
+            if (ingredients == null && !recorded && hpMax <= hpMin) return null;
+            var facts = new KmhItemFacts { Ingredients = ingredients, RotMin = min, RotMax = max };
+            if (hpMax > hpMin) { facts.HpMin = hpMin; facts.HpMax = hpMax; }
+            return facts;
         }
 
         // The item's own list only (<kmhthing><t><ingredients>), not one of something it contains; odd names are dropped.

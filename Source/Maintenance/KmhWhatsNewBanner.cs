@@ -7,6 +7,18 @@ namespace KMHServerAddon.Maintenance
     {
         internal static string[] LinesForTest => LinesFor("1.3.0.0");
 
+        private static readonly string[] Patch1402 =
+        {
+            "New in v1.4.0.2 (build rel-317; players need build rel-317 of the Colony Nexus mod - players on 1.4.0.1 are refused with a message to update through the Steam Workshop and restart RimWorld):",
+            "  - Vault, guild vault and market rows combine stacks that RimWorld would stack: five 75-unit wood stacks show as one row of 375. Different material, quality, ingredients, mod state or indivisible lots stay apart, and each stack keeps its own condition.",
+            "  - Players choose an exact amount (drag, arrows with RimWorld's quantity keys, or typing) and the item's info button shows what is really there.",
+            "  - Market purchases name an exact amount and price. The server checks the item, price and stock under its lock and refuses a changed order whole: nothing is charged, taken or delivered.",
+            "  - A vault item withdrawal over Treasury.MaxItemDepositQtyPerTx (Economy.json, default 5,000, 0 = off) is refused whole with a message instead of quietly delivering less, and the limit is sent to players' pickers. A withdrawal the row can no longer fill takes nothing.",
+            "  - A market reservation interrupted by a stop returns its goods once at the next start; an item that fails its safety check is held in recovery ('kmh recover') instead of being lost.",
+            "  - Mail notices count the items inside attached stacks, and returned attachments say what came back.",
+            "  - The wire protocol stays v4, and the config schema and data format stay as they were.",
+        };
+
         private static readonly string[] Hotfix =
         {
             "New in v1.4.0.1 (build rel-310; players need build rel-310 or newer of the Colony Nexus mod):",
@@ -120,12 +132,14 @@ namespace KMHServerAddon.Maintenance
         internal static string[] LinesFor(string fromBuild)
         {
             bool parsed = System.Version.TryParse(fromBuild, out var v);
-            // From 1.4.0 the treasury has already moved and 1.4.0's notes were shown.
-            if (parsed && v >= new System.Version(1, 4, 0)) return HotfixKept.Concat(Hotfix).ToArray();
+            // From 1.4.0 the treasury has already moved and 1.4.0's notes were shown; from 1.4.0.1 its notes were too.
+            if (parsed && v >= new System.Version(1, 4, 0, 1)) return HotfixKept.Concat(Patch1402).ToArray();
+            if (parsed && v >= new System.Version(1, 4, 0)) return HotfixKept.Concat(Patch1402).Concat(new[] { "" }).Concat(Hotfix).ToArray();
             bool kept = parsed && v >= new System.Version(1, 3, 1);
             bool missed1312 = !parsed || v < new System.Version(1, 3, 1, 2);
             bool missedPatch = !parsed || v < new System.Version(1, 3, 1, 1);
-            IEnumerable<string> lines = (kept ? KeptNote : new string[0]).Concat(TreasuryNote).Concat(Hotfix).Concat(new[] { "" }).Concat(Release);
+            IEnumerable<string> lines = (kept ? KeptNote : new string[0]).Concat(TreasuryNote).Concat(Patch1402).Concat(new[] { "" })
+                .Concat(Hotfix).Concat(new[] { "" }).Concat(Release);
             if (missed1312) lines = lines.Concat(new[] { "" }).Concat(Patch1312Highlights);
             if (missedPatch) lines = lines.Concat(new[] { "" }).Concat(PatchHighlights);
             if (!kept) lines = lines.Concat(new[] { "" }).Concat(Highlights);

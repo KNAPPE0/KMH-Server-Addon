@@ -154,6 +154,68 @@ namespace KMHServerAddon.Features.Quests
                                 + $"tookAgain={itemsOnce - itemsTwice}");
             });
 
+            Items.KmhThingPayload Wood(int id) => new()
+            {
+                DefName = "WoodLog", DisplayLabel = "Wood", StackCount = 75, Splittable = true,
+                HitPoints = 150, MaxHitPoints = 150, Fidelity = Items.KmhThingPayload.FidelityFull,
+                ScribeXml = $"<kmhthing><t Class=\"ThingWithComps\"><def>WoodLog</def><id>WoodLog{id}</id>"
+                    + $"<pos>({id}, 0, 2)</pos><health>150</health><stackCount>75</stackCount></t></kmhthing>"
+            };
+
+            Check("Quest: combined site and saved wood moves once, with one entry per kind on both sides", () =>
+            {
+                string from = User("cw"), to = User("pw"), marker = Guid.NewGuid().ToString("N");
+                const string note = "mixed delivery";
+                try
+                {
+                    var wood = Enumerable.Range(1, 5).Select(Wood).ToList();
+                    if (!TreasuryStore.DepositItem(from, "WoodLog", 40) || TreasuryStore.DepositPayloads(from, wood) != 375)
+                        return (false, "seed");
+                    bool Move(int qty, int quality) => TreasuryStore.HandOverMatchingOnce(from, to, "WoodLog", quality,
+                        qty, marker, note, out _, out _, out _);
+                    if (Move(416, 0) || Move(400, 1)) return (false, "accepted a short or under-quality delivery");
+                    using (Persistence.JsonFileStore.FailWritesForTest(p => Persistence.KmhDataPaths.IsTreasuryStorePath(p) ? "selftest" : null))
+                        if (Move(400, 0)) return (false, "accepted a failed write");
+                    if (TreasuryStore.KnowsHandOver(marker) || TreasuryStore.UnitsOfForTest(from, "WoodLog") != 40
+                        || TreasuryStore.StoredPayloadsForTest(from).Count != 5 || TreasuryStore.HasVaultForTest(TreasuryStore.PersonalKeyFor(to)))
+                        return (false, "a refused move changed a vault or stamped the marker");
+
+                    if (!Move(400, 0) || !TreasuryStore.HandOverMatchingOnce(from, to, "WoodLog", 0, 400, marker, note,
+                        out bool replay, out var keys, out var payloads) || !replay || keys.Count != 0 || payloads.Count != 0)
+                        return (false, "retry did not resolve exactly once");
+                    bool History(string owner, string kind)
+                    {
+                        var rows = TreasuryStore.GetSnapshotFor(owner).RecentTransactions.Where(t => t.Note == note).ToList();
+                        return rows.Count == 2 && rows.All(t => t.Kind == kind)
+                            && rows.Any(t => t.Amount == 25 && t.ItemDefName == "WoodLog")
+                            && rows.Any(t => t.Amount == 375 && t.ItemDefName == "375x Wood");
+                    }
+                    bool ok = TreasuryStore.UnitsOfForTest(from, "WoodLog") == 15 && TreasuryStore.UnitsOfForTest(to, "WoodLog") == 25
+                        && TreasuryStore.StoredPayloadsForTest(from).Count == 0
+                        && TreasuryStore.StoredPayloadsForTest(to).Select(p => p.ScribeXml).SequenceEqual(wood.Select(p => p.ScribeXml))
+                        && History(from, "withdraw") && History(to, "deposit");
+                    return (ok, ok ? "25 compact and 375 saved" : "counts, originals or history differ");
+                }
+                finally { TreasuryStore.ForgetHandOver(marker); Cleanup(from, to); }
+            });
+
+            Check("Quest: compact-only and saved-only deliveries still prefer one source when it suffices", () =>
+            {
+                string from = User("ws"), to = User("wr"), a = Guid.NewGuid().ToString("N"), b = Guid.NewGuid().ToString("N");
+                try
+                {
+                    if (!TreasuryStore.DepositItem(from, "WoodLog", 50) || TreasuryStore.DepositPayloads(from, new() { Wood(1), Wood(2) }) != 150)
+                        return (false, "seed");
+                    bool ok = TreasuryStore.HandOverMatchingOnce(from, to, "WoodLog", 0, 25, a, "", out _, out var keys, out var saved)
+                        && keys.Single().Value == 25 && saved.Count == 0
+                        && TreasuryStore.HandOverMatchingOnce(from, to, "WoodLog", 0, 76, b, "", out _, out keys, out saved)
+                        && keys.Count == 0 && saved.Count == 2 && saved[0].StackCount == 75 && saved[1].StackCount == 1
+                        && TreasuryStore.UnitsOfForTest(from, "WoodLog") == 25 && TreasuryStore.StoredPayloadsForTest(from).Single().StackCount == 74;
+                    return (ok, ok ? "25 compact, then 75 + 1 saved" : "unexpected source or quantity");
+                }
+                finally { TreasuryStore.ForgetHandOver(a); TreasuryStore.ForgetHandOver(b); Cleanup(from, to); }
+            });
+
             Check("Quest: two players claiming at the same instant produce exactly one claimer", () =>
             {
                 string poster = User("p");

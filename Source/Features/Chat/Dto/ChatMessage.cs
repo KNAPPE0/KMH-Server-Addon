@@ -13,6 +13,8 @@ namespace KMHServerAddon.Features.Chat.Dto
         [JsonProperty("origin")]         public string Origin       { get; set; } = "ingame";   // ingame | discord
         // Absent on older history, which then reads as unverified - the safe direction.
         [JsonProperty("verified")]       public bool   SenderVerified { get; set; }
+        // A session Global verified as a Colony Nexus developer; clients show it only on official servers.
+        [JsonProperty("dev")]            public bool   SenderDeveloper { get; set; }
 
         // Server-vetted, but the client still waits for a click, because fetching reveals the player's IP to that host.
         [JsonProperty("image")]          public string ImageUrl      { get; set; } = "";

@@ -49,6 +49,9 @@ namespace KMHServerAddon.Features.Treasury.Dto
         // Computed per caller when the snapshot is built, because they depend on rank and ownership.
         [JsonProperty("can_deposit")]          public bool CanDeposit  { get; set; } = false;
         [JsonProperty("can_withdraw")]         public bool CanWithdraw { get; set; } = false;
+        // The server's per-withdrawal item limit, on the outgoing copy only; 0 (left out) means none stated.
+        [JsonProperty("max_item_withdraw_qty", DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public int MaxItemWithdrawQty { get; set; } = 0;
 
         // Stamped on the outgoing copy only, so a late snapshot cannot overwrite a newer one on the client.
         [JsonProperty("revision")]             public long Revision    { get; set; } = 0;

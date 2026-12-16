@@ -1526,6 +1526,9 @@ namespace KMHServerAddon.Features.Guilds
         // After the take, before the delivery is written: where a crash leaves goods named only by the row.
         internal static Action<string> AtItemWithdrawPhaseForTest;
 
+        internal const string GuildRowShort =
+            "That row no longer holds the amount you chose - nothing was taken. The guild vault view has been refreshed.";
+
         private const string RankCannotMoveGoods =
             "Your rank cannot take anything out of the guild vault (an Admin sets the per-rank caps).";
 
@@ -1533,13 +1536,14 @@ namespace KMHServerAddon.Features.Guilds
         // is written first, the take carries its marker, and recovery gives an undelivered take back to the guild.
         public static ItemWithdrawOutcome WithdrawItemFromGuild(string actor, string itemKey, string fingerprint, int qty,
                                                                 Economy.EconomyContext ctx, out string reason,
-                                                                out Delivery.OutboundDelivery delivery)
+                                                                out Delivery.OutboundDelivery delivery, int stackLimitHint = 0)
         {
             reason = null; delivery = null;
             bool byPayload = !string.IsNullOrEmpty(fingerprint);
             if (string.IsNullOrEmpty(actor)) { reason = "Caller username is empty."; return ItemWithdrawOutcome.Refused; }
             if (qty <= 0) { reason = "Quantity must be positive."; return ItemWithdrawOutcome.Refused; }
-            qty = Treasury.TreasuryHandler.CappedItemQty(qty);
+            reason = Treasury.TreasuryHandler.ItemWithdrawRefusal(qty);
+            if (reason != null) return ItemWithdrawOutcome.Refused;
             if (!byPayload && string.IsNullOrEmpty(itemKey)) { reason = "That names no item."; return ItemWithdrawOutcome.Refused; }
             if (VaultDisabled(out reason)) return ItemWithdrawOutcome.Refused;
             if (!Economy.EconomyAccess.CheckAccess(actor, isWithdraw: true, isGuild: true, isItem: true, ctx, out reason))
@@ -1568,6 +1572,9 @@ namespace KMHServerAddon.Features.Guilds
                     planned = Treasury.TreasuryStore.PlanGuildPayloadTake(guildName, fingerprint, qty);
                     if (planned == null || planned.Count == 0)
                     { reason = "Nothing left to withdraw from that row - the guild vault view has been refreshed."; return ItemWithdrawOutcome.Refused; }
+                    if (planned.Sum(p => (long)p.StackCount) < qty) { reason = GuildRowShort; return ItemWithdrawOutcome.Refused; }
+                    if (Treasury.TreasuryStore.ExceedsDeliveryLimit(planned.Select(p => p.StackCount), stackLimitHint))
+                    { reason = Treasury.TreasuryStore.DeliveryTooLarge; return ItemWithdrawOutcome.Refused; }
                     foreach (Items.KmhThingPayload p in planned) value += UnitValue(p.DefName) * p.StackCount;
                 }
                 else
@@ -2179,6 +2186,7 @@ namespace KMHServerAddon.Features.Guilds
             // Live, not stored: authoritative elsewhere, so never carried over from the guild record.
             copy.GuildSilver = Treasury.TreasuryStore.GetGuildSilver(g.Name);
             (copy.GuildItems, copy.GuildPayloads) = Treasury.TreasuryStore.GuildGoodsFor(g.Name);
+            copy.MaxItemWithdrawQty = Treasury.TreasuryHandler.ItemWithdrawLimit();
             copy.PendingDonationsSilver = Treasury.TreasuryStore.PendingGuildDonationTotal(g.Name);
             copy.GuildTreasuryEnabled = !string.Equals(Economy.EconomyAccess.Policy.GuildAccess, "Disabled", StringComparison.OrdinalIgnoreCase);
 

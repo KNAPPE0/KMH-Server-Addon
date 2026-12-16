@@ -93,6 +93,46 @@ namespace KMHServerAddon.Maintenance
                               : "changed in transit: " + string.Join("; ", diff));
             });
 
+            Check("Mail: five stacks of wood show 375 units, retain their full value, and arrive once", () =>
+            {
+                string from = User("s"), to = User("r");
+                try
+                {
+                    var stacks = new List<KmhThingPayload>();
+                    for (int i = 0; i < 5; i++)
+                        stacks.Add(new KmhThingPayload
+                        {
+                            DefName = "WoodLog", StackCount = 75, MarketValue = 3, DisplayLabel = "Wood",
+                            HitPoints = 150, MaxHitPoints = 150, Fidelity = KmhThingPayload.FidelityFull, Splittable = true,
+                            ScribeXml = $"<kmhthing><t Class=\"ThingWithComps\"><def>WoodLog</def><id>WoodLog{i}</id>"
+                                      + $"<pos>({i}, 0, 8)</pos><health>150</health><stackCount>75</stackCount></t></kmhthing>",
+                        });
+                    if (TreasuryStore.DepositPayloads(from, stacks) != 375) return (false, "seed");
+                    long id = MailStore.Send(from, to, "wood", "", 0, null,
+                        new Dictionary<string, int> { { stacks[0].Fingerprint, 375 } }, out _, out _, out string why);
+                    if (id == 0) return (false, "send: " + why);
+                    var totals = MailStore.TotalsOf(id);
+                    var sent = MailStore.BuildView(from);
+                    var inbox = MailStore.BuildView(to).Inbox.Find(m => m.Id == id)?.AttachedPayloads;
+                    var outbox = sent.Outgoing.Find(m => m.Id == id)?.AttachedPayloads;
+                    bool shown = inbox?.Count == 1 && inbox[0].StackCount == 375 && string.IsNullOrEmpty(inbox[0].ScribeXml)
+                              && outbox?.Count == 1 && outbox[0].StackCount == 375;
+                    if (!MailStore.Claim(to, id, out var claimed, out _, out string reason)) return (false, "claim: " + reason);
+                    bool repeated = MailStore.Claim(to, id, out _, out _, out _);
+                    var got = TreasuryStore.StoredPayloadsForTest(to);
+                    bool ok = shown && totals.GearCount == 5 && MailHandler.Describe(totals) == "375 items"
+                           && sent.EscrowedOutPayloadValue == 1125 && MailStore.BuildView(from).EscrowedOutPayloadValue == 0
+                           && claimed.TotalUnits == 375 && !repeated && got.Count == 5 && MailStore.SumStacks(got) == 375
+                           && stacks.TrueForAll(p => got.Exists(g => g.ScribeXml == p.ScribeXml && g.StackCount == 75));
+                    return (ok, $"shown={shown}, {MailHandler.Describe(totals)}, value={sent.EscrowedOutPayloadValue}, delivered={MailStore.SumStacks(got)}");
+                }
+                finally
+                {
+                    MailStore.PurgeUser(from); MailStore.PurgeUser(to);
+                    TreasuryStore.PurgeOwnerForTest(from); TreasuryStore.PurgeOwnerForTest(to);
+                }
+            });
+
             Check("Mail: an inbox or outbox view carries no saved-state blob and only a short inert label", () =>
             {
                 string from = User("s"), to = User("r");

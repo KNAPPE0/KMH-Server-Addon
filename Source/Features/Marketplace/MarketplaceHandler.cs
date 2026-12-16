@@ -58,23 +58,29 @@ namespace KMHServerAddon.Features.Marketplace
             SendTreasurySnapshotTo(client);
         }
 
+        internal static MarketplaceStore.PurchaseQuote? QuoteFrom(KmhEnvelope env)
+            => env?.GetBool("exact_qty") == true
+                ? new MarketplaceStore.PurchaseQuote(env.GetLong("expected_price_milli", -1),
+                    env.GetString("expected_def"), env.GetString("expected_fingerprint"), env.GetLong("expected_listed_ticks", -1))
+                : null;
+
         private static void OnBuy(ServerClient client, KmhEnvelope env)
         {
             string username  = client?.GetData<UserFile>()?.Username;
-            long   listingId = (long)(env?.GetInt("listing_id", 0) ?? 0);
+            long   listingId = env?.GetLong("listing_id", 0) ?? 0;
             int    qty       = env?.GetInt("qty", 0) ?? 0;
 
-            // listing_id is logically long but the envelope int is 32-bit; ids stay well inside Int32 range.
             if (listingId <= 0 || qty <= 0) return;
 
             var op = new Security.KmhOpClaim("mkt.buy", username, env);
             if (!op.Begin()) { SendSnapshotTo(client); SendTreasurySnapshotTo(client); return; }
 
-            if (MarketplaceStore.Buy(username, listingId, qty, out string sellerUsername, out int boughtQty, out int paidSilver, env?.OpId ?? ""))
+            if (MarketplaceStore.Buy(username, listingId, qty, out string sellerUsername, out int boughtQty, out int paidSilver,
+                                     env?.OpId ?? "", QuoteFrom(env)))
             {
                 ServerLog.Info($"Marketplace: {username} bought x{boughtQty} of listing #{listingId} for {paidSilver}s");
                 // The client only said "request sent", and every other value move answers its actor.
-                KmhRouter.Notify(client, "positive", $"Bought x{boughtQty} for {Util.SilverFmt.Format(paidSilver)} - the goods are in your treasury.");
+                KmhRouter.Notify(client, "positive", $"Bought x{boughtQty} for {Util.SilverFmt.Format(paidSilver)}. Delivery goes to your treasury.");
                 SendTreasurySnapshotTo(client);
                 AfterSale(username, sellerUsername);
             }
@@ -92,7 +98,7 @@ namespace KMHServerAddon.Features.Marketplace
         private static void OnCancel(ServerClient client, KmhEnvelope env)
         {
             string username  = client?.GetData<UserFile>()?.Username;
-            long   listingId = (long)(env?.GetInt("listing_id", 0) ?? 0);
+            long   listingId = env?.GetLong("listing_id", 0) ?? 0;
             if (listingId <= 0) return;
 
             if (MarketplaceStore.Cancel(username, listingId))

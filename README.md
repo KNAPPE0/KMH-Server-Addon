@@ -18,7 +18,7 @@
 </p>
 
 <p align="center"><sub>
-  v1.4.0.1 &nbsp;&middot;&nbsp; Windows and Linux (x64) &nbsp;&middot;&nbsp; Docker (preview) &nbsp;&middot;&nbsp; RimWorld Together 26.11.21.1
+  v1.4.0.2 &nbsp;&middot;&nbsp; Windows and Linux (x64) &nbsp;&middot;&nbsp; Docker (preview) &nbsp;&middot;&nbsp; RimWorld Together 26.11.21.1
 </sub></p>
 
 ## Community
@@ -50,7 +50,7 @@ Want to see Colony Nexus in play first? The team runs four servers, all on RimWo
 
 ## Host a server
 
-v1.4.0.1 is published for 64-bit Windows and Linux. Its packages carry .NET 10, so nothing else needs installing.
+v1.4.0.2 is published for 64-bit Windows and Linux. Its packages carry .NET 10, so nothing else needs installing.
 RimWorld Together is never bundled: setup installs the official RimWorld Together server that matches.
 
 🪟 **Windows**: download `Colony-Nexus-Server-Setup.exe`, open it, name the server and start it. No administrator
@@ -74,8 +74,9 @@ SmartScreen may ask you to confirm; compare its SHA-256 with the release's `SHA2
 checks; what the official servers run) and 26.11.2.1 (in-process checks), with 26.10.20.1 supported but not tested for
 this build; for RimWorld 1.6, 26.10.15.1 (tested). Players need the same release as the server.
 
-**Protocol v4:** Colony Nexus v1.4.0.1 (exact build rel-310) admits only rel-310 clients and newer. Client and server
-builds are released as a pair with one build number. Update the server add-on and tell your players to update the
+**Protocol v4:** Colony Nexus v1.4.0.2 (exact build rel-317) admits only rel-317 clients and newer; 1.4.0.1 clients
+(rel-310 and older) are asked to update through the Steam Workshop. Client and server builds are released as a pair
+with one build number. Update the server add-on and tell your players to update the
 Colony Nexus mod; saves and `KMH-Data` stay compatible both ways.
 
 **Players connect** on the game port (TCP 25555 by default) and Colony Nexus's own port (TCP 5099). For players on the
@@ -94,10 +95,10 @@ Sign-in goes through Colony Nexus Global, so **a server must be registered for a
 
 ### Updating
 
-Players need the v1.4.0.1 mod first, because an older one is refused. Update with nobody online, using **Update** in the
+Players need the v1.4.0.2 mod first, because an older one is refused. Update with nobody online, using **Update** in the
 setup program or `KMHServerAddon setup update`: it takes a full backup and keeps the replaced files for `setup
 rollback`. Everything Colony Nexus keeps lives in `KMH-Data/`, separate from RimWorld Together's files, and carries
-over with no wipe. *Updating to 1.4.0.1* in [SETUP.txt](SETUP.txt) has the steps, including going back to 1.4.0, and
+over with no wipe. *Updating to 1.4.0.2* in [SETUP.txt](SETUP.txt) has the steps, including going back, and
 [CHANGELOG.md](CHANGELOG.md) lists every change.
 
 <details>
@@ -145,7 +146,7 @@ The full guide is in the [client mod's README](https://github.com/KNAPPE0/KMH-Pa
 
 **In-game video** (links, and videos posted in any chat, converted into a format every game plays) needs `yt-dlp`,
 `ffmpeg` and `ffprobe`, which belong to others and are fetched rather than shipped. Setup fetches them unless you say no;
-otherwise run `Tools/get-media-tools.ps1` (or `.sh`), also published as `KMH-MediaTools-v1.4.0.1.zip`.
+otherwise run `Tools/get-media-tools.ps1` (or `.sh`), also published as `KMH-MediaTools-v1.4.0.2.zip`.
 
 ## Documentation and support
 
@@ -167,8 +168,8 @@ as [SECURITY.md](SECURITY.md) describes.
 
 ## Development and licensing
 
-Colony Nexus is made by **KNAPPE0 & Esa — World Splice Studios**. v1.4.0.1 is the final planned release built on
-RimWorld Together; future development is moving toward the Worldweave Engine.
+Colony Nexus is made by **KNAPPE0 & Esa — World Splice Studios**. The 1.4 series uses RimWorld Together; future
+development is moving toward the Worldweave Engine.
 
 Colony Nexus is source-available, not open source. You may run the official release and read the source for personal,
 non-commercial study; modifying, forking or redistributing it needs written permission. Extensions that use the public

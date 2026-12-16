@@ -3593,12 +3593,34 @@ namespace KMHServerAddon.Maintenance
                     bool untouched = TreasuryStore.GetPersonalSilver(who) == max + 1000 && Features.Delivery.DeliveryStore.OwedFor(who).Count == 0;
                     var at = Features.Treasury.TreasuryHandler.WithdrawSilverToColony(who, max, out Features.Delivery.OutboundDelivery d);
                     bool landed = at == Features.Treasury.TreasuryHandler.WithdrawOutcome.Delivered && d != null && d.Silver <= max;
-                    int cap = Features.Economy.EconomyConfig.Current.Treasury.MaxItemDepositQtyPerTx;
-                    bool items = cap <= 0 || Features.Treasury.TreasuryHandler.CappedItemQty(cap + 5) == cap;
-                    bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Treasury.TreasuryHandler", "OnWithdrawItem").Contains("CappedItemQty")
-                              && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Guilds.GuildStore", "WithdrawItemFromGuild").Contains("CappedItemQty");
+                    // Item withdrawals over the per-withdrawal limit are refused whole, never shrunk to it; 0 means no limit.
+                    bool items = true;
+                    string snaps = "";
+                    var hadCfg = Features.Economy.EconomyConfig.Current;
+                    try
+                    {
+                        foreach (int limit in new[] { 5_000, 100, 0 })
+                        {
+                            var cfg = new Features.Economy.EconomyConfig();
+                            cfg.Treasury.MaxItemDepositQtyPerTx = limit;
+                            Features.Economy.EconomyConfig.ApplyForTest(cfg);
+                            bool under = Features.Treasury.TreasuryHandler.ItemWithdrawRefusal(limit > 0 ? limit - 1 : 4_999) == null;
+                            bool at2 = Features.Treasury.TreasuryHandler.ItemWithdrawRefusal(limit > 0 ? limit : 5_000) == null;
+                            string why = Features.Treasury.TreasuryHandler.ItemWithdrawRefusal(limit > 0 ? limit + 1 : 5_001);
+                            bool overOk = limit > 0 ? why != null && why.Contains($"({limit})") : why == null;
+                            items &= under && at2 && overOk && Features.Treasury.TreasuryHandler.ItemWithdrawLimit() == limit;
+                            // Clients cap their pickers from the snapshots, so both vaults must carry the live limit.
+                            int own = Features.Treasury.TreasuryStore.GetSnapshotFor(who)?.MaxItemWithdrawQty ?? -1;
+                            int guild = Features.Guilds.GuildStore.CopyForTest(new Features.Guilds.Dto.GuildSnapshot { Name = "kmh-selftest-limit" }).MaxItemWithdrawQty;
+                            items &= own == limit && guild == limit;
+                            snaps += $" {limit}:{own}/{guild}";
+                        }
+                    }
+                    finally { Features.Economy.EconomyConfig.ApplyForTest(hadCfg); }
+                    bool wired = KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Treasury.TreasuryHandler", "OnWithdrawItem").Contains("ItemWithdrawRefusal")
+                              && KmhIlReader.CallsMadeBy("KMHServerAddon.Features.Guilds.GuildStore", "WithdrawItemFromGuild").Contains("ItemWithdrawRefusal");
                     bool ok = over == Features.Treasury.TreasuryHandler.WithdrawOutcome.TooLarge && untouched && landed && items && wired;
-                    return (ok, $"over={over} untouched={untouched} atMax={at} owed={d?.Silver} itemCap={items} itemPathsCapped={wired}");
+                    return (ok, $"over={over} untouched={untouched} atMax={at} owed={d?.Silver} itemCap={items} itemPathsCapped={wired} snapshots{snaps}");
                 }
                 finally
                 {

@@ -51,6 +51,9 @@ namespace KMHServerAddon.Features.Guilds.Dto
         // Wire-only like guild_silver: the vault's goods, full-state stacks grouped and without their saved state.
         [JsonProperty("guild_items")]    public Dictionary<string, int> GuildItems { get; set; } = new Dictionary<string, int>();
         [JsonProperty("guild_payloads")] public List<KMHServerAddon.Items.KmhThingPayload> GuildPayloads { get; set; } = new List<KMHServerAddon.Items.KmhThingPayload>();
+        // Wire-only: the server's per-withdrawal item limit; 0 (left out) means none stated.
+        [JsonProperty("max_item_withdraw_qty", DefaultValueHandling = DefaultValueHandling.Ignore)]
+        public int MaxItemWithdrawQty { get; set; } = 0;
 
         // Visible but not spendable, so it is deliberately excluded from guild_silver.
         [JsonProperty("pending_donations_silver")] public long PendingDonationsSilver { get; set; } = 0;

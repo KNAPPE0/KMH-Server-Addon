@@ -3,6 +3,30 @@
 All notable changes to the KMH: Colony Nexus Server Addon. Versions follow the KMH build number shared with the
 KMH: Colony Nexus client.
 
+## v1.4.0.2, build rel-317
+
+The server build that pairs with client build rel-317. Protocol v4, config schema 8, data and saves are unchanged from rel-310; no wipe.
+
+### Trading
+
+- Vault, guild vault and market rows group stacks that RimWorld would stack, so five 75-unit wood stacks are one row of 375. The grouping is recomputed from each stack's saved state, never from the fingerprint a client sent. Different material, quality, ingredients, mod state, legacy data and indivisible lots stay apart. A withdrawal takes from several stacks, and each keeps its own condition.
+- Market listings carry the lot size and condition range, and a purchase can name an exact amount, price, item and state (`exact_qty`). The server checks all of them under the market lock and refuses a changed order whole. Nothing is charged, taken or delivered. Clients without the exact fields get the old behaviour.
+- An item withdrawal from a personal or guild vault over `Treasury.MaxItemDepositQtyPerTx` (default 5,000; 0 = no limit) is refused whole with a message. Before, it quietly delivered the limit instead of the amount asked for. The limit is sent to clients in the vault snapshot (`max_item_withdraw_qty`) so their pickers stop there. A withdrawal the row can no longer fill exactly takes nothing and refreshes the view.
+- A market reservation interrupted by a stop returns its goods once at the next start. A returned item that fails its safety check is held in recovery (`kmh recover`) instead of being dropped.
+- A row whose stacks include one of unknown condition no longer shows older clients a lower condition than the known stacks have.
+- Mail notices count the units inside attached stacks, and a returned attachment says what came back.
+- Ledger and listing notes describe a take of mixed grades as mixed, instead of naming only the first grade.
+
+### Developer mark
+
+- Global's heartbeat reply now lists the developer accounts it confirmed with Steam (`developers`, Global rel-313+). A chat line from a session Global verified as one of them carries `dev`; a Global that sends no list clears it. Names are never used.
+
+### Builds
+
+- The server admits Colony Nexus 1.4.0.2 clients from build rel-317 on. 1.4.0.1 clients (rel-310 and older) are asked to update through the Steam Workshop. The rel-317 client also plays on rel-310 servers.
+- Build identifiers are 1.4.0.2 and rel-317 (`KmhVersion`, the assembly versions, the setup downloads and the Docker tags `1.4.0.2-rel317` and `1.4.0.2`).
+- Nothing new is needed from Colony Nexus Global; the developer mark appears once Global rel-313 is live.
+
 ## v1.4.0.1, build rel-310
 
 The server build that pairs with client build rel-310. Protocol v4, config, data and saves are unchanged from rel-309; no wipe.

@@ -613,6 +613,7 @@ namespace KMHServerAddon.Features.Global
                 // A request rides the response; answering it is this server's decision, not Global's.
                 KmhDiagnosticsResponder.OnHeartbeatResponse((string)result.Body?["diagnostics_request"]);
                 KmhNetworkBans.OnHeartbeatResponse(result.Body?["banned_accounts"]);
+                KmhDevelopers.OnHeartbeatResponse(result.Body?["developers"]);
                 NoteFederationRevisions(result.Body);
                 KmhModerationNotice.OnHeartbeatResponse(result.Body?["moderation"]);
                 KmhGlobalRegistrar.DropSuperseded(result.Body?["superseded"]);

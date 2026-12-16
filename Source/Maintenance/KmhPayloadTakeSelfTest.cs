@@ -44,6 +44,77 @@ namespace KMHServerAddon.Maintenance
 
             string Who() => "selftest_take_" + Guid.NewGuid().ToString("N").Substring(0, 8);
 
+            Check("Payload deposit: reserve slots for the maximum accepted stack count, not every unit", () =>
+            {
+                string who = Who();
+                try
+                {
+                    int room = TreasuryHandler.MaxPayloadsPerDeposit;
+                    TreasuryStore.SeedSavedForTest(who, "", TreasuryStore.MaxPayloadStacksPerVault - room, pending: false);
+                    // One more unit than slots, below the separate new-player value cap.
+                    bool fits = TreasuryHandler.ItemPreflightForTest(who, "WoodLog", room + 1, true, out string why, out _);
+                    TreasuryStore.SeedSavedForTest(who, "", 1, pending: true);
+                    bool full = !TreasuryHandler.ItemPreflightForTest(who, "WoodLog", room + 1, true, out _, out _);
+                    bool small = TreasuryHandler.ItemPreflightForTest(who, "WoodLog", 1, true, out _, out _);
+                    return (fits && full && small, $"fits={fits} ({why}) stopped={full} small={small}");
+                }
+                finally { TreasuryStore.PurgeOwnerForTest(who); }
+            });
+
+            Check("Payload delivery: reject 1,001 separate stacks before any debit or marker, allow exactly 1,000", () =>
+            {
+                string who = Who();
+                try
+                {
+                    var lots = Enumerable.Range(1, 1_001).Select(i => new KmhThingPayload
+                    {
+                        DefName = "WoodLog", StackCount = 1, Fingerprint = "fp" + i, Fidelity = KmhThingPayload.FidelityFull,
+                        ScribeXml = "<kmhthing><t><def>WoodLog</def></t></kmhthing>"
+                    }).ToList();
+                    if (TreasuryStore.DepositPayloads(who, lots) != 1_001) return (false, "seed");
+                    var over = TreasuryStore.WithdrawPayloadsForDelivery(who, "fp1", 1_001, "take", "refund", 0, out bool blocked, out _);
+                    bool untouched = over == null && blocked && PendingTakeCount(who) == 0
+                        && TreasuryStore.StoredPayloadsForTest(who).Count == 1_001;
+                    var at = TreasuryStore.WithdrawPayloadsForDelivery(who, "fp1", 1_000, "take", "refund", 75, out bool refused, out _);
+                    bool exact = !refused && at?.Count == 1_000 && PendingTakeCount(who) == 1
+                        && TreasuryStore.StoredPayloadsForTest(who).Count == 1;
+                    return (untouched && exact, $"untouched={untouched} exact={exact}");
+                }
+                finally { TreasuryStore.PurgeOwnerForTest(who); }
+            });
+
+            Check("Payload delivery: an amount the row cannot make exactly (too few units, or lots that cannot reach it) takes nothing", () =>
+            {
+                string who = Who();
+                try
+                {
+                    var lots = new[] { "lotA", "lotB" }.Select(fp => new KmhThingPayload
+                    {
+                        DefName = "WoodLog", StackCount = 75, Fingerprint = fp, Fidelity = KmhThingPayload.FidelityFull,
+                        ScribeXml = "<kmhthing><t><def>WoodLog</def></t></kmhthing>"
+                    }).ToList();
+                    if (TreasuryStore.DepositPayloads(who, lots) != 150) return (false, "seed");
+                    var odd = TreasuryStore.WithdrawPayloadsForDelivery(who, "lotA", 100, "take1", "refund1", 0, out _, out bool shortLot);
+                    var more = TreasuryStore.WithdrawPayloadsForDelivery(who, "lotA", 151, "take2", "refund2", 0, out _, out bool shortRow);
+                    bool untouched = odd == null && more == null && shortLot && shortRow && PendingTakeCount(who) == 0
+                        && TreasuryStore.StoredPayloadsForTest(who).Sum(p => p.StackCount) == 150;
+                    var all = TreasuryStore.WithdrawPayloadsForDelivery(who, "lotA", 150, "take3", "refund3", 0, out _, out bool shortAll);
+                    bool exact = !shortAll && all != null && all.Sum(p => p.StackCount) == 150
+                        && TreasuryStore.StoredPayloadsForTest(who).Count == 0;
+                    return (untouched && exact, $"untouched={untouched} (lot={shortLot} row={shortRow}) exact={exact}");
+                }
+                finally { TreasuryStore.PurgeOwnerForTest(who); }
+            });
+
+            Check("Payload delivery: round each portion separately and never let a client hint bypass the stack cap", () =>
+            {
+                bool fits = !TreasuryStore.ExceedsDeliveryLimit(new[] { 2_997, 3 }, 3);
+                bool split = TreasuryStore.ExceedsDeliveryLimit(new[] { 2_998, 2 }, 3);
+                bool bounded = TreasuryStore.ExceedsDeliveryLimit(Enumerable.Repeat(1, 1_001), int.MaxValue);
+                bool wide = TreasuryStore.ExceedsDeliveryLimit(new[] { int.MaxValue }, 75);
+                return (fits && split && bounded && wide, $"fits={fits} split={split} bounded={bounded} wide={wide}");
+            });
+
             Check("Payload take: the vault records what left, in the commit that removed it", () =>
             {
                 string who = Who();

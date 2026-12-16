@@ -221,7 +221,7 @@ namespace KMHServerAddon.Features.Treasury
                     taken += units;
                 }
                 RecordTransactionLocked(v, actor, TreasuryTransaction.KindWithdraw, taken,
-                    Items.KmhItemSafety.DescribeStateForLedger(granted[0]), note);
+                    Items.KmhItemSafety.DescribeTakeForLedger(granted, taken), note);
                 AddMarkerLocked(v, marker);
                 if (!CommitLocked(guildName, before)) return null;
             }
@@ -453,6 +453,7 @@ namespace KMHServerAddon.Features.Treasury
                 // Always the caller's own vault: guild vaults are reached by name, never through this.
                 copy.CanDeposit  = true;
                 copy.CanWithdraw = true;
+                copy.MaxItemWithdrawQty = TreasuryHandler.ItemWithdrawLimit();
                 copy.Revision    = Util.KmhSnapshotRevision.Next();
 
                 return copy;
@@ -656,7 +657,7 @@ namespace KMHServerAddon.Features.Treasury
                                                                         string refundMarker = null)
         {
             if (string.IsNullOrEmpty(marker)) return null;
-            return WithdrawPayloadsInternal(username, fingerprint, qty, marker, note, refundMarker);
+            return WithdrawPayloadsInternal(username, fingerprint, qty, marker, note, out _, refundMarker, null, out _);
         }
 
         // Recovery reads the marker, not the ledger's intent, so a crash before the ledger write cannot mint or lose a refund.
@@ -689,7 +690,7 @@ namespace KMHServerAddon.Features.Treasury
                 return _vaults.TryPeek(ownerKey, out TreasurySnapshot v) && IsAppliedMarkerLocked(v, marker);
         }
 
-        // Goods coming back into a vault, a ledger line each; invalid payloads are skipped. Caller holds _lock and commits.
+        // Goods coming back into a vault. Caller holds _lock and commits.
         private static void AddGoodsLocked(TreasurySnapshot v, string actor, IDictionary<string, int> items,
                                            IEnumerable<Items.KmhThingPayload> payloads, string why, string note)
         {
@@ -702,13 +703,27 @@ namespace KMHServerAddon.Features.Treasury
                     RecordTransactionLocked(v, actor, TreasuryTransaction.KindDeposit, kv.Value, kv.Key, note);
                 }
             if (payloads != null)
-                foreach (Items.KmhThingPayload p in payloads)
-                {
-                    if (p == null || !Items.KmhItemSafety.ValidatePayload(p)) continue;
-                    AddPayloadLocked(v, p);
-                    RecordTransactionLocked(v, actor, TreasuryTransaction.KindDeposit, p.StackCount,
-                        Items.KmhItemSafety.DescribeStateForLedger(p), note);
-                }
+                AddValidatedPayloadsLocked(v, actor, payloads.Where(Items.KmhItemSafety.ValidatePayload).ToList(), note);
+        }
+
+        // Count only this operation's incoming units. Keep individual stacks and fingerprints for
+        // grants and rollback. A second deposit, even in the same tick, gets its own activity.
+        private static void AddValidatedPayloadsLocked(TreasurySnapshot v, string actor,
+            List<Items.KmhThingPayload> payloads, string note)
+        {
+            // Read quantities before insertion can fold another stack into the first one.
+            foreach (var row in PayloadActivity(payloads))
+                RecordTransactionLocked(v, actor, TreasuryTransaction.KindDeposit, row.Units, row.Label, note);
+            foreach (var p in payloads) AddPayloadLocked(v, p);
+        }
+
+        private static IEnumerable<(long Units, string Label)> PayloadActivity(IEnumerable<Items.KmhThingPayload> payloads)
+        {
+            foreach (var group in payloads.GroupBy(Items.KmhItemSafety.DisplayKey, StringComparer.Ordinal))
+            {
+                long units = group.Sum(p => (long)p.StackCount);
+                yield return (units, Items.KmhItemSafety.DescribeTakeForLedger(group.ToList(), units));
+            }
         }
 
         // Dedup marker written in the SAME commit as the balance, so a replayed compensation cannot pay twice or half-apply.
@@ -761,32 +776,66 @@ namespace KMHServerAddon.Features.Treasury
 
         // Null when nothing matches; a blob instance is atomic while a metadata stack can split.
         public static List<Items.KmhThingPayload> WithdrawPayloads(string username, string fingerprint, int qty, string note = "")
-            => WithdrawPayloadsInternal(username, fingerprint, qty, null, note);
+            => WithdrawPayloadsInternal(username, fingerprint, qty, null, note, out _, null, null, out _);
+
+        // Mirrors ColonyGoods.PayloadsTooLarge. Every saved payload needs at least one stack.
+        // A client that knows its local definition can only increase this estimate, never waive the cap.
+        internal const int MaxStacksPerDelivery = 1_000;
+        internal const string DeliveryTooLarge =
+            "That withdrawal exceeds 1,000 stacks per delivery. Nothing was taken. Choose a smaller quantity.";
+
+        internal static bool ExceedsDeliveryLimit(IEnumerable<int> counts, int stackLimitHint)
+        {
+            long stacks = 0;
+            foreach (int units in counts)
+            {
+                stacks += 1 + (stackLimitHint > 0 ? (Math.Max(1L, units) - 1) / stackLimitHint : 0);
+                if (stacks > MaxStacksPerDelivery) return true;
+            }
+            return false;
+        }
+
+        // A player's withdrawal: exactly qty units or nothing (rowShort when the row now holds fewer, or its lots cannot make qty).
+        internal static List<Items.KmhThingPayload> WithdrawPayloadsForDelivery(string username, string fingerprint, int qty,
+            string marker, string refundMarker, int stackLimitHint, out bool tooLarge, out bool rowShort)
+        {
+            tooLarge = false; rowShort = false;
+            if (string.IsNullOrEmpty(marker) || string.IsNullOrEmpty(refundMarker)) return null;
+            return WithdrawPayloadsInternal(username, fingerprint, qty, marker, "", out tooLarge, refundMarker, stackLimitHint, out rowShort);
+        }
 
         private static List<Items.KmhThingPayload> WithdrawPayloadsInternal(string username, string fingerprint, int qty,
-                                                                           string marker, string note,
-                                                                           string refundMarker = null)
+            string marker, string note, out bool tooLarge, string refundMarker, int? deliveryStackLimit, out bool rowShort)
         {
+            tooLarge = false; rowShort = false;
             if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(fingerprint) || qty <= 0) return null;
             string ownerKey = ResolveOwnerKeyFor(username);
             List<Items.KmhThingPayload> granted = new List<Items.KmhThingPayload>();
             lock (_lock)
             {
                 // Under the lock that takes the goods, so the same marker can never take them twice.
-                if (!string.IsNullOrEmpty(marker) && _vaults.TryPeek(ownerKey, out TreasurySnapshot known) && IsAppliedMarkerLocked(known, marker))
+                if (!_vaults.TryPeek(ownerKey, out TreasurySnapshot known)
+                    || (!string.IsNullOrEmpty(marker) && IsAppliedMarkerLocked(known, marker))) return null;
+                var plan = PlanPayloadTakeLocked(known.ItemPayloads, fingerprint, qty);
+                if (plan.Count == 0) return null;
+                // Checked under the lock that debits: stock taken a moment ago is a refusal, not a smaller delivery.
+                if (deliveryStackLimit.HasValue && plan.Sum(p => (long)p.Units) < qty) { rowShort = true; return null; }
+                if (deliveryStackLimit.HasValue && ExceedsDeliveryLimit(plan.Select(p => p.Units), deliveryStackLimit.Value))
+                {
+                    tooLarge = true;
                     return null;
+                }
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
                 TreasurySnapshot v = GetOrCreateLocked(ownerKey, isGuildOwned: false);
 
-                foreach ((Items.KmhThingPayload e, int units) in PlanPayloadTakeLocked(v.ItemPayloads, fingerprint, qty))
+                foreach ((Items.KmhThingPayload e, int units) in plan)
                 {
                     if (units >= e.StackCount) { granted.Add(e); v.ItemPayloads.Remove(e); }
                     else { granted.Add(Clone(e, units)); e.StackCount -= units; }
                 }
-                if (granted.Count == 0) return null;
                 int taken = 0; foreach (var g in granted) taken += g.StackCount;
                 RecordTransactionLocked(v, username, TreasuryTransaction.KindWithdraw, taken,
-                    Items.KmhItemSafety.DescribeStateForLedger(granted[0]), note);
+                    Items.KmhItemSafety.DescribeTakeForLedger(granted, taken), note);
                 if (!string.IsNullOrEmpty(marker))
                 {
                     AddMarkerLocked(v, marker);
@@ -809,7 +858,7 @@ namespace KMHServerAddon.Features.Treasury
             return granted;
         }
 
-        // One displayed row is one exact state, so a take drains only stacks identical to the one the row names.
+        // A take can only drain the same set of stacks that contributed to the displayed row.
         private static List<(Items.KmhThingPayload Stack, int Units)> PlanPayloadTakeLocked(List<Items.KmhThingPayload> stacks,
                                                                                          string fingerprint, int qty)
         {
@@ -912,7 +961,7 @@ namespace KMHServerAddon.Features.Treasury
                      : new List<Items.KmhThingPayload>();
         }
 
-        // Display only: stacks of one exact state share a row; two saved states never do, or a take would drain both.
+        // Group copies with the same key used by the withdrawal planner. Never replace the originals.
         internal static List<Items.KmhThingPayload> GroupForDisplay(List<Items.KmhThingPayload> src)
         {
             var outList = new List<Items.KmhThingPayload>();
@@ -935,7 +984,19 @@ namespace KMHServerAddon.Features.Treasury
                 outList.Add(copy);   // the first row of a group represents it and carries its fingerprint
             }
             // Every stack a take may draw from: a row of mixed freshness shows its range, not its first stack's.
-            foreach (Items.KmhThingPayload row in outList) row.Facts = Items.KmhItemFacts.Of(members[row]);
+            foreach (var row in outList)
+            {
+                var group = members[row];
+                row.Facts = Items.KmhItemFacts.ForGroup(group);
+                // Older clients show one condition. Use the weighted value on the wire copy only.
+                // Only stacks with a known condition count; an unknown one (-1) would drag the average down.
+                if (row.Facts?.HpMin >= 0)
+                {
+                    var known = group.Where(p => p.HitPoints >= 0).ToList();
+                    double units = known.Sum(p => (double)p.StackCount);
+                    if (units > 0) row.HitPoints = (int)Math.Round(known.Sum(p => (double)p.HitPoints * p.StackCount) / units);
+                }
+            }
             return outList;
         }
 
@@ -968,7 +1029,9 @@ namespace KMHServerAddon.Features.Treasury
                 foreach (Items.KmhThingPayload e in v.ItemPayloads)
                     if (Items.KmhItemSafety.CanSafelyMerge(e, payload)) { e.StackCount = Util.KmhSafe.AddSaturating(e.StackCount, payload.StackCount); return; }
 
-            v.ItemPayloads.Add(payload);
+            // A later fold may grow this stack. The pending deposit or escrow still
+            // needs its original quantities for replay, audit and rollback.
+            v.ItemPayloads.Add(Clone(payload, payload.StackCount));
         }
 
         public static int CompactFungiblePayloads()
@@ -991,7 +1054,9 @@ namespace KMHServerAddon.Features.Treasury
                         bool merged = false;
                         if (p.Mergeable)
                             foreach (Items.KmhThingPayload e in outList)
-                                if (Items.KmhItemSafety.CanMergeFungible(e, p))
+                                // Background compaction must not change the condition of old deposits.
+                                if (e.HitPoints == p.HitPoints && e.RotProgressTicks == p.RotProgressTicks
+                                    && Items.KmhItemSafety.CanMergeFungible(e, p))
                                 { Items.KmhItemSafety.MergeFungible(e, p); merged = true; mergedHere++; break; }
                         if (!merged) outList.Add(p);
                     }
@@ -1041,7 +1106,7 @@ namespace KMHServerAddon.Features.Treasury
                 {
                     int taken = 0; foreach (var g in granted) taken += g.StackCount;
                     RecordTransactionLocked(v, username, TreasuryTransaction.KindWithdraw, taken,
-                        Items.KmhItemSafety.DescribeStateForLedger(granted[0]), note);
+                        Items.KmhItemSafety.DescribeTakeForLedger(granted, taken), note);
                     if (!string.IsNullOrEmpty(marker))
                     {
                         AddMarkerLocked(v, marker);
@@ -1090,7 +1155,7 @@ namespace KMHServerAddon.Features.Treasury
         }
 
         // Moves the claimer's goods to the poster's vault in ONE commit with the marker on both: a crash leaves them on one
-        // side, never neither, and a retry moves nothing. Compact stacks first, else full-state payloads; all of qty or none.
+        // side, never neither, and a retry moves nothing. Prefer a single source, then combine both for the exact quantity.
         public static bool HandOverMatchingOnce(string from, string to, string defName, int minQuality, int qty, string marker,
                                                 string note, out bool alreadyHandedOver,
                                                 out List<KeyValuePair<string, int>> movedCompact,
@@ -1110,8 +1175,6 @@ namespace KMHServerAddon.Features.Treasury
                     || (_vaults.TryGetValue(toKey, out TreasurySnapshot already) && IsAppliedMarkerLocked(already, marker)))
                 { alreadyHandedOver = true; return true; }
                 if (!_vaults.TryGetValue(fromKey, out TreasurySnapshot src)) return false;
-                TreasurySnapshot before = RollbackPointLocked(fromKey);
-                var others = new Dictionary<string, TreasurySnapshot> { { toKey, RollbackPointLocked(toKey) } };
 
                 List<KeyValuePair<string, int>> plan = PlanMatchingLocked(src, defName, minQuality, qty, "");
                 var takes = new List<(Items.KmhThingPayload Entry, int Count)>();
@@ -1129,9 +1192,27 @@ namespace KMHServerAddon.Features.Treasury
                             case Items.KmhItemService.TakeKind.Split: takes.Add((e, rem)); rem = 0; break;
                         }
                     }
-                    if (rem > 0) return false;
+                    // Site payouts can be compact while player deposits of the same def hold saved stacks.
+                    // Plan the shortfall only. No part is debited until both legs are accounted for.
+                    if (rem > 0)
+                    {
+                        if (rem == qty) return false;
+                        plan = PlanMatchingLocked(src, defName, minQuality, rem, "");
+                        if (plan == null) return false;
+                    }
                 }
 
+                if (already != null && plan != null)
+                {
+                    int keys = already.Items.Count;
+                    foreach (var kv in plan)
+                    {
+                        if (!already.Items.TryGetValue(kv.Key, out int held) && ++keys > MaxItemKeysPerVault) return false;
+                        if (PassesCeiling(already, held, kv.Value, "quest delivery")) return false;
+                    }
+                }
+                TreasurySnapshot before = RollbackPointLocked(fromKey);
+                var others = new Dictionary<string, TreasurySnapshot> { { toKey, RollbackPointLocked(toKey) } };
                 TreasurySnapshot dst = GetOrCreateLocked(toKey, isGuildOwned: false);
                 if (plan != null)
                     foreach (KeyValuePair<string, int> kv in plan)
@@ -1148,11 +1229,15 @@ namespace KMHServerAddon.Features.Treasury
                 {
                     Items.KmhThingPayload moved = count >= e.StackCount ? e : Clone(e, count);
                     if (count >= e.StackCount) src.ItemPayloads.Remove(e); else e.StackCount -= count;
-                    AddPayloadLocked(dst, moved);
-                    RecordTransactionLocked(src, from, TreasuryTransaction.KindWithdraw, count, Items.KmhItemSafety.DescribeStateForLedger(moved), note);
-                    RecordTransactionLocked(dst, to, TreasuryTransaction.KindDeposit, count, Items.KmhItemSafety.DescribeStateForLedger(moved), note);
                     movedPayloads.Add(moved);
                 }
+                // Count a row before crediting the destination, which may merge it into existing stock.
+                foreach (var row in PayloadActivity(movedPayloads))
+                {
+                    RecordTransactionLocked(src, from, TreasuryTransaction.KindWithdraw, row.Units, row.Label, note);
+                    RecordTransactionLocked(dst, to, TreasuryTransaction.KindDeposit, row.Units, row.Label, note);
+                }
+                foreach (var moved in movedPayloads) AddPayloadLocked(dst, moved);
                 AddMarkerLocked(src, marker);
                 AddMarkerLocked(dst, marker);
                 _handOvers[marker] = DateTime.UtcNow.Ticks;
@@ -1239,12 +1324,8 @@ namespace KMHServerAddon.Features.Treasury
             {
                 TreasurySnapshot before = RollbackPointLocked(ownerKey);
                 TreasurySnapshot v = GetOrCreateLocked(ownerKey, isGuildOwned: false);
-                foreach (Items.KmhThingPayload p in valid)
-                {
-                    AddPayloadLocked(v, p);
-                    RecordTransactionLocked(v, username, TreasuryTransaction.KindDeposit, p.StackCount, Items.KmhItemSafety.DescribeStateForLedger(p), note);
-                    units += p.StackCount;
-                }
+                foreach (var p in valid) units += p.StackCount;
+                AddValidatedPayloadsLocked(v, username, valid, note);
                 if (!CommitLocked(ownerKey, before)) return 0;
             }
             RaiseChanged(ownerKey, note);
@@ -1301,13 +1382,15 @@ namespace KMHServerAddon.Features.Treasury
         }
 
         internal static void SeedSavedForTest(string username, string blob, int copies, bool pending)
+            => SeedSavedForTest(username, Enumerable.Range(0, copies).Select(_ =>
+                new Items.KmhThingPayload { DefName = "Steel", ScribeXml = blob, StackCount = 1 }).ToList(), pending);
+
+        internal static void SeedSavedForTest(string username, List<Items.KmhThingPayload> stacks, bool pending)
         {
             string ownerKey = ResolveOwnerKeyFor(username);
             lock (_lock)
             {
                 TreasurySnapshot v = GetOrCreateLocked(ownerKey, false);
-                var stacks = new List<Items.KmhThingPayload>();
-                for (int i = 0; i < copies; i++) stacks.Add(new Items.KmhThingPayload { DefName = "Steel", ScribeXml = blob, StackCount = 1 });
                 if (pending) v.PendingDeposits.Add(new Dto.PendingDeposit { TxnId = "selftest-saved", Payloads = stacks });
                 else v.ItemPayloads.AddRange(stacks);
             }

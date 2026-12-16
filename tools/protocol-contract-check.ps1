@@ -253,6 +253,9 @@ function Get-MethodBody([string]$path, [string]$sig) {
     return $null
 }
 
+# What both sides add to the shared kind test before two stacks may merge.
+$mergeTail = ' && a.MaxHitPoints == b.MaxHitPoints && a.SchemaVersion == b.SchemaVersion && a.Legacy == b.Legacy && a.Fidelity == b.Fidelity && (long)a.StackCount + b.StackCount <= int.MaxValue && SameMergeState(a.ScribeXml, b.ScribeXml)'
+
 $mirrored = @(
     @{ A = (Join-Path $serverSrc 'SubProtocol\KmhFrameCodec.cs'); B = (Join-Path $clientSrc 'SubProtocol\KmhFrameCodec.cs')
        Sig = 'public static byte[] Frame(byte[] body, bool compressed)'
@@ -300,11 +303,8 @@ $mirrored = @(
     # The server splits its merge rule so a deposit record, which keeps no blob, can still find its stack.
     @{ A = (Join-Path $serverSrc 'Items\KmhItemSafety.cs');      B = (Join-Path $clientSrc 'Items\KmhThingCapture.cs')
        Sig = 'public static bool SameFungibleKind(KmhThingPayload a, KmhThingPayload b)'; SigB = 'internal static bool CanMergeFungible(KmhThingPayload a, KmhThingPayload b)'
-       TailB = ' && SameMergeState(a.ScribeXml, b.ScribeXml)'
+       TailB = $mergeTail
        Why = 'the client would show stacks merged that the vault keeps apart, or the reverse' }
-    @{ A = (Join-Path $serverSrc 'Items\KmhItemSafety.cs');      B = (Join-Path $clientSrc 'Items\KmhThingCapture.cs')
-       Sig = 'private static readonly System.Text.RegularExpressions.Regex PerStackElement'
-       Why = 'one side would fold food with different ingredients that the other keeps apart' }
     @{ A = (Join-Path $serverSrc 'Items\KmhItemSafety.cs');      B = (Join-Path $clientSrc 'Items\KmhThingCapture.cs')
        Sig = 'private static long WeightedAvg(long a, long ca, long b, long cb)'
        Why = 'a merged stack''s wear would differ between the board and the vault' }
@@ -356,8 +356,22 @@ foreach ($m in $mirrored) {
     if ($ba -cne $bb) { Bad "$short differs between repos - $($m.Why)"; $mirrorBad = $true }
 }
 $srvMerge = Get-MethodBody (Join-Path $serverSrc 'Items\KmhItemSafety.cs') 'public static bool CanMergeFungible(KmhThingPayload a, KmhThingPayload b)'
-if ($srvMerge -cnotmatch '=> SameFungibleKind\(a, b\) && SameMergeState\(a\.ScribeXml, b\.ScribeXml\);$') {
-    Bad "CanMergeFungible (server) is no longer SameFungibleKind && SameMergeState - the vault would merge stacks the client keeps apart"; $mirrorBad = $true
+if ($null -eq $srvMerge -or -not $srvMerge.EndsWith('=> SameFungibleKind(a, b)' + $mergeTail + ';', [StringComparison]::Ordinal)) {
+    Bad "CanMergeFungible (server) is no longer SameFungibleKind plus the client's merge conditions - the vault would merge stacks the client keeps apart"; $mirrorBad = $true
+}
+# The per-stack fields a merge ignores (count, wear, place, spawn time) must be the same set on both sides.
+function Get-MergeIgnoredFields([string]$body) {
+    if ($null -eq $body) { return $null }
+    $m = [regex]::Match($body, 'foreach \([^)]*\bfield in [^)]*\.Elements\(\)\.ToList\(\)\)(.*?)field\.Remove\(\);')
+    if (-not $m.Success) { return $null }
+    return @([regex]::Matches($m.Groups[1].Value, '"(\w+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+}
+$srvFields = Get-MergeIgnoredFields (Get-MethodBody (Join-Path $serverSrc 'Items\KmhItemSafety.cs') 'private static string StateOf(string xml, StateKind kind)')
+$cliFields = Get-MergeIgnoredFields (Get-MethodBody (Join-Path $clientSrc 'Items\KmhThingCapture.cs') 'private static string MergeStateOf(string xml)')
+if ($null -eq $srvFields -or $null -eq $cliFields -or $srvFields.Count -eq 0) {
+    Bad "could not read the per-stack fields a merge ignores on one side - verify that mirror by hand (this check read nothing)"; $mirrorBad = $true
+} elseif (($srvFields -join ',') -cne ($cliFields -join ',')) {
+    Bad ("the per-stack fields a merge ignores differ (server: " + ($srvFields -join ',') + "; client: " + ($cliFields -join ',') + ") - one side would fold food with different ingredients that the other keeps apart"); $mirrorBad = $true
 }
 if (-not $mirrorBad) { Good "$($mirrored.Count) id/key-producing mirror(s) byte-identical across repos" }
 
@@ -2056,10 +2070,20 @@ else {
         'DepositPayload', 'WithdrawPayloads', 'TryWithdrawMatchingPayloads',
         'BeginPendingDeposit', 'BeginPendingGuildDonation', 'ConfirmDeposits', 'ReconcileDeposits')
     $uncommitted = @()
-    foreach ($m in $valuePaths) {
-        $start = -1
-        for ($i = 0; $i -lt $tLines.Count; $i++) {
-            if ($tLines[$i] -match ("(public|internal)\s+static\s+[\w<>,\.\(\)\s\[\]]+\s" + [regex]::Escape($m) + "\s*\(")) { $start = $i; break }
+    foreach ($path in $valuePaths) {
+        # A one-line "=> Other(...)" path is judged by the method it hands to; brace counting alone would read whatever follows it.
+        $m = $path; $hops = 0
+        while ($true) {
+            $start = -1
+            for ($i = 0; $i -lt $tLines.Count; $i++) {
+                if ($tLines[$i] -match ("(public|internal|private)\s+static\s+[\w<>,\.\(\)\s\[\]]+\s" + [regex]::Escape($m) + "\s*\(")) { $start = $i; break }
+            }
+            if ($start -lt 0) { break }
+            $head = ''
+            for ($i = $start; $i -lt $tLines.Count -and $tLines[$i] -notmatch '\{'; $i++) { $head += $tLines[$i] + ' '; if ($tLines[$i] -match ';') { break } }
+            $next = [regex]::Match($head, '=>\s*(\w+)\s*\(')
+            if (-not $next.Success -or $hops -ge 3) { break }
+            $m = $next.Groups[1].Value; $hops++
         }
         if ($start -lt 0) { Warn "$m not found in TreasuryStore - was it renamed?"; continue }
         $depth = 0; $seen = $false; $body = ''
@@ -2071,7 +2095,7 @@ else {
             if ($seen -and $depth -le 0) { break }
         }
         # The result must be acted on: a discarded CommitLocked is as silent as a void save, so only !CommitLocked counts.
-        if ($body -notmatch '!CommitLocked\(') { $uncommitted += $m }
+        if ($body -notmatch '!CommitLocked\(') { $uncommitted += $path }
     }
     if ($uncommitted.Count -gt 0) {
         Bad ('these Treasury value paths do not refuse on a failed commit: ' + ($uncommitted -join ', '))

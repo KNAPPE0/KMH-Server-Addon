@@ -214,7 +214,7 @@ namespace KMHServerAddon.Features.Guilds
             { op.Release(); KmhRouter.Notify(client, "negative", "Withdraw is on a short cooldown - try again in a moment."); return; }
 
             switch (GuildStore.WithdrawItemFromGuild(actor, itemKey, fingerprint, qty, Features.Economy.EconomyContext.FromEnvelope(env),
-                                                     out string reason, out Delivery.OutboundDelivery delivery))
+                                                     out string reason, out Delivery.OutboundDelivery delivery, env?.GetInt("stack_limit_hint") ?? 0))
             {
                 case GuildStore.ItemWithdrawOutcome.Delivered:
                     _lastWithdrawTicks["item|" + actor] = now;

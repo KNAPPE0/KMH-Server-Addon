@@ -79,17 +79,20 @@ namespace KMHServerAddon.Features.Marketplace
                     long listingId = MarketplaceStore.Post(seller, Steel, 10, 10, "public", 0, out string postWhy);
                     if (listingId == 0) { r.Add((name, false, "post: " + postWhy)); continue; }
                     int bought = 0, interrupted = 0;
-                    bool closed;
+                    bool closed, blockedFull = false;
                     MarketplaceStore.AtStorePhaseForTest = p =>
                     {
                         if (p != "cancel-recorded" && p != "expiry-recorded") return;
                         if (interrupted++ > 0) return;
+                        blockedFull = !MarketplaceStore.Buy(buyer, listingId, 10, out _, out _, out _);
                         MarketplaceStore.Buy(buyer, listingId, 9, out _, out bought, out _);
                     };
                     try { closed = expire ? MarketplaceStore.ExpireListing(listingId, out _, out _, out _) : MarketplaceStore.Cancel(seller, listingId); }
                     finally { MarketplaceStore.AtStorePhaseForTest = null; }
 
                     int sellerItems = ItemsOf(seller), buyerItems = ItemsOf(buyer), listed = ItemsInListing(seller, listingId);
+                    r.Add(($"Marketplace: a full sale cannot remove a listing while its {(expire ? "expiry" : "cancellation")} refund is being recorded",
+                        blockedFull && buyerItems == 9, $"blocked={blockedFull}, buyer received {buyerItems}"));
                     bool ok = closed && bought == 9 && sellerItems + buyerItems + listed == 10 && buyerItems == 9 && sellerItems == 1;
                     r.Add((name, ok, $"bought {bought}; seller {sellerItems} + buyer {buyerItems} + still listed {listed} = {sellerItems + buyerItems + listed} of 10"));
                 }
@@ -235,6 +238,30 @@ namespace KMHServerAddon.Features.Marketplace
             Phase("paid",      "after the seller is paid, before the goods are delivered");
             Phase("delivered", "after the goods are delivered, before the record is closed");
             Phase("",          "nowhere (the sale completes)");
+
+            {
+                const string name = "Marketplace restart: an interrupted reservation returns its valid goods and holds an invalid one in recovery, once";
+                string seller = User("s");
+                try
+                {
+                    Items.KmhThingPayload Lot(string def, string blobDef) => new Items.KmhThingPayload
+                    {
+                        DefName = def, StackCount = 5, Fingerprint = "fp-" + def + blobDef, Fidelity = Items.KmhThingPayload.FidelityFull,
+                        ScribeXml = $"<kmhthing><t><def>{blobDef}</def></t></kmhthing>"
+                    };
+                    string tx = "selftest-reserve-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                    for (int boot = 0; boot < 2; boot++)
+                    {
+                        MarketplaceStore.PlantPendingReserveForTest(seller, tx, new List<Items.KmhThingPayload> { Lot("WoodLog", "WoodLog"), Lot("Steel", "WoodLog") });
+                        MarketplaceStore.RecoverPendingReserves();
+                    }
+                    int stored = TreasuryStore.StoredPayloadsForTest(seller).Sum(p => p.StackCount);
+                    (long _, int held) = Recovery.RecoveryStore.HeldTotalsForTest(seller);
+                    r.Add((name, stored == 5 && held == 5, $"in vault {stored}, held {held}"));
+                }
+                catch (Exception ex) { r.Add((name, false, $"threw: {ex.Message}")); }
+                finally { TreasuryStore.PurgeOwnerForTest(seller); Recovery.RecoveryStore.ClearUser(seller); }
+            }
 
             {
                 const string name = "Marketplace restart: units a refused charge put back, in a listing the disk never took, come back at boot";
@@ -649,7 +676,161 @@ namespace KMHServerAddon.Features.Marketplace
                 }
             }
 
+            StackPurchases(r);
+            ReplayReserveRefund(r, saved: false);
+            ReplayReserveRefund(r, saved: true);
             return r;
+        }
+
+        private static Items.KmhThingPayload SavedWood(int i) => new Items.KmhThingPayload
+        {
+            DefName = "WoodLog", DisplayLabel = "Wood", StackCount = 75, Splittable = true,
+            HitPoints = 123, MaxHitPoints = 150, Fidelity = Items.KmhThingPayload.FidelityFull,
+            ScribeXml = $"<kmhthing><t><def>WoodLog</def><id>WoodLog{i}</id><pos>({i}, 0, 2)</pos>"
+                + "<health>123</health><stackCount>75</stackCount></t></kmhthing>"
+        };
+
+        // A second interruption can leave both the seller's credit and the original reserve on disk.
+        private static void ReplayReserveRefund(List<(string, bool, string)> r, bool saved)
+        {
+            string name = $"Marketplace restart: interrupted {(saved ? "saved wood" : "compact steel")} refund lands once";
+            string seller = User("s"), buyer = User("b");
+            int Units(string user) => saved ? Items.KmhPayloadEscrow.TotalUnits(TreasuryStore.StoredPayloadsForTest(user)) : ItemsOf(user);
+            void Interrupt(string phase, Action action)
+            {
+                var cut = new Diagnostics.KmhSelfTestResult.CrashPoint(phase);
+                MarketplaceStore.AtBuyPhaseForTest = cut.At;
+                try { action(); }
+                catch (OperationCanceledException) when (cut.Fired) { }
+                finally { MarketplaceStore.AtBuyPhaseForTest = null; }
+                if (!cut.Fired) throw new InvalidOperationException("did not reach " + phase);
+            }
+            void Reload()
+            {
+                TreasuryStore.LoadFromDisk();
+                MarketplaceStore.LoadFromDisk();
+                KmhTransactionRepository.LoadFromDisk();
+                KmhTransactionRepository.RecoverOnBoot();
+            }
+            try
+            {
+                long id;
+                string why;
+                if (saved)
+                {
+                    var lots = new List<Items.KmhThingPayload> { SavedWood(1), SavedWood(2) };
+                    if (TreasuryStore.DepositPayloads(seller, lots) != 150) throw new InvalidOperationException("seed wood");
+                    id = MarketplaceStore.PostPayload(seller, lots[0].Fingerprint, 150, 10, "public", 0, out why);
+                }
+                else
+                {
+                    if (!TreasuryStore.DepositItem(seller, Steel, 150, "selftest")) throw new InvalidOperationException("seed steel");
+                    id = MarketplaceStore.Post(seller, Steel, 150, 10, "public", 0, out why);
+                }
+                if (id == 0) throw new InvalidOperationException(why);
+                if (!TreasuryStore.DepositSilver(buyer, 1000, "selftest")) throw new InvalidOperationException("seed silver");
+                Interrupt("reserved", () => MarketplaceStore.Buy(buyer, id, 76, out _, out _, out _));
+                Reload();
+                Interrupt("reserve-refunded", MarketplaceStore.RecoverPendingReserves);
+                Reload();
+                int first = Units(seller), pending = NotesOnDisk();
+                MarketplaceStore.RecoverPendingReserves();
+                int replay = Units(seller), listed = ItemsInListing(seller, id);
+                bool ok = first == 76 && pending == 1 && replay == 76 && listed == 74 && NotesOnDisk() == 0
+                    && Units(buyer) == 0 && TreasuryStore.GetPersonalSilver(buyer) == 1000
+                    && MarketplaceStore.Cancel(seller, id) && Units(seller) == 150;
+                r.Add((name, ok, $"first={first} pending={pending} replay={replay} listed={listed} final={Units(seller)}"));
+            }
+            catch (Exception ex) { r.Add((name, false, ex.Message)); }
+            finally
+            {
+                if (MarketplaceStore.DropPendingReservesFor(seller) > 0) MarketplaceStore.SaveToDisk();
+                MarketplaceStore.PurgeSeller(seller);
+                TreasuryStore.PurgeOwnerForTest(seller);
+                TreasuryStore.PurgeOwnerForTest(buyer);
+            }
+        }
+
+        // Exercise the public listing and real escrow. The displayed 375 is backed by five saved Things.
+        private static void StackPurchases(List<(string, bool, string)> r)
+        {
+            string seller = User("s"), buyer = User("b"), other = User("o");
+            long pool = MarketplaceStore.HousePoolBalance();
+            try
+            {
+                var lots = new List<Items.KmhThingPayload>();
+                for (int i = 1; i <= 5; i++) lots.Add(SavedWood(i));
+                if (TreasuryStore.DepositPayloads(seller, lots) != 375 || !TreasuryStore.DepositSilver(buyer, 5000, "selftest"))
+                    throw new InvalidOperationException("seed wood and silver");
+                var row = TreasuryStore.GetSnapshotFor(seller).ItemPayloads;
+                if (row.Count != 1 || row[0].StackCount != 375) throw new InvalidOperationException("expected one 375-unit row");
+                long id = MarketplaceStore.PostPayload(seller, row[0].Fingerprint, 375, 10, "public", 0, out string why, 10_125);
+                if (id == 0) throw new InvalidOperationException(why);
+
+                string op = Guid.NewGuid().ToString("N");
+                bool sold = MarketplaceStore.Buy(buyer, id, 76, out string paidTo, out int qty, out int paid, op);
+                bool replayed = MarketplaceStore.Buy(buyer, id, 76, out _, out _, out _, op);
+                var seen = MarketplaceStore.BuildSnapshot(other).Listings.Find(l => l.Id == id);
+                var received = TreasuryStore.StoredPayloadsForTest(buyer);
+                // 76 x 10.125 = 769.5 silver, rounded up once for the entire purchase.
+                r.Add(("Marketplace: buy 76 of 375 once, charge 770 and leave 299 for another buyer",
+                    sold && !replayed && paidTo == seller && qty == 76 && paid == 770
+                    && TreasuryStore.GetPersonalSilver(buyer) == 4230 && seen?.RemainingQty == 299
+                    && seen.OriginalQty == 375 && seen.EscrowPayloads == null && received.Count == 2
+                    && received[0].StackCount == 75 && received[1].StackCount == 1,
+                    $"sold={sold} replayed={replayed} qty={qty} paid={paid} remaining={seen?.RemainingQty}"));
+
+                // The unfunded buyer cannot take the outstanding units. A cancel returns only those still for sale.
+                bool refused = !MarketplaceStore.Buy(other, id, 76, out _, out int failedQty, out int failedCost);
+                int remaining = ItemsInListing(seller, id);
+                bool cancelled = MarketplaceStore.Cancel(seller, id) && !MarketplaceStore.Cancel(seller, id);
+                var returned = TreasuryStore.StoredPayloadsForTest(seller);
+                bool intact = true;
+                foreach (var original in lots)
+                {
+                    int units = 0;
+                    foreach (var part in received.Concat(returned))
+                    {
+                        if (part.Fingerprint != original.Fingerprint) continue;
+                        units += part.StackCount;
+                        intact &= part.ScribeXml == original.ScribeXml && part.HitPoints == 123 && part.MaxHitPoints == 150;
+                    }
+                    intact &= units == 75;
+                }
+                r.Add(("Marketplace: failed partial purchase and cancellation preserve all five original stacks",
+                    refused && failedQty == 0 && failedCost == 0 && remaining == 299 && cancelled && !MarketplaceStore.Exists(id)
+                    && TreasuryStore.StoredPayloadsForTest(other).Count == 0 && Items.KmhPayloadEscrow.TotalUnits(returned) == 299
+                    && intact, $"refused={refused} remaining={remaining} cancelled={cancelled} intact={intact}"));
+
+                var atomic = new Items.KmhThingPayload
+                {
+                    DefName = "Wastepack", StackCount = 5, Fidelity = Items.KmhThingPayload.FidelityFull,
+                    ScribeXml = "<kmhthing><t><def>Wastepack</def><stackCount>5</stackCount><dissolveTicks>12</dissolveTicks></t></kmhthing>"
+                };
+                if (!TreasuryStore.DepositPayload(seller, atomic)) throw new InvalidOperationException("seed atomic lot");
+                long lot = MarketplaceStore.PostPayload(seller, atomic.Fingerprint, 5, 10, "public", 0, out why);
+                if (lot == 0) throw new InvalidOperationException(why);
+                bool partial = MarketplaceStore.Buy(buyer, lot, 3, out _, out int partialQty, out int partialCost);
+                bool unchanged = ItemsInListing(seller, lot) == 5 && TreasuryStore.GetPersonalSilver(buyer) == 4230;
+                bool whole = MarketplaceStore.Buy(buyer, lot, 5, out _, out int wholeQty, out int wholeCost);
+                r.Add(("Marketplace: an atomic saved lot sells whole and cannot be divided or billed in part",
+                    !partial && partialQty == 0 && partialCost == 0 && unchanged && whole && wholeQty == 5 && wholeCost == 50
+                    && !MarketplaceStore.Exists(lot) && TreasuryStore.GetPersonalSilver(buyer) == 4180
+                    && TreasuryStore.StoredPayloadsForTest(buyer).Exists(p => p.ScribeXml == atomic.ScribeXml && p.StackCount == 5),
+                    $"partial={partial} unchanged={unchanged} whole={whole} units={wholeQty} paid={wholeCost}"));
+            }
+            catch (Exception ex) { r.Add(("Marketplace: saved stack purchase", false, ex.Message)); }
+            finally
+            {
+                long gain = MarketplaceStore.HousePoolBalance() - pool;
+                if (gain > 0) MarketplaceStore.TryDebitHousePool(gain, "selftest tax removed");
+                MarketplaceStore.PurgeSeller(seller);
+                foreach (string user in new[] { seller, buyer, other })
+                {
+                    TreasuryStore.PurgeOwnerForTest(user);
+                    Recovery.RecoveryStore.ClearUser(user);
+                }
+            }
         }
 
         private static long MarketWrites()
