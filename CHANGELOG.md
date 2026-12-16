@@ -19,13 +19,13 @@ The server build that pairs with client build rel-317. Protocol v4, config schem
 
 ### Developer mark
 
-- Global's heartbeat reply now lists the developer accounts it confirmed with Steam (`developers`, Global rel-313+). A chat line from a session Global verified as one of them carries `dev`; a Global that sends no list clears it. Names are never used.
+- Global's heartbeat reply now lists the developer accounts it confirmed with Steam (`developers`, Global rel-317+). A chat line from a session Global verified as one of them carries `dev`; a Global that sends no list clears it. Names are never used.
 
 ### Builds
 
 - The server admits Colony Nexus 1.4.0.2 clients from build rel-317 on. 1.4.0.1 clients (rel-310 and older) are asked to update through the Steam Workshop. The rel-317 client also plays on rel-310 servers.
 - Build identifiers are 1.4.0.2 and rel-317 (`KmhVersion`, the assembly versions, the setup downloads and the Docker tags `1.4.0.2-rel317` and `1.4.0.2`).
-- Nothing new is needed from Colony Nexus Global; the developer mark appears once Global rel-313 is live.
+- Nothing new is needed from Colony Nexus Global; the developer mark comes from Global rel-317, which is live.
 
 ## v1.4.0.1, build rel-310
 
