@@ -15,6 +15,8 @@ namespace KMHServerAddon.Features.ItemLabels
         // First-seen wins and is never overwritten, so one modified client cannot poison the value Site pricing trusts.
         private static Dictionary<string, long> _values
             = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        // Exact price in thousandths for items a whole number misstates: raw food under one silver, chunks worth nothing.
+        private static Dictionary<string, long> _milli = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         private static readonly HashSet<string> _valueDivergenceWarned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         // Never changed by a client push, which is what makes a poisoned first-seen value fixable.
@@ -39,7 +41,7 @@ namespace KMHServerAddon.Features.ItemLabels
         // same one need not send it again. First-seen means a second identical push could add nothing.
         private static List<string> _absorbed = new List<string>();
         internal const int MaxAbsorbed = 24;
-        internal const string KindLabels = "labels", KindValues = "values", KindConditions = "conditions";
+        internal const string KindLabels = "labels", KindValues = "values", KindConditions = "conditions", KindPrices = "prices";
 
         internal static void MarkAbsorbed(string kind, string fingerprint)
         {
@@ -58,16 +60,17 @@ namespace KMHServerAddon.Features.ItemLabels
         internal static List<string> Absorbed()
         {
             bool weather = WeatherDefCache.Count > 0;
-            lock (_lock) return Held(_absorbed, _labels.Count > 0, _values.Count > 0, weather);
+            lock (_lock) return Held(_absorbed, _labels.Count > 0, _values.Count > 0, weather, _milli.Count > 0);
         }
 
-        internal static List<string> Held(IEnumerable<string> absorbed, bool labels, bool values, bool conditions)
+        internal static List<string> Held(IEnumerable<string> absorbed, bool labels, bool values, bool conditions, bool prices = false)
         {
             var held = new List<string>();
             foreach (string a in absorbed ?? new string[0])
             {
                 bool has = a.StartsWith(KindLabels + ":", StringComparison.Ordinal) ? labels
                          : a.StartsWith(KindValues + ":", StringComparison.Ordinal) ? values
+                         : a.StartsWith(KindPrices + ":", StringComparison.Ordinal) ? prices
                          : a.StartsWith(KindConditions + ":", StringComparison.Ordinal) && conditions;
                 if (has) held.Add(a);
             }
@@ -165,6 +168,39 @@ namespace KMHServerAddon.Features.ItemLabels
             }
         }
 
+        // First-seen like values, and never able to contradict one: it may only say what rounding hid.
+        public static void ApplyPrices(Dictionary<string, long> incoming)
+        {
+            if (incoming == null || incoming.Count == 0) return;
+            int added = 0;
+            lock (_lock)
+                foreach (KeyValuePair<string, long> kv in incoming)
+                {
+                    if (!Acceptable(kv.Key, "p") || kv.Value < 0 || kv.Value > MaxClientValue || _milli.ContainsKey(kv.Key)) continue;
+                    if (_milli.Count >= MaxEntries) { WarnFullLocked("prices"); break; }
+                    if (!SameWhenRounded(kv.Value, _values.TryGetValue(kv.Key, out long whole) ? whole : 0)) continue;
+                    _milli[kv.Key] = kv.Value;
+                    added++;
+                }
+            if (added > 0) SaveToDisk();
+        }
+
+        private static bool SameWhenRounded(long milli, long whole) => Math.Abs(milli - whole * 1000) <= 500;
+
+        // -1 when nothing is known about the item. An owner's pin is their word and wins.
+        public static long MilliValue(string defName)
+        {
+            if (string.IsNullOrEmpty(defName)) return -1;
+            defName = Util.ItemKey.DefOf(defName);
+            lock (_lock)
+            {
+                bool known = _values.TryGetValue(defName, out long whole) && whole > 0;
+                if (!(known && _ownerPinned.Contains(defName)) && _milli.TryGetValue(defName, out long milli)
+                    && SameWhenRounded(milli, known ? whole : 0)) return milli;
+                return known ? whole * 1000 : -1;
+            }
+        }
+
         // A value of 0 or less unpins and reverts the def to whatever clients vouched for it. False: not saved, and undone,
         // since a refund priced from a pin that vanishes at the next start pays a figure the owner never kept.
         public static bool OwnerSetValue(string defName, long value)
@@ -204,7 +240,7 @@ namespace KMHServerAddon.Features.ItemLabels
         // Test seam: drops a value a self-test vouched for, so a fake item never outlives its check.
         internal static void ForgetValueForTest(string defName)
         {
-            lock (_lock) { _values.Remove(defName ?? ""); _clientValues.Remove(defName ?? ""); _ownerPinned.Remove(defName ?? ""); }
+            lock (_lock) { _values.Remove(defName ?? ""); _clientValues.Remove(defName ?? ""); _ownerPinned.Remove(defName ?? ""); _milli.Remove(defName ?? ""); }
             SaveToDisk();
         }
 
@@ -418,6 +454,8 @@ namespace KMHServerAddon.Features.ItemLabels
                         _ownerPinned = new HashSet<string>(state.Pinned, StringComparer.OrdinalIgnoreCase);
                     if (state.ClientValues != null)
                         _clientValues = new Dictionary<string, long>(state.ClientValues, StringComparer.OrdinalIgnoreCase);
+                    if (state.Milli != null)
+                        _milli = new Dictionary<string, long>(state.Milli, StringComparer.OrdinalIgnoreCase);
                     _absorbed = state.Absorbed != null ? new List<string>(state.Absorbed) : new List<string>();
                 }
                 ServerLog.Diag($"ItemLabels: loaded {state.Labels.Count} label(s), {state.Values?.Count ?? 0} value(s) from disk");
@@ -437,6 +475,7 @@ namespace KMHServerAddon.Features.ItemLabels
                 state.Fungible = new List<string>(_fungible);
                 state.Pinned = new List<string>(_ownerPinned);
                 state.ClientValues = new Dictionary<string, long>(_clientValues, StringComparer.OrdinalIgnoreCase);
+                state.Milli = new Dictionary<string, long>(_milli, StringComparer.OrdinalIgnoreCase);
                 state.Absorbed = new List<string>(_absorbed);
                 seq = JsonFileStore.NextSequence();
             }
@@ -450,6 +489,7 @@ namespace KMHServerAddon.Features.ItemLabels
             public List<string>               Fungible { get; set; } = new List<string>();
             public List<string>               Pinned   { get; set; } = new List<string>();
             public Dictionary<string, long>   ClientValues { get; set; } = new Dictionary<string, long>();
+            public Dictionary<string, long>   Milli    { get; set; } = new Dictionary<string, long>();
             public List<string>               Absorbed { get; set; } = new List<string>();
         }
     }

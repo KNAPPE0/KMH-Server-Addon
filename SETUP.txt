@@ -272,10 +272,10 @@ Then run KMHServerAddon.exe (NOT the RWT server).
 There are two downloads per platform, and which one you took decides what is in
 the zip:
 
-  KMH-ColonyNexus-ServerAddon-v1.4.0.2-<platform>.zip
+  KMH-ColonyNexus-ServerAddon-v1.4.1-<platform>.zip
     One KMHServerAddon.exe with everything inside it. Needs .NET 10 on the host.
 
-  KMH-ColonyNexus-ServerAddon-v1.4.0.2-<platform>-selfcontained.zip
+  KMH-ColonyNexus-ServerAddon-v1.4.1-<platform>-selfcontained.zip
     Carries .NET 10 with it, so nothing to install - but it is a folder of files,
     and KMHServerAddon.exe is only a small launcher that will not start without
     them. Extract the whole thing and keep it together.
@@ -287,8 +287,10 @@ file actually contains rather than by its name - so a renamed or panel-mangled
 server file is still found.
 
 RWT releases for this version (players' RWT must be the same release):
-  26.11.21.1 - a RimWorld 1.7 server (the Steam Workshop's RWT since 2026-11-21),
-               including its server re-release "26.11.21.1 (1)"
+  26.12.31.1 - a RimWorld 1.7 server (the Steam Workshop's RWT
+               since 2026-12-31)
+  26.11.21.1 - a RimWorld 1.7 server (the Steam Workshop's RWT
+               until December 2026), including its server re-release "26.11.21.1 (1)"
   26.11.2.1  - a RimWorld 1.7 server
   26.10.20.1 - a RimWorld 1.7 server
   26.10.15.1 - a RimWorld 1.6 server
@@ -329,6 +331,42 @@ name it looked for, which one it picked, and why it skipped the others - so a
 After an RWT update Colony Nexus re-reads the server automatically; its .rwt-runtime/
 cache is keyed to the exact server file, so a stale cache can't survive an
 upgrade. Deleting .rwt-runtime/ is always safe - it is rebuilt on next start.
+
+Updating to 1.4.1
+-----------------
+From 1.4.0.2 or 1.4.0.1 (any build). Coming from 1.4.0, read "Updating to
+1.4.0.1" below as well.
+
+  1. Players need the 1.4.1 Colony Nexus mod (build rel-318) first: a 1.4.1
+     server asks every older client to update through the Steam Workshop and
+     restart RimWorld. The 1.4.1 mod still plays on 1.4.0.1 and 1.4.0.2 servers,
+     so players can update before you do. Wire protocol v4 and config schema 8
+     are unchanged.
+  2. 'setup update --package <the 1.4.1 zip>' (or the download scripts, or
+     Update in the setup program) takes a full backup and keeps the replaced
+     program files for 'setup rollback'.
+
+Some defaults were too tight and are raised. A limit that still has the old
+default moves to the new one at the first start, once, and the console lists
+each one; a limit you set yourself stays. Set one back and it stays that way.
+Two settings are only for new servers: a new colony starts with an empty
+treasury (Economy.json ResetEconomyOnNewSave), and a listing under 25% of an
+item's value is refused (Marketplace.MinPercentOfTrustedValue). Trades and gifts
+between players (Features.json RwtDirectTrades) are on for new servers and
+stay as they were on yours.
+
+Moving to RWT 26.12.31.1: that RWT keeps saves in another form and cannot read
+the older ones. Colony Nexus converts each player's save when they next join and
+leaves the old file beside it, so UseClientSave is not needed. Stop the server,
+back it up, install this Colony Nexus, then replace RWT. All players need the
+same RWT.
+
+RwtServerFixes.dll and RwtSlowDownloads.dll in kmh-extensions are part of this
+release now. They are skipped, and you can delete them.
+
+Going back: 'setup rollback' (Undo the last update in the setup program). To go
+back to an older RWT as well, keep Colony Nexus 1.4.1: it converts the saves
+back too. An older Colony Nexus cannot; restore the backup from before instead.
 
 Updating to 1.4.0.2
 -------------------
@@ -599,8 +637,8 @@ renames one World.json key (the quest activity window, now in minutes) and
 carries your value across.
 
 Four version numbers, deliberately separate - don't read one from another:
-  Public version        1.4.0.2      what the release is called
-  Build tag             rel-317      the exact binary, for a bug report
+  Public version        1.4.1        what the release is called
+  Build tag             rel-318      the exact binary, for a bug report
   Wire protocol         v4           which clients this server talks to
   RWT compatibility     its own list (above) - unrelated to all three
 
@@ -1030,7 +1068,7 @@ Config (KMH-Data/Config/)
 -------------------------
   Economy.json          marketplace/auction/want tax, caps, price floors. Deposits are
                         client-trusted, so Treasury.MaxSilverDepositPerTx (1,000,000) and
-                        Treasury.MaxItemDepositQtyPerTx (5,000) reject an absurd single
+                        Treasury.MaxItemDepositQtyPerTx (25,000) reject an absurd single
                         deposit (anti-mint). Keep them generous - the client removes the
                         goods before sending, so a legit deposit at or under the cap must
                         never be rejected. 0 disables a cap. The item cap also bounds one
@@ -1041,10 +1079,10 @@ Config (KMH-Data/Config/)
                         ANTI-CHEAT (the AntiCheat block). A client decides what its colony
                         holds, so a memory editor such as Cheat Engine can create goods.
                         These bound what one account can bank, not the cheat itself:
-                          AntiCheat.DailyDepositLimit (200,000) - silver-equivalent value
+                          AntiCheat.DailyDepositLimit (500,000) - silver-equivalent value
                             one account may deposit in any 24 hours.
-                          AntiCheat.NewPlayerDailyDepositLimit (25,000) - the same for an
-                            account with fewer than AntiCheat.NewPlayerHours (10) hours
+                          AntiCheat.NewPlayerDailyDepositLimit (100,000) - the same for an
+                            account with fewer than AntiCheat.NewPlayerHours (5) hours
                             connected this season, as the server measures it.
                           AntiCheat.AlertStaff (true) - limit hits and freezes also go to
                             the Discord admin channel; they are always logged.
@@ -1221,13 +1259,14 @@ Config (KMH-Data/Config/)
                         speed with a short autosave interval uploads more often. The
                         1.4.0 client's chat key (6 unless the player changes it) has no
                         server setting.
-                        RwtDirectTrades (off by default since 1.4.0.1 rel-308) allows
-                        RimWorld Together's direct trades between players. RimWorld
-                        Together moves a trade's items inside both games before the
-                        server can confirm anything, so a disconnect at the wrong
-                        moment can lose or copy them; off, a trade request comes back
-                        with the items and a notice. Gifts and both markets are not
-                        affected.
+                        RwtDirectTrades (on for a server set up with this version; an
+                        older server keeps the value it has) allows RimWorld
+                        Together's direct trades between players: goods, animals,
+                        colonists, slaves and prisoners. The server hands over both
+                        halves, so a trade happens on both sides or on neither. The
+                        player who makes the offer needs the matching Colony Nexus
+                        version; off, a trade request comes back with the items and a
+                        notice. Gifts and both markets are not affected.
   Chat.json            KMH chat: retention, rate limits, blocking, the image/video
                         allow-list and size cap, and the presentation colours + Discord
                         marker that ride the handshake. Presentation only - these never
@@ -1518,14 +1557,14 @@ Until then, agree a scenario out-of-band and watch for odd starting wealth.
 
 Save-reset economy: KMH-Data outlives a player's RimWorld save, so someone can
 deposit starting resources into their treasury, reset their save, and repeat.
-  - Automatic: set ResetEconomyOnNewSave=true in Config/Economy.json (off by default).
+  - Automatic: ResetEconomyOnNewSave in Config/Economy.json. On for a server set up
+    with this version or later; an older server keeps the value it has (false).
     When a player's colony reports a new save id, KMH runs the same economy reset
     as wipe-economy below. The save id comes from the client, so treat it as
     evidence, not proof: a modified client can claim a new save (at most one reset
-    per player per 6 hours) or hide one. Known gaps, so leave it off unless you
-    want this trade-off:
-      - only one save id per player is remembered, so going back to an older
-        save (a local backup, or a second colony) reads as a new save and resets;
+    per player per 6 hours) or hide one. Good to know:
+      - the last 20 colonies of each player are remembered, so going back to an
+        older save or to a second colony is not a new start;
       - the first save seen after turning it on is the baseline and never resets,
         so anything farmed before that stays;
       - it runs on the colony report a current client sends; a client that sends

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using KMHServerAddon.Persistence;
 
 namespace KMHServerAddon.Features.Economy
@@ -11,6 +12,20 @@ namespace KMHServerAddon.Features.Economy
         private static Dictionary<string, string> _lastSaveId
             = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
+        // Every colony a player was seen with, newest last: going back to an older one, or to a second one, is not a new start.
+        internal const int KnownPerPlayer = 20;
+        private static Dictionary<string, List<string>> _known
+            = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+
+        private static void Remember(string username, string saveId)
+        {
+            if (string.IsNullOrEmpty(saveId)) return;
+            if (!_known.TryGetValue(username, out List<string> ids)) _known[username] = ids = new List<string>();
+            ids.Remove(saveId);
+            ids.Add(saveId);
+            if (ids.Count > KnownPerPlayer) ids.RemoveRange(0, ids.Count - KnownPerPlayer);
+        }
+
         private static Dictionary<string, long> _lastResetUtc
             = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 
@@ -21,6 +36,8 @@ namespace KMHServerAddon.Features.Economy
         {
             public Dictionary<string, string> SaveIds { get; set; }
                 = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<string, List<string>> Known { get; set; }
+                = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             public Dictionary<string, long> LastResetUtc { get; set; }
                 = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         }
@@ -31,6 +48,8 @@ namespace KMHServerAddon.Features.Economy
             lock (_lock)
             {
                 if (s.SaveIds != null) _lastSaveId = new Dictionary<string, string>(s.SaveIds, StringComparer.OrdinalIgnoreCase);
+                if (s.Known != null) _known = new Dictionary<string, List<string>>(s.Known.Where(k => k.Value != null).ToDictionary(k => k.Key, k => k.Value), StringComparer.OrdinalIgnoreCase);
+                foreach (KeyValuePair<string, string> kv in _lastSaveId) if (!_known.ContainsKey(kv.Key)) Remember(kv.Key, kv.Value);
                 if (s.LastResetUtc != null) _lastResetUtc = new Dictionary<string, long>(s.LastResetUtc, StringComparer.OrdinalIgnoreCase);
             }
         }
@@ -42,6 +61,7 @@ namespace KMHServerAddon.Features.Economy
             lock (_lock)
             {
                 foreach (KeyValuePair<string, string> kv in _lastSaveId) s.SaveIds[kv.Key] = kv.Value;
+                foreach (KeyValuePair<string, List<string>> kv in _known) s.Known[kv.Key] = new List<string>(kv.Value);
                 foreach (KeyValuePair<string, long> kv in _lastResetUtc) s.LastResetUtc[kv.Key] = kv.Value;
                 seq = JsonFileStore.NextSequence();
             }
@@ -54,16 +74,17 @@ namespace KMHServerAddon.Features.Economy
             reason = null;
             if (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(saveId)) { reason = "no save id"; return false; }
 
-            bool firstSighting = false;
+            bool firstSighting = false, back = false;
             long lastReset;
             lock (_lock)
             {
                 _lastSaveId.TryGetValue(username, out string prev);
-                if (string.IsNullOrEmpty(prev)) { _lastSaveId[username] = saveId; firstSighting = true; }
+                if (string.IsNullOrEmpty(prev)) { _lastSaveId[username] = saveId; Remember(username, saveId); firstSighting = true; }
                 else if (string.Equals(prev, saveId, StringComparison.Ordinal)) { reason = "same save"; return false; }
+                else if (_known.TryGetValue(username, out List<string> ids) && ids.Contains(saveId)) { _lastSaveId[username] = saveId; Remember(username, saveId); back = true; }
                 _lastResetUtc.TryGetValue(username, out lastReset);
             }
-            if (firstSighting) { SaveToDisk(); reason = "first sighting"; return false; }
+            if (firstSighting || back) { SaveToDisk(); reason = back ? "a colony seen before" : "first sighting"; return false; }
 
             long since = DateTime.UtcNow.Ticks - lastReset;
             if (lastReset > 0 && since < TimeSpan.FromHours(MinHoursBetweenResets).Ticks)
@@ -81,7 +102,7 @@ namespace KMHServerAddon.Features.Economy
             if (string.IsNullOrEmpty(username)) return true;
             lock (_lock)
             {
-                if (!string.IsNullOrEmpty(saveId)) _lastSaveId[username] = saveId;
+                if (!string.IsNullOrEmpty(saveId)) { _lastSaveId[username] = saveId; Remember(username, saveId); }
                 _lastResetUtc[username] = DateTime.UtcNow.Ticks;
             }
             return SaveToDisk();
@@ -91,7 +112,7 @@ namespace KMHServerAddon.Features.Economy
         internal static bool Forget(string username)
         {
             if (string.IsNullOrEmpty(username)) return true;
-            lock (_lock) { _lastSaveId.Remove(username); _lastResetUtc.Remove(username); }
+            lock (_lock) { _lastSaveId.Remove(username); _lastResetUtc.Remove(username); _known.Remove(username); }
             return SaveToDisk();
         }
     }

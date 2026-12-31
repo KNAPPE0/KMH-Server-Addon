@@ -100,14 +100,22 @@ namespace KMHServerAddon.Features.Moderation
         private static long Add(long a, long b) { long s = a + b; return ((a ^ s) & (b ^ s)) < 0 ? long.MaxValue : s; }
         private static long Mul(long a, long b) => a <= 0 || b <= 0 ? 0 : (a > long.MaxValue / b ? long.MaxValue : a * b);
 
-        internal static long UnitValue(string defOrKey)
+        // Thousandths of a silver, so raw food worth half a silver counts as that rather than as an unknown item.
+        internal static long UnitMilli(string defOrKey)
         {
             string def = Util.ItemKey.DefOf(defOrKey);
-            long v = def.Length == 0 ? 0 : ItemLabels.ItemLabelCache.BaseValue(def);
-            return v > 0 ? v : UnknownItemUnitValue;
+            long milli = def.Length == 0 ? -1 : ItemLabels.ItemLabelCache.MilliValue(def);
+            return milli < 0 ? UnknownItemUnitValue * 1000 : Math.Max(MinUnitMilli, milli);
         }
 
-        public static long ValueOfItem(string defOrKey, long qty) => Mul(UnitValue(defOrKey), qty);
+        // Something the game prices at nothing still takes room, so a million of them is not free.
+        internal const long MinUnitMilli = 100;
+
+        public static long ValueOfItem(string defOrKey, long qty)
+        {
+            long milli = Mul(UnitMilli(defOrKey), qty);
+            return milli == long.MaxValue ? milli : milli / 1000 + (milli % 1000 > 0 ? 1 : 0);
+        }
 
         public static long ValueOfPayloads(IEnumerable<Items.KmhThingPayload> payloads)
         {

@@ -83,6 +83,8 @@ namespace KMHServerAddon.Items
 
             Split(r);
             Fingerprint(r);
+            Chunks(r);
+            Prices(r);
             Merge(r);
             Value(r);
             return r;
@@ -164,6 +166,61 @@ namespace KMHServerAddon.Items
             string fa = KmhItemSafety.GetStateFingerprint(gun), fb = KmhItemSafety.GetStateFingerprint(steel);
             r.Add(("Fingerprint: equals the reference vectors the client pins too", fa == "34201fe89fcd0015" && fb == "857199b7c1d0fea2",
                 $"gun {fa}, steel {fb}"));
+        }
+
+        // As the game saves them: a chunk lying in a stockpile, and the same thing with something of its own to remember.
+        private static KmhThingPayload Chunk(int n, int hp = 300, string extra = "")
+        {
+            var p = Pay("ChunkMarble", hp: hp, blob: $"<kmhthing><t><def>ChunkMarble</def><id>ChunkMarble{n}</id><map>0</map><pos>({n}, 0, 9)</pos>"
+                + $"<rot>{n % 4}</rot><health>{hp}</health><stackCount>1</stackCount><questTags IsNull=\"True\" /><spawnedTick>{n * 7}</spawnedTick>{extra}</t></kmhthing>");
+            p.MaxHitPoints = 300; p.Fidelity = KmhThingPayload.FidelityFull;
+            p.Fingerprint = KmhItemSafety.GetStateFingerprint(p);
+            return p;
+        }
+
+        private static void Chunks(List<(string, bool, string)> r)
+        {
+            string who = "selftest_chunk_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            try
+            {
+                for (int i = 1; i <= 200; i++) Features.Treasury.TreasuryStore.DepositPayload(who, Chunk(i, i % 50 == 0 ? 280 : 300));
+                var shown = Features.Treasury.TreasuryStore.GetSnapshotFor(who).ItemPayloads;
+                int stored = Features.Treasury.TreasuryStore.StoredPayloadsForTest(who).Count;
+                r.Add(("Chunks: two hundred become one stack and one row", stored == 1 && shown.Count == 1 && shown[0].StackCount == 200,
+                       $"stored {stored}, shown {shown.Count}"));
+
+                var some = Features.Treasury.TreasuryStore.WithdrawPayloads(who, shown[0].Fingerprint, 60);
+                long gone = Features.Treasury.TreasuryStore.Discard(who, shown[0].Fingerprint, "ChunkMarble", 100);
+                long left = Features.Treasury.TreasuryStore.StoredPayloadsForTest(who).Sum(p => (long)p.StackCount);
+                r.Add(("Chunks: any number can be withdrawn or discarded at once", some?.Sum(p => p.StackCount) == 60 && gone == 100 && left == 40,
+                       $"withdrew {some?.Sum(p => p.StackCount)}, discarded {gone}, left {left}"));
+            }
+            finally { Features.Treasury.TreasuryStore.PurgeOwnerForTest(who); }
+
+            KmhThingPayload named = Chunk(3, extra: "<skill>Cooking</skill>"), tagged = Chunk(4);
+            tagged.ScribeXml = tagged.ScribeXml.Replace("<questTags IsNull=\"True\" />", "<questTags><li>q</li></questTags>");
+            KmhThingPayload good = Chunk(5), pair = Chunk(6); good.Quality = 4; pair.StackCount = 2;
+            r.Add(("Chunks: an item with state of its own, a quality or a quest tag is never merged this way",
+                   KmhItemSafety.IsPlainSingle(Chunk(1)) && !KmhItemSafety.IsPlainSingle(named) && !KmhItemSafety.IsPlainSingle(tagged)
+                   && !KmhItemSafety.IsPlainSingle(good) && !KmhItemSafety.IsPlainSingle(pair)
+                   && KmhItemSafety.DisplayKey(Chunk(1)) != KmhItemSafety.DisplayKey(named), ""));
+        }
+
+        private static void Prices(List<(string, bool, string)> r)
+        {
+            const string meat = "SelftestInsectMeat", rock = "SelftestChunk", gun = "SelftestRifle", odd = "SelftestUnheardOf";
+            try
+            {
+                long before = Features.Moderation.KmhEconomyGuard.ValueOfItem(meat, 5000);
+                Features.ItemLabels.ItemLabelCache.ApplyValues(new Dictionary<string, long> { { gun, 400 } });
+                Features.ItemLabels.ItemLabelCache.ApplyPrices(new Dictionary<string, long> { { meat, 500 }, { rock, 0 }, { gun, 0 } });
+                long after = Features.Moderation.KmhEconomyGuard.ValueOfItem(meat, 5000), rocks = Features.Moderation.KmhEconomyGuard.ValueOfItem(rock, 200);
+                long rifle = Features.Moderation.KmhEconomyGuard.ValueOfItem(gun, 2), unknown = Features.Moderation.KmhEconomyGuard.ValueOfItem(odd, 3);
+                r.Add(("Prices: 5,000 meat at half a silver count as 2,500, not as 50,000", before == 50_000 && after == 2_500, $"{before} -> {after}"));
+                r.Add(("Prices: worthless items cost almost nothing, unknown ones still count, and a price cannot undercut a known value",
+                       rocks == 20 && unknown == 30 && rifle == 800, $"chunks {rocks}, unknown {unknown}, rifle {rifle}"));
+            }
+            finally { foreach (string d in new[] { meat, rock, gun, odd }) Features.ItemLabels.ItemLabelCache.ForgetValueForTest(d); }
         }
 
         private static void Merge(List<(string, bool, string)> r)

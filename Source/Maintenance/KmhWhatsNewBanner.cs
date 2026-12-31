@@ -7,13 +7,23 @@ namespace KMHServerAddon.Maintenance
     {
         internal static string[] LinesForTest => LinesFor("1.3.0.0");
 
+        private static readonly string[] Patch141 =
+        {
+            "New in v1.4.1 (build rel-318; players need build rel-318 of the Colony Nexus mod - older ones are asked to update through the Steam Workshop and restart RimWorld):",
+            "  - Works with RimWorld Together 26.12.31.1 as well. Player saves and the server password from an older version are converted by themselves; UseClientSave is not needed.",
+            "  - Repairs for RimWorld Together itself are built in. RwtServerFixes.dll and RwtSlowDownloads.dll in kmh-extensions are skipped and can be deleted.",
+            "  - Direct trades are all or nothing and can carry colonists, prisoners and animals (Features.json RwtDirectTrades).",
+            "  - Stone chunks and other single items share one vault row, and players can discard goods from their own vault.",
+            "  - Better default limits. Those you never changed have moved to them and are listed above in this log; the ones you set yourself stay.",
+        };
+
         private static readonly string[] Patch1402 =
         {
             "New in v1.4.0.2 (build rel-317; players need build rel-317 of the Colony Nexus mod - players on 1.4.0.1 are refused with a message to update through the Steam Workshop and restart RimWorld):",
             "  - Vault, guild vault and market rows combine stacks that RimWorld would stack: five 75-unit wood stacks show as one row of 375. Different material, quality, ingredients, mod state or indivisible lots stay apart, and each stack keeps its own condition.",
             "  - Players choose an exact amount (drag, arrows with RimWorld's quantity keys, or typing) and the item's info button shows what is really there.",
             "  - Market purchases name an exact amount and price. The server checks the item, price and stock under its lock and refuses a changed order whole: nothing is charged, taken or delivered.",
-            "  - A vault item withdrawal over Treasury.MaxItemDepositQtyPerTx (Economy.json, default 5,000, 0 = off) is refused whole with a message instead of quietly delivering less, and the limit is sent to players' pickers. A withdrawal the row can no longer fill takes nothing.",
+            "  - A vault item withdrawal over Treasury.MaxItemDepositQtyPerTx (Economy.json, default 25,000, 0 = off) is refused whole with a message instead of quietly delivering less, and the limit is sent to players' pickers. A withdrawal the row can no longer fill takes nothing.",
             "  - A market reservation interrupted by a stop returns its goods once at the next start; an item that fails its safety check is held in recovery ('kmh recover') instead of being lost.",
             "  - Mail notices count the items inside attached stacks, and returned attachments say what came back.",
             "  - The wire protocol stays v4, and the config schema and data format stay as they were.",
@@ -36,9 +46,9 @@ namespace KMHServerAddon.Maintenance
             "  - The quest-site, gravship and world-sync fixes are in the 1.4.0.1 mod: see the release notes.",
         };
 
-        private static readonly string[] HotfixKept =
+        private static readonly string[] Kept141 =
         {
-            "Your configs and stores are unchanged.",
+            "Your data and the settings you chose are unchanged.",
             "",
         };
 
@@ -133,12 +143,13 @@ namespace KMHServerAddon.Maintenance
         {
             bool parsed = System.Version.TryParse(fromBuild, out var v);
             // From 1.4.0 the treasury has already moved and 1.4.0's notes were shown; from 1.4.0.1 its notes were too.
-            if (parsed && v >= new System.Version(1, 4, 0, 1)) return HotfixKept.Concat(Patch1402).ToArray();
-            if (parsed && v >= new System.Version(1, 4, 0)) return HotfixKept.Concat(Patch1402).Concat(new[] { "" }).Concat(Hotfix).ToArray();
+            if (parsed && v >= new System.Version(1, 4, 0, 2)) return Kept141.Concat(Patch141).ToArray();
+            if (parsed && v >= new System.Version(1, 4, 0, 1)) return Kept141.Concat(Patch141).Concat(new[] { "" }).Concat(Patch1402).ToArray();
+            if (parsed && v >= new System.Version(1, 4, 0)) return Kept141.Concat(Patch141).Concat(new[] { "" }).Concat(Patch1402).Concat(new[] { "" }).Concat(Hotfix).ToArray();
             bool kept = parsed && v >= new System.Version(1, 3, 1);
             bool missed1312 = !parsed || v < new System.Version(1, 3, 1, 2);
             bool missedPatch = !parsed || v < new System.Version(1, 3, 1, 1);
-            IEnumerable<string> lines = (kept ? KeptNote : new string[0]).Concat(TreasuryNote).Concat(Patch1402).Concat(new[] { "" })
+            IEnumerable<string> lines = (kept ? KeptNote : new string[0]).Concat(TreasuryNote).Concat(Patch141).Concat(new[] { "" }).Concat(Patch1402).Concat(new[] { "" })
                 .Concat(Hotfix).Concat(new[] { "" }).Concat(Release);
             if (missed1312) lines = lines.Concat(new[] { "" }).Concat(Patch1312Highlights);
             if (missedPatch) lines = lines.Concat(new[] { "" }).Concat(PatchHighlights);

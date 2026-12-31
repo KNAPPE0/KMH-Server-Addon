@@ -15,5 +15,8 @@ namespace KMHServerAddon.SubProtocol
         // The client holds, places or returns each RWT gift and says which, so an unconfirmed one can be offered again.
         public const string RwtTransfers = "rwt_transfers";
         public const string RwtMarket = "rwt_market";
+
+        // The client waits for the server to hand over an accepted counter-offer; without it a trade cannot be all-or-nothing.
+        public const string TradeDelivery = "trade_delivery";
     }
 }

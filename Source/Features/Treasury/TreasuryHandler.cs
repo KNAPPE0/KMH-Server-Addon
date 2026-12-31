@@ -18,6 +18,7 @@ namespace KMHServerAddon.Features.Treasury
             KmhRouter.RegisterHandler(KmhProtocol.Kind.TreasuryWithdrawSilver,   OnWithdrawSilver);
             KmhRouter.RegisterHandler(KmhProtocol.Kind.TreasuryDepositItem,      (c, e) => PerUser(c, OnDepositItem, e));
             KmhRouter.RegisterHandler(KmhProtocol.Kind.TreasuryWithdrawItem,     OnWithdrawItem);
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.TreasuryDiscardItem,      OnDiscardItem);
             KmhRouter.RegisterHandler(KmhProtocol.Kind.TreasuryDepositConfirm,   OnDepositConfirm);
             KmhRouter.RegisterHandler(KmhProtocol.Kind.TreasuryDepositReconcile, OnDepositReconcile);
             KmhRouter.RegisterHandler(KmhProtocol.Kind.TreasuryDepositPreflight, OnDepositPreflight);
@@ -901,6 +902,7 @@ namespace KMHServerAddon.Features.Treasury
                 SendSnapshotTo(client);
                 return;
             }
+            if (req.Payloads != null) foreach (Items.KmhThingPayload p in req.Payloads) Items.KmhItemSafety.MarkPlain(p);
             // An approval covered the item and count asked for; stacks worth more than that, or none asked for, are judged here.
             bool asPayloads = req.Payloads != null && req.Payloads.Count > 0;
             long value = asPayloads ? Features.Moderation.KmhEconomyGuard.ValueOfPayloads(req.Payloads)
@@ -1118,6 +1120,32 @@ namespace KMHServerAddon.Features.Treasury
                 KmhRouter.Notify(client, "negative", "Item withdraw failed - not enough in the vault, or no permission.");
                 SendSnapshotTo(client);
             }
+        }
+
+        // Destroys goods in the caller's own vault, so junk never has to be shipped home first. No delivery, no cooldown and
+        // no quantity limit, but the same rules decide who may take from the vault at all.
+        private static void OnDiscardItem(ServerClient client, KmhEnvelope env)
+        {
+            string username = client?.GetData<UserFile>()?.Username;
+            Dto.TreasuryItemRequest req = env?.DataAs<Dto.TreasuryItemRequest>();
+            if (req == null || string.IsNullOrEmpty(username) || req.Qty <= 0) return;
+            if (!Gate(client, username, isWithdraw: true, isGuild: false, isItem: true, env)) return;
+            bool stored = !string.IsNullOrEmpty(req.Fingerprint);
+            string def = stored ? TreasuryStore.PayloadDefOf(username, req.Fingerprint) ?? "" : req.ItemDefName ?? "";
+            KMH.Sdk.Server.Hooks.KmhHookVerdict wv = Extensibility.KmhHooks.Instance.CheckTreasuryWithdraw(
+                new KMH.Sdk.Server.Hooks.KmhTreasuryWithdrawContext(username, isItem: true, def, req.Qty, silverAmount: 0));
+            if (wv.Denied) { KmhRouter.Notify(client, "negative", wv.Reason); return; }
+
+            var op = new Security.KmhOpClaim("treasury.discard_item", username, env);
+            if (!op.Begin()) { SendSnapshotTo(client); return; }
+            long gone = def.Length == 0 ? 0 : TreasuryStore.Discard(username, stored ? req.Fingerprint : null, def, req.Qty);
+            if (gone > 0) ServerLog.Info($"Treasury: {username} discarded x{gone} {def}");
+            else
+            {
+                op.Release();
+                KmhRouter.Notify(client, "negative", "Nothing was discarded - your vault view has been refreshed.");
+            }
+            SendSnapshotTo(client);
         }
 
         // Bounded like a deposit (Treasury.MaxItemDepositQtyPerTx; 0 = no limit), so one request never owes an unbounded

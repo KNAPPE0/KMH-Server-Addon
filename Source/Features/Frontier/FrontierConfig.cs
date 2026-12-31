@@ -6,15 +6,15 @@ namespace KMHServerAddon.Features.Frontier
     internal sealed class FrontierConfig
     {
         // Every other config carries one; without it a future breaking change here has no migration hook.
-        public int SchemaVersion { get; set; } = 1;
+        public int SchemaVersion { get; set; } = Maintenance.KmhDefaultsUpgrade.Schema;
 
         // The activity caps below, not this switch, are what keep the Director from filling the planet.
         public bool Enabled { get; set; } = true;
 
         public int MaxOutposts          { get; set; } = 3;
         public int MaxActiveOperations  { get; set; } = 2;
-        public int MinMinutesBetweenActions { get; set; } = 90;
-        public int TargetCooldownMinutes    { get; set; } = 720;
+        public int MinMinutesBetweenActions { get; set; } = 45;
+        public int TargetCooldownMinutes    { get; set; } = 360;
 
         public int SpawnBudget          { get; set; } = 2;
         public int BudgetRefillHours    { get; set; } = 24;

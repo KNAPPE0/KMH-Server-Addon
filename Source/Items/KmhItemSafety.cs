@@ -147,7 +147,8 @@ namespace KMHServerAddon.Items
         public static string DisplayKey(KmhThingPayload p)
         {
             if (p == null) return "";
-            StateKind kind = p.Mergeable ? StateKind.Fungible :
+            bool fungible = p.Mergeable || IsPlainSingle(p);
+            StateKind kind = fungible ? StateKind.Fungible :
                 StackableInstance(p) ? StateKind.Stack : StateKind.Instance;
             string state = string.IsNullOrEmpty(p.ScribeXml) ? "plain" :
                 kind == StateKind.Fungible ? MergeStates.GetValue(p.ScribeXml, MergeStateOf) :
@@ -157,7 +158,7 @@ namespace KMHServerAddon.Items
             // authorizing a physical merge, a repair or a change to its fingerprint.
             return string.Join("|", kind, p.SchemaVersion, p.DefName, p.StuffDefName, p.Quality,
                 p.Tainted, p.Legacy, p.Fidelity, p.MaxHitPoints,
-                p.Mergeable ? -1 : p.HitPoints, p.Mergeable ? -1 : p.RotProgressTicks, state);
+                fungible ? -1 : p.HitPoints, fungible ? -1 : p.RotProgressTicks, state);
         }
 
         // These stackable resources are equippable in RimWorld. A one-unit remainder
@@ -165,6 +166,44 @@ namespace KMHServerAddon.Items
         private static bool StackableInstance(KmhThingPayload p)
             => !string.IsNullOrEmpty(p.ScribeXml) && (p.Splittable || (p.StackCount == 1
                 && p.DefName is "WoodLog" or "Beer" or "ThrumboHorn" or "ElephantTusk" or "MastodonTusk" or "AlphaThrumboHorn"));
+
+        // RimWorld leaves default state out of a saved copy. One that names only the item, its wear and where it lay is
+        // the same as any other of its kind, even when the game keeps it one to a stack: a stone chunk, a bionic arm.
+        internal static bool IsPlainSingle(KmhThingPayload p)
+            => p != null && p.StackCount == 1 && p.Quality == 0 && !p.Tainted && !p.Legacy
+            && string.IsNullOrEmpty(p.StuffDefName) && !string.IsNullOrEmpty(p.ScribeXml)
+            && !StackableInstance(p) && PlainBlobs.GetValue(p.ScribeXml, PlainBlobOf) == "1";
+
+        internal static bool MarkPlain(KmhThingPayload p)
+        {
+            if (p == null || p.Mergeable || !IsPlainSingle(p)) return false;
+            p.Mergeable = true;
+            return true;
+        }
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<string, string> PlainBlobs = new();
+
+        // Mirrors KmhThingCapture.IsPlainBlob. Any field not listed here is state somebody would lose.
+        private static string PlainBlobOf(string xml)
+        {
+            try
+            {
+                if (!PlainShape(LoadBlob(xml), out var t, out _) || t == null) return "0";
+                foreach (var field in t.Elements())
+                {
+                    string name = field.Name.LocalName;
+                    if (field.HasElements) return "0";
+                    if (name == "questTags") { if ((string)field.Attribute("IsNull") == "True") continue; return "0"; }
+                    if (field.HasAttributes) return "0";
+                    if (name is "def" or "id" or "health" or "stackCount" or "map" or "pos" or "rot" or "spawnedTick" or "despawnedTick"
+                        or "tickDelta" or "beenRevealed" or "seenByPlayer" or "forbidden") continue;
+                    if (name == "faction" && field.Value.Trim() == "null") continue;
+                    return "0";
+                }
+                return "1";
+            }
+            catch (System.Xml.XmlException) { return "0"; }
+        }
 
         private enum StateKind { Instance, Stack, Fungible }
         // Cache only digests, keyed by the immutable blob, not by a mutable count or fingerprint.

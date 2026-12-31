@@ -32,8 +32,8 @@ namespace KMHServerAddon.Maintenance
             return m == null ? null : s => (string)m.Invoke(null, new object[] { s, true });
         }
 
-        // The only RWT whose save and guild layout this rename was checked against; another release may key them differently.
-        internal static readonly string[] CheckedRwt = { "26.11.21.1" };
+        // The RWT releases whose save and guild layout this rename was checked against; another may key them differently.
+        internal static readonly string[] CheckedRwt = { "26.11.21.1", "26.12.24.1", "26.12.31.1" };
 
         internal static string RwtVersion => RwtType("RTShared.Misc.CommonValues")?.GetField("ExecutableVersion")?.GetRawConstantValue() as string ?? "";
 

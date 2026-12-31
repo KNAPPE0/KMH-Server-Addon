@@ -126,6 +126,7 @@ namespace KMHServerAddon.SubProtocol.Patches
 
         internal static bool TradesOn => Features.FeaturesConfig.Current?.RwtDirectTrades == true;
         internal const string TradesPaused = "Direct trades are off on this server. Your things are back. Gifts and both markets still work.";
+        internal const string TradeNeedsUpdate = "Trading on this server needs the newest Colony Nexus on your side. Your things are back.";
         internal const string JournalFull = "This server is holding too many transfers right now. Your things are back; try again later.";
 
         private static void Relay(ServerClient a, object p, byte[] raw)
@@ -134,14 +135,14 @@ namespace KMHServerAddon.SubProtocol.Patches
             int mode = Mode(p);
             bool gift = mode == J.Gift || mode == J.Pod;
             ServerClient b = owner == null || owner == from ? null : Live(owner);
-            string refused = b == null ? null : !gift && !TradesOn ? TradesPaused : !J.HasRoomFor(from, raw?.Length ?? 0) ? JournalFull : null;
+            string refused = b == null ? null : !gift && !TradesOn ? TradesPaused : !gift && !Settles(a) ? TradeNeedsUpdate : !J.HasRoomFor(from, raw?.Length ?? 0) ? JournalFull : null;
             if (b == null || refused != null)
             {
                 Send(a, p, J.Recover);
                 if (owner == null) JoinDiagnostics.Record(a?.IP, from, "kept connected: sent a transfer to a tile with no colony", $"tile {ToTile(p)}");
                 if (refused == null) return;
                 KmhRouter.Notify(a, "negative", refused);
-                ServerLog.Info($"Transfers: refused {from}'s {(gift ? "gift" : "trade")} to {owner}: {(refused == TradesPaused ? "direct trades are off" : "the journal is full")}; their things went back.");
+                ServerLog.Info($"Transfers: refused {from}'s {(gift ? "gift" : "trade")} to {owner}: {(refused == TradesPaused ? "direct trades are off" : refused == JournalFull ? "the journal is full" : "their client is too old to trade")}; their things went back.");
                 return;
             }
             bool hold = HoldsForSave(mode, a), announce = gift && !hold && Announces(b);
@@ -169,6 +170,8 @@ namespace KMHServerAddon.SubProtocol.Patches
         // A current client hears a gift's id first and asks for it only when its save lacks it; anything else is sent at once.
         internal static bool Announces(ServerClient c) => KmhHandshakeHandler.ClientDeclares(c, KmhClientCapabilities.RwtTransfers);
 
+        internal static bool Settles(ServerClient c) => KmhHandshakeHandler.ClientDeclares(c, KmhClientCapabilities.TradeDelivery);
+
         private static bool Deliver(ServerClient to, string id, string from, object p, Action<RwtTransferRecord> also = null)
         {
             if (Announces(to))
@@ -187,7 +190,7 @@ namespace KMHServerAddon.SubProtocol.Patches
         {
             UserFile u = a?.GetData<UserFile>();
             string key = SaveKey == "get_Hash" ? u?.Hash : SaveKey == "get_Username" ? u?.Username : null;
-            try { return string.IsNullOrEmpty(key) || string.IsNullOrEmpty(Master.SavesPath) ? null : System.IO.Path.Combine(Master.SavesPath, key + RwtPackets.Ext); }
+            try { return string.IsNullOrEmpty(key) || string.IsNullOrEmpty(Master.SavesPath) ? null : System.IO.Path.Combine(Master.SavesPath, key + Maintenance.KmhSplitSaves.Ext); }
             catch (Exception) { return null; }
         }
 
@@ -287,7 +290,15 @@ namespace KMHServerAddon.SubProtocol.Patches
                     RwtTransferRecord r = J.Take(x => x.Kind == "trade" && x.State == J.Countered && x.From == me && x.To == receiver && x.CounterHash == hash).LastOrDefault();
                     if (r == null) break;
                     // Accepted, the counter-offerer is owed the offer; declined, their own counter.
-                    if (accept) Answered(r, J.Countered, receiver, p, J.ReAccept, J.Completed, false, r.Offer, null, 0);
+                    // The accepter's half is handed over by the same claim: called off a moment earlier, neither side got anything.
+                    if (accept)
+                    {
+                        var owed = new List<RwtTransferRecord>();
+                        RwtTransferRecord half = Settles(c) ? OwedTo(me, r.Payload, home: false) : null;
+                        if (half != null) owed.Add(half);
+                        Answered(r, J.Countered, receiver, p, J.ReAccept, J.Completed, false, r.Offer, null, 0, owed);
+                        if (half?.Id != null) J.Announce(c, half);
+                    }
                     else Answered(r, J.Countered, receiver, p, J.ReReject, J.Rejected, true, r.Payload, r.CounterSave, r.CounterAt);
                     break;
                 }

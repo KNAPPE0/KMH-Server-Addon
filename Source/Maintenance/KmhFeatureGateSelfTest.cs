@@ -16,7 +16,7 @@ namespace KMHServerAddon.Maintenance
             "kmh.delivery",                                                     // receipt for value already debited
             "kmh.rwt.transfer.",                                                // receipts for RWT gifts in flight; off would strand them
             "kmh.rwt.market.",                                                  // marks for RWT market deliveries in flight; off would undo them
-            "kmh.item_labels", "kmh.item_values", "kmh.condition_defs",         // catalog intake
+            "kmh.item_labels", "kmh.item_values", "kmh.item_prices", "kmh.condition_defs",   // catalog intake
             "kmh.colony.report", "kmh.debug",                                   // telemetry
             "kmh.enforcement",                                                  // admin config, must always work
             // Owner-gated, not toggle-gated: the toggles live in the files it edits, so one could switch off its own way back.

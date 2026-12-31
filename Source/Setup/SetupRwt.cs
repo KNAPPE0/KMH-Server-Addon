@@ -31,12 +31,18 @@ namespace KMHServerAddon.Setup
 
         public static readonly RwtRelease[] Releases =
         {
-            new RwtRelease { Version = "26.11.21.1 (1)", Tag = "26.11.21.1_(1)", RimWorld = "1.7", Newest = true,
+            new RwtRelease { Version = "26.12.31.1", Tag = "26.12.31.1", RimWorld = "1.7", Newest = true,
+                WinX64Sha256 = "28c1388975a494736eaf5f28e6a31085ae651c7808b4a08b16e51e532115f4f0",
+                LinuxX64Sha256 = "3ec21a0406439bff7452dafcaa3eb68df612d66e12592386916690432abfede7",
+                WinExeSha256 = "5eab18eb2c8f147c57e3c9c9f9a588113cc4dac4f22e78ccdc98353e2fe49b07",
+                LinuxExeSha256 = "9960e627e5d4d8193c767c6e53266c961681a892da1fd7e6d2a18a832d1616f2",
+                Note = "the newest RimWorld Together for RimWorld 1.7 (needs Colony Nexus 1.4.1 or newer)" },
+            new RwtRelease { Version = "26.11.21.1 (1)", Tag = "26.11.21.1_(1)", RimWorld = "1.7",
                 WinX64Sha256 = "c2abf1b404748fe4b3e54d26fdf6d84f2cd132a79e50de5b40e1ca128d8bc294",
                 LinuxX64Sha256 = "c1d7ccc9042bff8b8ab9612f27e56885f874ed459b2cc76976f1f48a795a2095",
                 WinExeSha256 = "039f4b1788c6f09ca2d086018af32c94c918d96056b7457103178776d58b322b",
                 LinuxExeSha256 = "92470e3f1a68e43cfbd9b3cd619627615b59f54f4b119b0b0baf48e94e4583ea",
-                Note = "the newest RimWorld Together for RimWorld 1.7 (needs Colony Nexus 1.4.0 or newer)" },
+                Note = "an older RimWorld 1.7 release (needs Colony Nexus 1.4.0 or newer)" },
             new RwtRelease { Version = "26.11.21.1", Tag = "26.11.21.1", RimWorld = "1.7",
                 WinX64Sha256 = "e3d03f348c4000f43c9838c0aa0d1b9033a66ca8b33c3787b6102547014066e5",
                 LinuxX64Sha256 = "87fc2af7da48fddea3c1b8657e935d489d50ba454d245c43baee11bd377fe30b",

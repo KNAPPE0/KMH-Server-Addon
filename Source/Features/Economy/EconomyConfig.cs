@@ -32,7 +32,7 @@ namespace KMHServerAddon.Features.Economy
 
         // Enforced on every deposit whatever the mode says, because a deposit's amount is client-asserted.
         public long MaxSilverDepositPerTx  { get; set; } = 1_000_000;
-        public int  MaxItemDepositQtyPerTx { get; set; } = 5_000;
+        public int  MaxItemDepositQtyPerTx { get; set; } = 25_000;
 
         // Holds a deposit pending until the client's save is durable, or the same silver exists in colony and treasury.
         public bool RequireDurableLocalSave   { get; set; } = true;
@@ -53,10 +53,10 @@ namespace KMHServerAddon.Features.Economy
     internal sealed class AntiCheatRules
     {
         // Silver-equivalent value one account may deposit in any 24 hours; 0 = no limit.
-        public long DailyDepositLimit          { get; set; } = 200_000;
+        public long DailyDepositLimit          { get; set; } = 500_000;
         // The same for accounts with fewer connected hours this season than NewPlayerHours; 0 = DailyDepositLimit.
-        public long NewPlayerDailyDepositLimit { get; set; } = 25_000;
-        public int  NewPlayerHours             { get; set; } = 10;
+        public long NewPlayerDailyDepositLimit { get; set; } = 100_000;
+        public int  NewPlayerHours             { get; set; } = 5;
         public bool AlertStaff                 { get; set; } = true;
 
         internal void Clamp()
@@ -96,14 +96,14 @@ namespace KMHServerAddon.Features.Economy
 
         // Decimal silver, so a sub-1 price such as 0.55 is expressible.
         public double MinUnitPrice { get; set; } = 0.01;
-        public double MaxUnitPrice { get; set; } = 100_000;
+        public double MaxUnitPrice { get; set; } = 2_000_000;
 
         [JsonIgnore] public long MinUnitPriceMilli => (long)Math.Round(MinUnitPrice * 1000);
         [JsonIgnore] public long MaxUnitPriceMilli => (long)Math.Round(MaxUnitPrice * 1000);
 
         // A near-free listing launders value to an alt; enforced only where the catalog knows the item's worth.
-        public double MinPercentOfTrustedValue     { get; set; } = 2;
-        public double WarnBelowTrustedValuePercent { get; set; } = 25;
+        public double MinPercentOfTrustedValue     { get; set; } = 25;
+        public double WarnBelowTrustedValuePercent { get; set; } = 60;
 
         // Derived from the percent, because the enforcement math compares a 0..1 fraction.
         [JsonIgnore] public double MinFractionOfTrustedValue  => MinPercentOfTrustedValue / 100.0;
@@ -134,9 +134,9 @@ namespace KMHServerAddon.Features.Economy
 
     internal sealed class AuctionRules
     {
-        public int MaxOpenPerUser       { get; set; } = 5;
+        public int MaxOpenPerUser       { get; set; } = 10;
         public int DefaultDurationHours { get; set; } = 24;
-        public int MaxDurationHours     { get; set; } = 72;
+        public int MaxDurationHours     { get; set; } = 168;
         public int AntiSnipeMinutes     { get; set; } = 5;
 
         internal void Clamp()
@@ -181,7 +181,7 @@ namespace KMHServerAddon.Features.Economy
 
     internal sealed class EconomyConfig
     {
-        public int SchemaVersion { get; set; } = 1;
+        public int SchemaVersion { get; set; } = Maintenance.KmhDefaultsUpgrade.Schema;
 
         // Every mode but Custom resolves to a preset.
         public string EconomyMode { get; set; } = "Balanced";
@@ -193,8 +193,9 @@ namespace KMHServerAddon.Features.Economy
         public bool DisablePersonalTreasury { get; set; } = false;
         public bool DisableGuildTreasury    { get; set; } = false;
 
+        // Starting goods can otherwise be banked, the colony restarted, and banked again.
         // A solo guild's vault is cleared too, since it would otherwise shelter the same silver.
-        public bool ResetEconomyOnNewSave { get; set; } = false;
+        public bool ResetEconomyOnNewSave { get; set; } = true;
 
         public TreasuryRules    Treasury    { get; set; } = new TreasuryRules();
         public GuildHallSettings GuildHall  { get; set; } = new GuildHallSettings();

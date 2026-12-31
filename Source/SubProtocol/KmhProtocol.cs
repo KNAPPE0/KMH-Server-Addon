@@ -67,6 +67,7 @@
             public const string TreasuryWithdrawSilver  = "kmh.treasury.withdraw_silver";// client -> server
             public const string TreasuryDepositItem     = "kmh.treasury.deposit_item";   // client -> server
             public const string TreasuryWithdrawItem    = "kmh.treasury.withdraw_item";  // client -> server
+            public const string TreasuryDiscardItem     = "kmh.treasury.discard_item";   // client -> server (destroy stored goods; nothing is delivered)
             public const string TreasuryGrant           = "kmh.treasury.grant";          // server -> client (materialize a confirmed withdrawal into the colony)
             public const string TreasuryDepositConfirm  = "kmh.treasury.deposit_confirm";   // client -> server (these deposit txns are now durably saved locally)
             public const string TreasuryDepositReconcile= "kmh.treasury.deposit_reconcile"; // client -> server (full set of durably-saved deposit txns, sent on connect)
@@ -188,6 +189,7 @@
             public const string SiteMetaPush            = "kmh.site_meta";                // client -> server
             // A separate envelope from the labels push, which is already near the frame cap.
             public const string ItemValues              = "kmh.item_values";              // client -> server
+            public const string ItemPrices              = "kmh.item_prices";              // client -> server (thousandths of a silver, for prices a whole number misstates)
             public const string ConditionDefs           = "kmh.condition_defs";           // client -> server
 
             public const string DebugLog                = "kmh.debug.log";                // client -> server

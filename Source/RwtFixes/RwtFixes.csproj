@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- For RWT 26.11.21.1 to 26.12.31.1. The RT payload carries the result and loads it on those releases. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework><LangVersion>latest</LangVersion><Nullable>disable</Nullable><ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>KMHAddon.RwtFixes</AssemblyName><RootNamespace>KMHServerAddon.RwtFixes</RootNamespace><DebugType>none</DebugType>
+    <OutputPath>bin\</OutputPath><AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath><GenerateDependencyFile>false</GenerateDependencyFile>
+    <PathMap>$(MSBuildProjectDirectory)=/_/</PathMap>
+    <Rwt Condition="'$(Rwt)' == ''">$(MSBuildThisFileDirectory)..\..\..\rwt-26.11.21.1\Server</Rwt>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="$(Rwt)\RTServer.dll" Private="false" /><Reference Include="$(Rwt)\RTShared.dll" Private="false" /><Reference Include="$(Rwt)\RTNetwork.dll" Private="false" />
+    <PackageReference Include="Lib.Harmony" Version="2.4.2" ExcludeAssets="runtime" /><PackageReference Include="Newtonsoft.Json" Version="13.0.4" ExcludeAssets="runtime" />
+  </ItemGroup>
+</Project>

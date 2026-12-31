@@ -27,6 +27,7 @@ namespace KMHServerAddon.Features.ItemLabels
         {
             KmhRouter.RegisterHandler(KmhProtocol.Kind.ItemLabels,    OnPush);
             KmhRouter.RegisterHandler(KmhProtocol.Kind.ItemValues,    OnValues);
+            KmhRouter.RegisterHandler(KmhProtocol.Kind.ItemPrices,    OnPrices);
             KmhRouter.RegisterHandler(KmhProtocol.Kind.ConditionDefs, OnConditions);
         }
 
@@ -133,6 +134,15 @@ namespace KMHServerAddon.Features.ItemLabels
                 $"ItemLabels: received {payload.Labels.Count} entries from {client?.GetData<UserFile>()?.Username ?? "?"}");
             // Only when a def became fungible: the compaction walks every vault under the treasury lock.
             if (newFungible) { CompactionsRequested++; Features.Treasury.TreasuryStore.CompactFungiblePayloads(); }
+        }
+
+        private static void OnPrices(ServerClient client, KmhEnvelope env)
+        {
+            ItemLabelsPush payload = env?.DataAs<ItemLabelsPush>();
+            if (payload?.Values == null || payload.Values.Count == 0) return;
+            if (!Admit(client, payload.Values.Count)) return;
+            ItemLabelCache.ApplyPrices(payload.Values);
+            Track(UserOf(client), ItemLabelCache.KindPrices, payload.Fingerprint, payload.ChunkIndex, payload.ChunkTotal, AsText(payload.Values), null);
         }
 
         private static void OnValues(ServerClient client, KmhEnvelope env)

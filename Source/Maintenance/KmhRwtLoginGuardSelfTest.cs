@@ -27,7 +27,11 @@ namespace KMHServerAddon.Maintenance
                 ServerClient Fake(string name)
                 {
                     var c = new ServerClient(null, null, createListener: false);
-                    if (name != null) c.GetData<UserFile>(new UserFile { Username = name });
+                    if (name == null) return c;
+                    var u = new UserFile { Username = name };
+                    // RWT 26.12.31.1 tells two sessions of one player by the hash.
+                    HarmonyLib.Traverse.Create(u).Property("Hash").SetValue("H" + name);
+                    c.GetData<UserFile>(u);
                     return c;
                 }
                 ServerClient sender = Fake("selftest_relay_a"), peer = Fake("selftest_relay_b"), scanner = Fake(null);
@@ -737,7 +741,7 @@ namespace KMHServerAddon.Maintenance
                         MethodBase receive = Patch_PM_Saves_ReceiveSave.Target();
                         Type pktType = HarmonyLib.AccessTools.TypeByName("RTNetwork.Packets.PKT_Save");
                         Type common = HarmonyLib.AccessTools.TypeByName("RTShared.Misc.CommonValues");
-                        object fmt = common == null ? null : (HarmonyLib.AccessTools.Field(common, "DefaultSaveFormat")?.GetValue(null) ?? HarmonyLib.AccessTools.Property(common, "DefaultSaveFormat")?.GetValue(null));
+                        object fmt = common == null ? null : (HarmonyLib.AccessTools.Field(common, "DefaultSaveFormat")?.GetValue(null) ?? HarmonyLib.AccessTools.Property(common, "DefaultSaveFormat")?.GetValue(null) ?? HarmonyLib.AccessTools.Field(common, "DefaultFileFormat")?.GetValue(null));
                         if (receive == null || pktType == null || fmt == null) return (false, $"RWT shapes: receive {receive != null}, packet {pktType != null}, format {fmt != null}");
                         bool atBoot = HarmonyLib.GeneralExtensions.HasHarmonyAttribute(typeof(Patch_PM_Saves_ReceiveSave));
                         int before = Patch_PM_Saves_ReceiveSave.Replaced;
@@ -751,7 +755,14 @@ namespace KMHServerAddon.Maintenance
                         HarmonyLib.Traverse.Create(user).Property("Hash").SetValue("HSELFTESTUPLOAD");
                         c.GetData<UserFile>(user);
                         object pkt = Activator.CreateInstance(pktType);
-                        HarmonyLib.Traverse.Create(pkt).Property("FileBytes").SetValue(new byte[] { 7, 7, 7 });
+                        if (KmhSplitSaves.Active)
+                        {
+                            object part = Activator.CreateInstance(HarmonyLib.AccessTools.TypeByName("RTNetwork.Packets.PlayerSavePart"));
+                            HarmonyLib.Traverse.Create(part).Property("FileBytes").SetValue(new byte[] { 7, 7, 7 });
+                            HarmonyLib.Traverse.Create(part).Property("IsLastPart").SetValue(true);
+                            HarmonyLib.Traverse.Create(pkt).Property("PSavePart").SetValue(part);
+                        }
+                        else HarmonyLib.Traverse.Create(pkt).Property("FileBytes").SetValue(new byte[] { 7, 7, 7 });
                         Master.SavesPath = dir;
                         DateTime asked = DateTime.UtcNow;
                         receive.Invoke(null, new object[] { c, pkt });
@@ -762,7 +773,7 @@ namespace KMHServerAddon.Maintenance
                         // Only an upload that reached the disk backs a transfer confirmation.
                         var unwritten = new ServerClient(null, null, createListener: false);
                         unwritten.GetData<UserFile>(new UserFile { Username = "selftest_upload" });
-                        typeof(Patch_PM_Saves_ReceiveSave).GetMethod("Postfix", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { unwritten });
+                        typeof(Patch_PM_Saves_ReceiveSave).GetMethod("Postfix", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { unwritten, new object[] { unwritten, pkt } });
                         bool backs = Features.Transfers.KmhRwtTransfers.SavedAt(c) > 0 && Features.Transfers.KmhRwtTransfers.SavedAt(unwritten) == 0;
                         // A newer upload that fails leaves none backing it, though an older one landed; the same bytes again, as a paused game saves, land and back.
                         Master.SavesPath = Path.Combine(dir, "missing");
@@ -784,6 +795,95 @@ namespace KMHServerAddon.Maintenance
                 }
                 finally { Directory.Delete(dir, true); }
             });
+
+#if RWT_RT
+            Check("Saves: a save in either of RWT's forms is carried over to the one this RWT reads, the newer one wins, and an upload cut off half-way neither counts as a save nor blocks the next", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "kmh-selftest-carry-" + Guid.NewGuid().ToString("N")), s0 = Master.SavesPath;
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    Master.SavesPath = dir;
+                    var c = new ServerClient(null, null, createListener: false);
+                    var user = new UserFile { Username = "selftest_carry" };
+                    HarmonyLib.Traverse.Create(user).Property("Hash").SetValue("HCARRY");
+                    c.GetData<UserFile>(user);
+                    string plain = Path.Combine(dir, "HCARRY" + KmhSplitSaves.Plain), packed = Path.Combine(dir, "HCARRY" + KmhSplitSaves.Packed), temp = Path.Combine(dir, "HCARRY" + KmhSplitSaves.Temp);
+                    byte[] one = System.Text.Encoding.UTF8.GetBytes("<?xml version=\"1.0\" encoding=\"utf-8\"?><savegame>" + new string('a', 5000) + "</savegame>"), two = System.Text.Encoding.UTF8.GetBytes("<savegame>two</savegame>");
+                    byte[] zipped;
+                    using (var m = new MemoryStream()) { using (var z = new System.IO.Compression.GZipStream(m, System.IO.Compression.CompressionMode.Compress)) z.Write(one, 0, one.Length); zipped = m.ToArray(); }
+                    bool forms = new[] { one, zipped, KmhSplitSaves.Pack(one), KmhSplitSaves.Pack(zipped) }.All(b => KmhSplitSaves.Unpack(b)?.SequenceEqual(one) == true)
+                              && KmhSplitSaves.Unpack(new byte[] { 1, 2, 3 }) == null && KmhSplitSaves.Unpack(new byte[] { 0xc9, 0, 0 }) == null;
+                    bool active = KmhSplitSaves.Active;
+                    string from = active ? packed : plain, to = active ? plain : packed;
+                    byte[] Written() => active ? File.ReadAllBytes(to) : KmhSplitSaves.Unpack(File.ReadAllBytes(to));
+                    File.WriteAllBytes(from, active ? KmhSplitSaves.Pack(one) : one);
+                    bool carried = KmhSplitSaves.Ready(c) && Written().SequenceEqual(one) && File.Exists(from);
+                    File.WriteAllBytes(from, active ? KmhSplitSaves.Pack(two) : two);
+                    File.SetLastWriteTimeUtc(from, DateTime.UtcNow.AddHours(-1));
+                    bool olderLeft = KmhSplitSaves.Ready(c) && Written().SequenceEqual(one);
+                    File.SetLastWriteTimeUtc(from, DateTime.UtcNow.AddHours(1));
+                    bool newerWins = KmhSplitSaves.Ready(c) && Written().SequenceEqual(two);
+                    File.Delete(from); File.Delete(to);
+                    File.WriteAllBytes(from, new byte[] { 1, 2, 3 });
+                    bool unreadable = !KmhSplitSaves.Ready(c) && !File.Exists(to);
+                    File.Delete(from);
+                    bool cut = true;
+                    if (active)
+                    {
+                        var stream = typeof(ServerClient).GetField("FStream");
+                        var open = File.OpenWrite(temp);
+                        stream.SetValue(c, open);
+                        KmhSplitSaves.Left(c);
+                        bool closed = stream.GetValue(c) == null && !File.Exists(temp);
+                        File.WriteAllBytes(temp, two);
+                        cut = closed && !KmhSplitSaves.Has(c) && !File.Exists(temp);
+                        File.WriteAllBytes(plain, two);
+                        cut = cut && KmhSplitSaves.Has(c);
+                    }
+                    bool temps = !Directory.GetFiles(dir).Any(f => f.EndsWith(".kmh-upload", StringComparison.Ordinal));
+                    return (forms && carried && olderLeft && newerWins && unreadable && cut && temps,
+                            $"RWT reads {(active ? "plain" : "packed")}; all forms read {forms}, carried over {carried}, older one left {olderLeft}, newer one wins {newerWins}, unreadable refused {unreadable}, cut-off upload cleared {cut}, no temp left {temps}");
+                }
+                finally { Master.SavesPath = s0; Directory.Delete(dir, true); }
+            });
+
+            Check("Password: the server password goes along to the file a newer RWT reads, once, and never over one that is there", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "kmh-selftest-password-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    string now = Path.Combine(dir, "PasswordConfig.bin");
+                    File.WriteAllText(Path.Combine(dir, "PasswordConfig.json"), "{\"Password\":\"HASHED\"}");
+                    KmhSplitSaves.KeepPassword(dir);
+                    bool renamed = HarmonyLib.AccessTools.Property(HarmonyLib.AccessTools.TypeByName("RTServer.Files.FL_PasswordConfig"), "File") != null;
+                    bool ok = File.Exists(now) == renamed;
+                    if (renamed)
+                    {
+                        Type file = HarmonyLib.AccessTools.TypeByName("RTServer.Files.FL_PasswordConfig");
+                        object read = Newtonsoft.Json.JsonConvert.DeserializeObject(File.ReadAllText(now), file);
+                        ok = HarmonyLib.Traverse.Create(read).Property("File").Property("HashedPassword").GetValue() as string == "HASHED";
+                        File.WriteAllText(now, "{}");
+                        KmhSplitSaves.KeepPassword(dir);
+                        ok = ok && File.ReadAllText(now) == "{}";
+                    }
+                    return (ok, renamed ? "carried over as this RWT reads it" : "this RWT still reads the old file");
+                }
+                finally { Directory.Delete(dir, true); }
+            });
+
+            Check("RWT fixes: every part takes hold on the releases they were written for, and none on another", () =>
+            {
+                bool fits = KmhRwtFixes.Fits("26.11.21.1") && KmhRwtFixes.Fits("26.12.24.1") && KmhRwtFixes.Fits("26.12.31.1") && !KmhRwtFixes.Fits("26.10.15.1") && !KmhRwtFixes.Fits("27.1.2.1") && !KmhRwtFixes.Fits("");
+                if (!KmhRwtFixes.Fits(RwtCompat.ExecutableVersion)) return (fits, $"not for RWT {RwtCompat.ExecutableVersion}");
+                Type fixes = KmhRwtFixes.Load().GetType("KMHServerAddon.RwtFixes.Fixes");
+                string said = "";
+                try { fixes.GetMethod("Install").Invoke(null, new object[] { (Action<string>)(s => said += s) }); }
+                finally { (fixes.GetField("H", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null) as HarmonyLib.Harmony)?.UnpatchAll("knappe.kmh.rwtfixes"); }
+                return (fits && said.Contains("parts on") && !said.Contains("off:"), said);
+            });
+#endif
 
             Check("Shutdown: every logged-in player is asked to save, and the stop waits only until each has uploaded or left", () =>
             {
@@ -822,7 +922,8 @@ namespace KMHServerAddon.Maintenance
             {
                 const int M = 1024 * 1024;
                 bool matrix = Patch_Network_LargePackets.Allows(20 * M, true, true) && Patch_Network_LargePackets.Allows(64 * M - 1, true, true)
-                           && !Patch_Network_LargePackets.Allows(20 * M, false, true) && !Patch_Network_LargePackets.Allows(20 * M, true, false)
+                           && !Patch_Network_LargePackets.Allows(20 * M, false, true) && Patch_Network_LargePackets.Allows(20 * M, true, false) == Patch_Network_LargePackets.OwnCap > 20 * M
+                           && !Patch_Network_LargePackets.Allows(40 * M, true, false)
                            && !Patch_Network_LargePackets.Allows(64 * M, true, true) && !Patch_Network_LargePackets.Allows(16 * M - 1, true, true)
                            && Patch_Network_LargePackets.RefusedBeforeLogin(M + 1, false) && !Patch_Network_LargePackets.RefusedBeforeLogin(M, false)
                            && !Patch_Network_LargePackets.RefusedBeforeLogin(8 * M, true);
@@ -938,7 +1039,7 @@ namespace KMHServerAddon.Maintenance
                 Type pktType = HarmonyLib.AccessTools.TypeByName("RTNetwork.Packets.PKT_WorldObject");
                 Type common = HarmonyLib.AccessTools.TypeByName("RTShared.Misc.CommonValues");
                 PropertyInfo dirProp = HarmonyLib.AccessTools.Property(typeof(Master), "WorldObjectsPath");
-                object fmt = common == null ? null : (HarmonyLib.AccessTools.Field(common, "DefaultSaveFormat")?.GetValue(null) ?? HarmonyLib.AccessTools.Property(common, "DefaultSaveFormat")?.GetValue(null));
+                object fmt = common == null ? null : (HarmonyLib.AccessTools.Field(common, "DefaultSaveFormat")?.GetValue(null) ?? HarmonyLib.AccessTools.Property(common, "DefaultSaveFormat")?.GetValue(null) ?? HarmonyLib.AccessTools.Field(common, "DefaultFileFormat")?.GetValue(null));
                 MethodInfo add = mgr == null ? null : HarmonyLib.AccessTools.Method(mgr, "AddWorldObject");
                 MethodInfo remove = mgr == null ? null : HarmonyLib.AccessTools.Method(mgr, "RemoveWorldObject");
                 if (fileType == null || pktType == null || dirProp == null || fmt == null || add == null || remove == null)
@@ -972,8 +1073,10 @@ namespace KMHServerAddon.Maintenance
                     catch (TargetInvocationException e) { thrown = e.InnerException?.GetType().Name; }
                     bool untouched = File.ReadAllText(heldPath).Contains("someone") && Directory.GetFiles(dir).Length == 1;
                     int kept = Patch_ResponseShortcut_NoWorldObjectKick.Kept - kept0;
+                    // RWT 26.12.31.1 no longer kicks for removing one that is gone.
+                    int kicks = new[] { add, remove }.Count(m => HarmonyLib.PatchProcessor.ReadMethodBody(m).Any(i => i.Value is MethodInfo g && g.Name == "SendIllegalPacket"));
                     bool cleared = Patch_PM_WorldObject_Steps.Step == null;
-                    return (thrown == null && untouched && kept == 2 && cleared, $"kicked by {thrown ?? "nothing"}, held record untouched {untouched}, kicks turned into notes {kept} of 2, step cleared after {cleared}");
+                    return (thrown == null && untouched && kept == kicks && kicks > 0 && cleared, $"kicked by {thrown ?? "nothing"}, held record untouched {untouched}, kicks turned into notes {kept} of {kicks}, step cleared after {cleared}");
                 }
                 finally { h.UnpatchAll(h.Id); dirProp.SetValue(null, d0); Directory.Delete(dir, true); }
             });
@@ -1175,7 +1278,7 @@ namespace KMHServerAddon.Maintenance
                     // The runner applies no patches: hook the save step as boot does, so a returned trade is tried against the real RWT method.
                     ((IEnumerable<HarmonyLib.CodeInstruction>)typeof(Patch_PM_Saves_ServerCopy).GetMethod("Transpiler", BindingFlags.NonPublic | BindingFlags.Static)
                         .Invoke(null, new object[] { HarmonyLib.PatchProcessor.GetOriginalInstructions(Patch_PM_Saves_ServerCopy.Target()) })).ToList();
-                    SubProtocol.KmhHandshakeHandler.StoreClientCaps(a, new[] { SubProtocol.KmhClientCapabilities.RwtTransfers });
+                    SubProtocol.KmhHandshakeHandler.StoreClientCaps(a, new[] { SubProtocol.KmhClientCapabilities.RwtTransfers, SubProtocol.KmhClientCapabilities.TradeDelivery });
                     foreach (ServerClient c in new[] { a, b }) Network.ServerClients.TryAdd(c, -1);
                     Patch_PM_Transfers_Journal.SentForTest = (to, step) => sent.Add((to.GetData<UserFile>()?.Username, step));
                     byte[] payload = Patch_PM_Transfers_Journal.PacketBytesForTest(Features.Transfers.KmhRwtTransfers.Gift, Features.Transfers.KmhRwtTransfers.Request, new List<string> { "selftest-thing" });
@@ -1249,14 +1352,14 @@ namespace KMHServerAddon.Maintenance
                     foreach (var o in owedAtStart) Features.Transfers.KmhRwtTransfers.Move(x => x.Id == o.Id, Features.Transfers.KmhRwtTransfers.Placed, true);
                     string s0 = Master.SavesPath, st0 = Master.SettlementsPath;
                     string settlements = Path.Combine(Path.GetTempPath(), "kmh-selftest-settlements-" + Guid.NewGuid().ToString("N"));
-                    bool path, relayed, countered, counterLeft, ownBack, claimFirst, paused, full, unwritten, unsavedWaits;
+                    bool path, relayed, countered, counterLeft, ownBack, claimFirst, bothHalves, paused, full, unwritten, unsavedWaits;
                     string mine;
                     try
                     {
                         Master.SavesPath = Path.GetTempPath();
                         a.GetData<UserFile>().Hash = "selftesthash";
                         bool byName = Patch_PM_Transfers_Journal.SaveKey == "get_Username";
-                        mine = Path.Combine(Path.GetTempPath(), (byName ? an : "selftesthash") + RwtPackets.Ext);
+                        mine = Path.Combine(Path.GetTempPath(), (byName ? an : "selftesthash") + KmhSplitSaves.Ext);
                         path = Patch_PM_Transfers_Journal.SavePath(a) == mine && (byName || Patch_PM_Transfers_Journal.SavePath(b) == null);
                         Network.ServerClients.TryAdd(b, -1);
                         Directory.CreateDirectory(settlements);
@@ -1325,6 +1428,11 @@ namespace KMHServerAddon.Maintenance
                         bool strayHeld = sent.Count == sent0 && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == tc.Id && x.State == Features.Transfers.KmhRwtTransfers.Countered) == 1;
                         answer.Invoke(null, new object[] { a, Toward(reAccept), reAccept });
                         answer.Invoke(null, new object[] { a, Toward(reAccept), reAccept });
+                        // The accepter's half comes from the same claim, once; the stray and the repeated answer owe nobody anything.
+                        var halves = Features.Transfers.KmhRwtTransfers.Snapshot().Where(x => x.Kind == "gift" && x.To == an && x.ToSender && x.Hash == counterHash && x.Payload != null).ToList();
+                        bothHalves = halves.Count == 1 && halves[0].State == Features.Transfers.KmhRwtTransfers.Undelivered
+                                     && kmh.Any(k => k.kind == SubProtocol.KmhProtocol.Kind.RwtTransferAnnounce && Field(k.data, "i") as string == halves[0].Id);
+                        foreach (var half in halves) Features.Transfers.KmhRwtTransfers.Move(x => x.Id == half.Id, Features.Transfers.KmhRwtTransfers.Placed, true);
                         bool claimedOnce = sent.Count == sent0 + 1 && sent.Last() == (bn, Features.Transfers.KmhRwtTransfers.ReAccept)
                                            && Features.Transfers.KmhRwtTransfers.Count(x => x.Id == tc.Id && x.State == Features.Transfers.KmhRwtTransfers.Settling && x.SettleTo == bn
                                                                                        && !x.SettleOwn && x.Payload == Convert.ToBase64String(offer)) == 1;
@@ -1381,6 +1489,13 @@ namespace KMHServerAddon.Maintenance
                         paused = sent.Count == sent1 + 1 && sent.Last() == (an, Features.Transfers.KmhRwtTransfers.Recover)
                                  && Features.Transfers.KmhRwtTransfers.Count(_ => true) == records && Noticed(Patch_PM_Transfers_Journal.TradesPaused);
                         Features.FeaturesConfig.Current.RwtDirectTrades = true;
+                        // A game that places the counter-offer itself could get it after the trade was called off, so it is refused first.
+                        SubProtocol.KmhHandshakeHandler.StoreClientCaps(a, new[] { SubProtocol.KmhClientCapabilities.RwtTransfers });
+                        int sentOld = sent.Count;
+                        relay.Invoke(null, new object[] { a, tradeAsk, offer });
+                        paused = paused && sent.Count == sentOld + 1 && sent.Last() == (an, Features.Transfers.KmhRwtTransfers.Recover)
+                                 && Features.Transfers.KmhRwtTransfers.Count(_ => true) == records && Noticed(Patch_PM_Transfers_Journal.TradeNeedsUpdate);
+                        SubProtocol.KmhHandshakeHandler.StoreClientCaps(a, new[] { SubProtocol.KmhClientCapabilities.RwtTransfers, SubProtocol.KmhClientCapabilities.TradeDelivery });
                         relay.Invoke(null, new object[] { a, tradeAsk, offer });
                         paused = paused && Features.Transfers.KmhRwtTransfers.Count(x => x.Kind == "trade" && x.State == Features.Transfers.KmhRwtTransfers.Asked && x.From == an) == 1;
                         Features.Transfers.KmhRwtTransfers.CapForTest = Features.Transfers.KmhRwtTransfers.StoredBytes() + 4;
@@ -1544,11 +1659,11 @@ namespace KMHServerAddon.Maintenance
                     bool unhooked = !Patch_PM_Transfers_Journal.HoldsForSave(Features.Transfers.KmhRwtTransfers.Gift, a);
                     Patch_PM_Transfers_Journal._saveKey = key0;
                     bool ok = Patch_PM_Transfers_Journal.Applied && holds && unhooked && path && relayed && otherSession && released && dropped && savedThenLeft && back && restart
-                              && atLoad && tradesEnded && countered && counterLeft && claimFirst && ownBack && paused && full && unwritten && unsavedWaits && reoffered && backed;
+                              && atLoad && tradesEnded && countered && counterLeft && claimFirst && bothHalves && ownBack && paused && full && unwritten && unsavedWaits && reoffered && backed;
                     return (ok, $"applied {Patch_PM_Transfers_Journal.Applied}; held only for a gift from a current client {holds}, and only where saves can be seen to land {unhooked}; sender's save file named {path}, recorded by the relay {relayed}; another session's save kept it {otherSession}; own save released it {released}; two minutes unsaved deliver nothing {unsavedWaits}; ended unsaved delivered nothing and the sender loads the server's copy {dropped}; "
                               + $"ended after a save written since the hold delivered it {savedThenLeft}; receiver gone, announced back to the sender {back}; restart (unsaved, saved) {expired}, sender loads the server's copy {restart}; "
                               + $"a login decides an earlier session's hold, and the server's copy is loaded until that session saves, a newer reason outliving it {atLoad}; trades from the last run owed back to both sides {tradesEnded}; counter keeps the offer {countered}, counter-offerer left so the offer is owed back until the offerer confirms {counterLeft}; "
-                              + $"answers forwarded only on a claim, unconfirmed one owed {claimFirst}; sender left after saving with an offer out, owed it back to their own colony {ownBack}; trades off refused with a notice {paused}; journal full refused with a notice {full}; journal unwritable refused with a notice, nothing kept {unwritten}; "
+                              + $"answers forwarded only on a claim, unconfirmed one owed {claimFirst}; accepter handed the counter-offer once {bothHalves}; sender left after saving with an offer out, owed it back to their own colony {ownBack}; trades off refused with a notice {paused}; journal full refused with a notice {full}; journal unwritable refused with a notice, nothing kept {unwritten}; "
                               + $"deliveries announced by id, sent once when asked, confirmed by id {reoffered}; a confirmation closes only behind a save from its session landed since the copy went out "
                               + $"(at once {atOnce}, dropped when its session ends {sessionGone}, dropped at a restart {restartGone}); only on RWT's connection behind this session's latest upload, landed "
                               + $"(link ignored {linkIgnored}, an older save then a failed newer one keeps it owed {newerFailed}, offered again to the next session {redelivered}, closed behind its landed save {recovered}, repeats change nothing {repeatQuiet}, through the router only RWT's connection settles {viaRouter}); sent {string.Join(",", sent.Select(s => s.to?.Substring(0, 14) + ":" + s.step))}");
@@ -1642,7 +1757,7 @@ namespace KMHServerAddon.Maintenance
                     // The live save and disconnect hooks, so the gift journal sees each market record first, as it does live.
                     MethodInfo savedHook = typeof(Patch_PM_Saves_ReceiveSave).GetMethod("Postfix", BindingFlags.NonPublic | BindingFlags.Static);
                     MethodInfo endHook = typeof(Patch_KmhSessionTeardown).GetMethod("Postfix", BindingFlags.NonPublic | BindingFlags.Static);
-                    void Saved(ServerClient c) => savedHook.Invoke(null, new object[] { c });
+                    void Saved(ServerClient c) => savedHook.Invoke(null, new object[] { c, new object[] { c } });
                     void Ended(ServerClient c) => endHook.Invoke(null, new object[] { c });
                     typeof(Patch_PM_Transfers_Journal).GetMethod("Prepare", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, null);
                     bool holds = KmhRwtMarket.Holds(p) && !KmhRwtMarket.Holds(Fake("selftest_mkt_x_" + tag, "hx" + tag, marks: false));
@@ -2015,7 +2130,9 @@ namespace KMHServerAddon.Maintenance
             Check("RWT files: a read that meets another thread's swap is read again rather than dropping the player, and only RWT methods that change nothing before their last read are retried", () =>
             {
                 List<MethodInfo> readers = KmhRwtReads.Readers();
-                bool login = new[] { "GetAllUserFiles", "GetUserFileFromName", "SendSaveToClient", "GetAllSettlements", "SendWorld", "LoadOrCreateUserFile" }.All(n => readers.Any(m => m.Name == n));
+                // Sending a save in parts opens the file once and takes long; the swap itself waits for that instead.
+                bool login = new[] { "GetAllUserFiles", "GetUserFileFromName", "SendSaveToClient", "GetAllSettlements", "SendWorld", "LoadOrCreateUserFile" }
+                    .All(n => (n == "SendSaveToClient" && KmhSplitSaves.Active) || readers.Any(m => m.Name == n));
                 bool noWriters = !readers.Any(m => m.Name == "CreateArchive" || m.Name.StartsWith("Save", StringComparison.Ordinal));
                 bool prepared = new[] { typeof(Patch_RwtReads_SwapRetry), typeof(Patch_RwtReads_SwapRetryVoid) }
                     .All(p => p.GetMethod("Prepare", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, null) is true);

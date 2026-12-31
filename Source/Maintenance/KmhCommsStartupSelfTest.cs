@@ -136,7 +136,7 @@ namespace KMHServerAddon.Maintenance
             // These caps are live under every mode, unlike the Custom-only fields above.
             var freshEco = new Features.Economy.EconomyConfig();
             r.Add(("economy: the always-live transaction caps are sane for a new server",
-                   freshEco.Treasury.MaxSilverDepositPerTx == 1_000_000 && freshEco.Treasury.MaxItemDepositQtyPerTx == 5_000,
+                   freshEco.Treasury.MaxSilverDepositPerTx == 1_000_000 && freshEco.Treasury.MaxItemDepositQtyPerTx == 25_000,
                    $"{freshEco.Treasury.MaxSilverDepositPerTx} silver / {freshEco.Treasury.MaxItemDepositQtyPerTx} items"));
             r.Add(("mail: a new server caps an attachment well below a billion",
                    new Features.Mail.MailConfig().MaxAttachSilver == 500_000, ""));

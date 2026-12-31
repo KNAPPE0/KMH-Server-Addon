@@ -370,7 +370,7 @@ namespace KMHServerAddon.SubProtocol.Patches
         private static MethodBase TargetMethod() => Target();
         private static bool Prepare() => Target() != null;
 
-        internal static readonly MethodInfo Force = AccessTools.Method(typeof(Patch_PM_Saves_ServerCopy), nameof(ForceFor));
+        internal static readonly MethodInfo Force = AccessTools.Method(typeof(Patch_PM_Saves_ServerCopy), nameof(ForceOnce));
 
         // RWT's own setting stays first: ForceUseSave = its value, or this player's.
         [HarmonyTranspiler]
@@ -390,6 +390,19 @@ namespace KMHServerAddon.SubProtocol.Patches
             Hooked = done == 1;
             if (!Hooked) ServerLog.Warn("Saves: RWT's step that sends a player their save was not found; a player whose gift or market delivery was undone may load their own copy and keep it twice.");
             return list;
+        }
+
+        // A save sent in parts asks once per part; the first answer holds for the whole save.
+        [ThreadStatic] private static ServerClient _asked;
+        [ThreadStatic] private static bool _answer;
+        internal static void NewLoad() => _asked = null;
+
+        internal static bool ForceOnce(bool configured, ServerClient client)
+        {
+            if (client != null && ReferenceEquals(_asked, client)) return _answer;
+            _answer = ForceFor(configured, client);
+            _asked = client;
+            return _answer;
         }
 
         internal static bool ForceFor(bool configured, ServerClient client)

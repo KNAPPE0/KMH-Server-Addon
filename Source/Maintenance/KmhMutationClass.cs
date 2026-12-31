@@ -23,6 +23,7 @@ namespace KMHServerAddon.Maintenance
                 // The client latches these on send, not on our accept, so a refusal loses the session's data for good.
                 case SubProtocol.KmhProtocol.Kind.ItemLabels:
                 case SubProtocol.KmhProtocol.Kind.ItemValues:
+                case SubProtocol.KmhProtocol.Kind.ItemPrices:
                 case SubProtocol.KmhProtocol.Kind.SiteMetaPush:
                     return true;
 

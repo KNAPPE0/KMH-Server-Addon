@@ -83,8 +83,16 @@ namespace KMHServerAddon.Extensibility
             return ordered;
         }
 
+        // Handed out on their own before this release; run beside the built-in ones they would do everything twice.
+        internal static readonly string[] BuiltIn = { "RwtServerFixes", "RwtSlowDownloads" };
+
         private static void TryLoadAssembly(string dllPath)
         {
+            if (Array.IndexOf(BuiltIn, Path.GetFileNameWithoutExtension(dllPath)) >= 0)
+            {
+                ServerLog.Info($"Extensions: '{Path.GetFileName(dllPath)}' is part of Colony Nexus now and was left out; you can delete that file.");
+                return;
+            }
             Assembly asm;
             try { asm = Assembly.LoadFrom(dllPath); }
             catch (Exception ex)

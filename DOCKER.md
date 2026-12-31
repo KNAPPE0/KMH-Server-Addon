@@ -16,7 +16,7 @@ docker run -d --name colony-nexus --restart unless-stopped \
   -p 25555:25555 -p 5099:5099 -v colony-nexus-data:/data \
   -e KMH_SERVER_NAME="My Colony Nexus Server" -e KMH_OWNER="YourRimWorldTogetherName" \
   --stop-signal SIGINT --stop-timeout 120 \
-  ghcr.io/knappe0/kmh-server-addon:1.4.0.2
+  ghcr.io/knappe0/kmh-server-addon:1.4.1
 ```
 
 The first start sets the server up, which takes a few minutes. Follow it with `docker logs -f colony-nexus`. The container reports `healthy` once the server is running.
@@ -102,16 +102,15 @@ docker compose up -d
 At start the container sees that the image is newer than the server in `/data`. Setup then backs the server up and updates it; the world and your settings are kept.
 
 - To update only when you choose, set `KMH_AUTO_UPDATE=false`.
-- Colony Nexus v1.4.0.2 (build rel-317) speaks wire protocol v4 and admits rel-317 clients and newer: update the image AND tell your players to update the Colony Nexus mod (an older client, such as rel-310, is refused with a message to update through the Steam Workshop). Saves and `/data` stay compatible both ways.
+- Colony Nexus v1.4.1 (build rel-318) speaks wire protocol v4 and admits rel-318 clients and newer: update the image AND tell your players to update the Colony Nexus mod (an older client, such as rel-317, is refused with a message to update through the Steam Workshop). Saves and `/data` stay compatible both ways.
 - Since 1.4.0.1, players must sign in with Steam, and the server checks each join with Colony Nexus Global. A server that never registered admits nobody after the update: run `docker exec colony-nexus colony-nexus console kmh global private` once (privately, never listed), then `kmh global status` to check.
-- `1.4.0`, `1.4` and `latest` move to each newer release. A tag that ends in a build number, like `1.4.0.2-rel317`, names one build and never moves: use it to stay on exactly that build.
+- `1.4` and `latest` move to each newer release. A tag that ends in a build number, like `1.4.1-rel318`, names one build and never moves: use it to stay on exactly that build.
 
 | Tag | Follows |
 |---|---|
-| `1.4.0.2-rel317` | This exact build, never changes |
-| `1.4.0.2` | This version (build rel-317) |
-| `1.4.0.1` | The previous version, last built as rel-310; no longer updated |
-| `1.4.0` | 1.4.0 and its fixes (now 1.4.0.2) |
+| `1.4.1-rel318` | This exact build, never changes |
+| `1.4.1` | This version (build rel-318) |
+| `1.4.0` | 1.4.0 and its fixes, last 1.4.0.2; no longer updated |
 | `1.4` | 1.4.x releases |
 | `latest` | Every stable release |
 
@@ -149,7 +148,7 @@ Set `KMH_GAME_PORT` and `KMH_API_PORT` in `.env` to the ports the old server use
 ```sh
 docker volume create colony-nexus-data
 docker run --rm --user 0 -v colony-nexus-data:/data -v /path/to/old/server:/old:ro \
-  --entrypoint sh ghcr.io/knappe0/kmh-server-addon:1.4.0.2 -c 'cp -a /old/. /data/ && chown -R 10001:10001 /data'
+  --entrypoint sh ghcr.io/knappe0/kmh-server-addon:1.4.1 -c 'cp -a /old/. /data/ && chown -R 10001:10001 /data'
 ```
 
 3. Start the container. Setup backs the server up, then updates its program files to the image's version. The world and settings are kept.
@@ -162,7 +161,7 @@ docker run --rm --user 0 -v colony-nexus-data:/data -v /path/to/old/server:/old:
 
 ```sh
 docker run --rm --user 0 -v colony-nexus-data:/data -v /path/to/windows-copy:/old:ro \
-  --entrypoint sh ghcr.io/knappe0/kmh-server-addon:1.4.0.2 \
+  --entrypoint sh ghcr.io/knappe0/kmh-server-addon:1.4.1 \
   -c 'for d in Assets Configs KMH-Data kmh-extensions; do [ -d "/old/$d" ] && cp -a "/old/$d" /data/; done; chown -R 10001:10001 /data'
 ```
 
@@ -190,7 +189,7 @@ docker compose up -d
 **Unraid.**
 
 1. Go to Docker, then Add Container.
-2. Repository: `ghcr.io/knappe0/kmh-server-addon:1.4.0.2`.
+2. Repository: `ghcr.io/knappe0/kmh-server-addon:1.4.1`.
 3. Add two TCP ports (25555, 5099) and a path, `/data` to a share folder such as `/mnt/user/appdata/colony-nexus`.
 4. Add the `KMH_` variables you need.
 5. Set Extra Parameters to `--stop-signal SIGINT --stop-timeout 120`.

@@ -29,9 +29,9 @@ namespace KMHServerAddon.Features
         public bool Reports           { get; set; } = true;
         // RimWorld's fourth game speed for every player; off leaves it to RimWorld Together admins in development mode.
         public bool FourthSpeed       { get; set; } = true;
-        // Off by default: RWT places a counter-offer in the accepting game before the server decides, so a trade cannot be
-        // made all-or-nothing. Off answers every trade request "not available"; gifts and both markets are unaffected.
-        public bool RwtDirectTrades   { get; set; } = false;
+        // Goods, animals, colonists, slaves and prisoners straight between two players, all-or-nothing. A player whose client
+        // cannot do that is told to update. Off answers every trade request "not available"; gifts and both markets are unaffected.
+        public bool RwtDirectTrades   { get; set; } = true;
 
         private static FeaturesConfig _current;
         public static FeaturesConfig Current => _current ?? (_current = LoadOrDefault());

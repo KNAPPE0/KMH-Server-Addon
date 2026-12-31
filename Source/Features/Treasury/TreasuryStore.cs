@@ -778,6 +778,15 @@ namespace KMHServerAddon.Features.Treasury
         public static List<Items.KmhThingPayload> WithdrawPayloads(string username, string fingerprint, int qty, string note = "")
             => WithdrawPayloadsInternal(username, fingerprint, qty, null, note, out _, null, null, out _);
 
+        internal const string DiscardNote = "discarded";
+
+        // Units destroyed. A stored stack that cannot be split goes whole or stays, as in a withdrawal.
+        internal static long Discard(string username, string fingerprint, string itemDefName, int qty)
+        {
+            if (string.IsNullOrEmpty(fingerprint)) return WithdrawItem(username, itemDefName, qty, DiscardNote) ? qty : 0;
+            return WithdrawPayloads(username, fingerprint, qty, DiscardNote)?.Sum(p => (long)p.StackCount) ?? 0;
+        }
+
         // Mirrors ColonyGoods.PayloadsTooLarge. Every saved payload needs at least one stack.
         // A client that knows its local definition can only increase this estimate, never waive the cap.
         internal const int MaxStacksPerDelivery = 1_000;
@@ -1020,6 +1029,7 @@ namespace KMHServerAddon.Features.Treasury
         // Wear is weight-averaged on merge, so stacking never refreshes a worn item. Caller holds _lock.
         private static void AddPayloadLocked(TreasurySnapshot v, Items.KmhThingPayload payload)
         {
+            Items.KmhItemSafety.MarkPlain(payload);
             if (payload.Mergeable)
                 foreach (Items.KmhThingPayload e in v.ItemPayloads)
                     if (Items.KmhItemSafety.CanMergeFungible(e, payload))
@@ -1050,6 +1060,7 @@ namespace KMHServerAddon.Features.Treasury
                     foreach (Items.KmhThingPayload p in v.ItemPayloads)
                     {
                         if (p == null) continue;
+                        Items.KmhItemSafety.MarkPlain(p);   // chunks and the like stored one row each before 1.4.1
                         // Only a per-instance vouch is trusted: a def-level one would merge away a stored blob's state.
                         bool merged = false;
                         if (p.Mergeable)

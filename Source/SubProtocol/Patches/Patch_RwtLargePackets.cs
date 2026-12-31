@@ -12,6 +12,13 @@ namespace KMHServerAddon.SubProtocol.Patches
     internal static class Patch_Network_LargePackets
     {
         internal const int RwtCap = 16 * 1024 * 1024, Cap = 64 * 1024 * 1024;
+        // RWT's own limit went from 16 to 32 MiB in 26.12.31.1; what it takes by itself still counts against the budget below.
+        internal static readonly int OwnCap = ReadOwnCap();
+        private static int ReadOwnCap()
+        {
+            FieldInfo f = AccessTools.Field(typeof(Network), "MaxPacketSizeBytes");
+            return f?.IsStatic == true && f.GetValue(null) is int own && own > 0 ? own : RwtCap;
+        }
         // A login with hundreds of mods is tens of KB; before login RWT would allocate up to 16 MiB for anyone who connects.
         internal const int PreLoginCap = 1024 * 1024;
 
@@ -65,7 +72,7 @@ namespace KMHServerAddon.SubProtocol.Patches
 
         // Only a logged-in player whose client can read the save back.
         internal static bool Allows(int length, bool loggedIn, bool clientReadsLarge)
-            => length >= RwtCap && length < Cap && loggedIn && clientReadsLarge;
+            => length >= RwtCap && length < Cap && loggedIn && (clientReadsLarge || length < OwnCap);
 
         // One read always fits; more wait until the ones before them finish, and give up after waitMs.
         internal static bool TryReserve(long bytes, int waitMs)

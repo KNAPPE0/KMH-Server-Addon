@@ -41,6 +41,12 @@ namespace KMHServerAddon
                 return 1;
             }
 #if RWT_RT
+            try { Maintenance.KmhSplitSaves.KeepPassword(System.IO.Path.Combine(Master.MainPath ?? System.IO.Directory.GetCurrentDirectory(), "Configs")); }
+            catch (System.Exception ex)
+            {
+                System.Console.Error.WriteLine($"Colony Nexus could not carry the server password over ({ex.Message}); refusing to start, so the server is not open to everyone. Set it again in Configs/PasswordConfig.bin or delete PasswordConfig.json.");
+                return 1;
+            }
             if (!Maintenance.RwtHashKeyMigration.RunAtBoot())
             {
                 System.Console.Error.WriteLine("Colony Nexus could not rename RWT's save or guild files to the names this RWT looks for; refusing to start, so no returning player is given a new colony.");
@@ -104,6 +110,10 @@ namespace KMHServerAddon
 
                 HarmonyInstance = new Harmony(HarmonyId);
                 HarmonyInstance.PatchAll(typeof(Main_).Assembly);
+#if RWT_RT
+                Maintenance.KmhRwtFixes.Install();
+                SubProtocol.Patches.RwtSlowDownloads.Install(HarmonyInstance);
+#endif
                 Features.Enforcement.EnforcementAdmission.Install(HarmonyInstance);
                 Features.Enforcement.EnforcementAdmission.Require(Features.Identity.AccountNameGuard.Install(HarmonyInstance),
                     "RWT's account check was not found, so a look-alike of an existing account name would not be refused.");
@@ -236,6 +246,8 @@ namespace KMHServerAddon
                 bool economyModeMigrated = Features.Economy.EconomyConfig.MigrateLegacyModeToBalanced();
                 // Before backfill too: it would write the new Administrator default into an existing file.
                 bool discordSchemaCurrent = Features.Discord.DiscordConfig.MigrateSchema();
+                // Before backfill as well: that would write the new schema number into a file still holding the old values.
+                Maintenance.KmhDefaultsUpgrade.RunAtBoot();
                 // One canonical list, or a config reaches the validator but not the backfill and its new fields stay hidden.
                 int fieldsBackfilled = 0;
                 foreach ((string _, string cfgPath, object cfgDefaults) in Maintenance.KmhConfigValidation.ConfigTargets())
@@ -300,6 +312,7 @@ namespace KMHServerAddon
                 Policy.KmhPolicyStore.LoadFromDisk();
                 Transactions.KmhTransactionRepository.LoadFromDisk();
                 Maintenance.KmhDataFlush.StoresLoaded();
+                Features.Treasury.TreasuryStore.CompactFungiblePayloads();
                 // Reads the sites loaded above; once per record, so a quest site its owner ended stays ended.
                 Features.World.QuestSiteHandler.AdoptRwtRecords();
 

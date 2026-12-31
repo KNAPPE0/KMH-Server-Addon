@@ -349,18 +349,19 @@ namespace KMHServerAddon.Features.Marketplace
                 !(cfg.Marketplace.BlockSuspiciousUnderpricedListings && cfg.Marketplace.MinPercentOfTrustedValue > 0))
                 return true;
             Util.ItemKey.Split(itemDefName ?? "", out string pureDef, out _, out _);
-            long trusted = Items.KmhItemSafety.GetTrustedMarketValue(pureDef);
+            // Exact, or an item worth half a silver counts as worth a whole one and its fair price is refused.
+            double trusted = ItemLabels.ItemLabelCache.MilliValue(pureDef) / 1000.0;
             if (trusted <= 0) return true;
-            double price = unitPriceMilli / 1000.0;   // fractional, so sub-silver ratios stay accurate
+            double price = unitPriceMilli / 1000.0;
             double ratio = price / trusted;
             if (cfg.Marketplace.BlockSuspiciousUnderpricedListings && cfg.Marketplace.MinPercentOfTrustedValue > 0 &&
                 ratio < cfg.Marketplace.MinFractionOfTrustedValue)
             {
-                reason = $"That price ({price:0.###} silver) is only {ratio:P1} of the item's value ({Util.SilverFmt.Format(trusted)}); this server requires at least {cfg.Marketplace.MinPercentOfTrustedValue:0.#}% to prevent near-free transfers.";
+                reason = $"That price ({price:0.###} silver) is only {ratio:P1} of the item's value ({(trusted < 10 ? trusted.ToString("0.##") : Util.SilverFmt.Format((long)Math.Round(trusted)))}); this server requires at least {cfg.Marketplace.MinPercentOfTrustedValue:0.#}% to prevent near-free transfers.";
                 return false;
             }
             if (cfg.Marketplace.WarnBelowTrustedValuePercent > 0 && ratio < cfg.Marketplace.WarnFractionOfTrustedValue)
-                Diagnostics.ServerLog.Warn($"Marketplace: {seller} listed {pureDef} at {price:0.###}s = {ratio:P1} of trusted value {trusted}s (underpriced - audit flag).");
+                Diagnostics.ServerLog.Warn($"Marketplace: {seller} listed {pureDef} at {price:0.###}s = {ratio:P1} of trusted value {trusted:0.##}s (underpriced - audit flag).");
             return true;
         }
 

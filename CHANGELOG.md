@@ -3,6 +3,43 @@
 All notable changes to the KMH: Colony Nexus Server Addon. Versions follow the KMH build number shared with the
 KMH: Colony Nexus client.
 
+## v1.4.1, build rel-318
+
+The server build that pairs with client build rel-318. Works with RimWorld Together 26.12.31.1, 26.11.21.1 and 26.10.15.1. Protocol v4 and config schema 8 are unchanged; no wipe.
+
+### RimWorld Together 26.12.31.1
+
+- Player saves from older RimWorld Together versions are converted when the player next joins, and the old file stays beside the new one. `UseClientSave` is not needed. The server password is carried over too.
+- A player who is still downloading a large colony is no longer dropped for being silent.
+- On 26.11.21.1 to 26.12.31.1, 14 repairs of RimWorld Together itself run inside Colony Nexus: unusable account names, damaged settings and account files (restored from the last backup), guild and site records without an owner, backups, bans of offline players, aid and market goods lost on a disconnect, and more. `RwtServerFixes.dll` and `RwtSlowDownloads.dll` in `kmh-extensions` are skipped and can be deleted.
+
+### Trading and the treasury
+
+- Direct trades are all or nothing: the server hands both halves over in one step and keeps a half for a player who is offline. Colonists, prisoners and animals can be traded between v1.4.1 clients.
+- Chunks and other single items without a state of their own are stored as one row. Existing rows are merged at the first start.
+- Players can discard goods from their own vault.
+- An item's value keeps its fraction, so cheap goods no longer use up a deposit limit too fast.
+- A new colony is recognised by the last 20 colonies of a player, so going back to an older save no longer empties the treasury.
+
+### Better defaults
+
+- Limits still at the old default move to the new one once, at the first start, and the console lists them. Limits you set yourself stay.
+
+| Setting | Before | Now |
+|:--|--:|--:|
+| `Treasury.MaxItemDepositQtyPerTx` | 5,000 | 25,000 |
+| `AntiCheat.DailyDepositLimit` | 200,000 | 500,000 |
+| `AntiCheat.NewPlayerDailyDepositLimit` | 25,000 | 100,000 |
+| `AntiCheat.NewPlayerHours` | 10 | 5 |
+| `Marketplace.MaxUnitPrice` | 100,000 | 2,000,000 |
+| `Auctions.MaxOpenPerUser` | 5 | 10 |
+| `Auctions.MaxDurationHours` | 72 | 168 |
+| `Quests.json AutoVerifyMaxBountySilver` | 250 | 1,000 |
+| `Frontier.json MinMinutesBetweenActions` | 90 | 45 |
+| `Frontier.json TargetCooldownMinutes` | 720 | 360 |
+
+- New servers only: `ResetEconomyOnNewSave` is on, listings under 25% of an item's value are refused, and `RwtDirectTrades` is on.
+
 ## v1.4.0.2, build rel-317
 
 The server build that pairs with client build rel-317. Protocol v4, config schema 8, data and saves are unchanged from rel-310; no wipe.

@@ -2286,6 +2286,7 @@ $opGuarded = @(
     @{ Scope='guild.withdraw_item';      S='Features\Guilds\GuildHandler.cs';            C='Features\Guilds\GuildHandler.cs' },
     @{ Scope='treasury.withdraw_silver'; S='Features\Treasury\TreasuryHandler.cs';       C='Features\Treasury\TreasuryHandler.cs' },
     @{ Scope='treasury.withdraw_item';   S='Features\Treasury\TreasuryHandler.cs';       C='Features\Treasury\TreasuryHandler.cs' },
+    @{ Scope='treasury.discard_item';    S='Features\Treasury\TreasuryHandler.cs';       C='Features\Treasury\TreasuryHandler.cs' },
     # NoArgs: the scope is the whole key; every other entry must append its arguments or two withdrawals share an id.
     @{ Scope='treasury.open';            S='Features\Treasury\TreasuryHandler.cs';       C='Features\Treasury\TreasuryHandler.cs'; NoArgs=$true },
     @{ Scope='world.deliver';            S='Features\World\WorldHandler.cs';             C='Features\World\WorldHandler.cs' },
@@ -3000,10 +3001,10 @@ else {
             $bad68 = $true
         }
     }
-    # Only the two helpers may ask the engine (three lines); a fourth is a caller that skipped the guard.
+    # Only the two helpers may ask the engine (two lines each); a fifth is a caller that skipped the guard.
     $stray68 = @([regex]::Matches($g68, '(?m)^(?!\s*//).*Find\.(AnyPlayerHomeMap|CurrentMap).*$')).Count
-    if ($stray68 -ne 3) {
-        Bad "$stray68 direct map lookups in ColonyGoods, expected 3 - only the two guarded helpers may ask the engine"
+    if ($stray68 -ne 4) {
+        Bad "$stray68 direct map lookups in ColonyGoods, expected 4 - only the two guarded helpers may ask the engine"
         $bad68 = $true
     }
 }

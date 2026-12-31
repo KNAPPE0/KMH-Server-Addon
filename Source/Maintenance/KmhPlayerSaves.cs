@@ -98,12 +98,7 @@ namespace KMHServerAddon.Maintenance
                     fs.Write(bytes, 0, bytes.Length);
                     fs.Flush(true);
                 }
-                for (int attempt = 1; ; attempt++)
-                {
-                    try { File.Move(tmp, path, true); break; }
-                    // RWT reads the save whole to send it at a login; Windows refuses to replace it until that read ends.
-                    catch (Exception e) when ((e is IOException || e is UnauthorizedAccessException) && attempt < 12 && OperatingSystem.IsWindows()) { System.Threading.Thread.Sleep(10 * attempt); }
-                }
+                Swap(tmp, path);
                 _replacedClock = replaced;
                 _writtenClock = Features.PlayerStats.KmhGameplayEvidence.ReadClock(bytes);
                 _written = true;
@@ -114,6 +109,29 @@ namespace KMHServerAddon.Maintenance
                 throw;
             }
         }
+
+        private static void Swap(string tmp, string path)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try { File.Move(tmp, path, true); return; }
+                // RWT reads the save to send it at a login; Windows refuses to replace it until that read ends.
+                catch (Exception e) when ((e is IOException || e is UnauthorizedAccessException) && attempt < 12 && OperatingSystem.IsWindows()) { System.Threading.Thread.Sleep(10 * attempt); }
+            }
+        }
+
+        // From 26.12.31.1 RWT gathers the parts in a .temp file, deletes the save and only then renames; a stop in between loses it.
+        internal static void PutInPlace(string tmp, string path)
+        {
+            using (var fs = new FileStream(tmp, FileMode.Open, FileAccess.ReadWrite, FileShare.Read)) fs.Flush(true);
+            var replaced = Features.PlayerStats.KmhGameplayEvidence.ReadClock(File.Exists(path) ? path : Path.ChangeExtension(path, ".json"));
+            Swap(tmp, path);
+            _replacedClock = replaced;
+            _writtenClock = Features.PlayerStats.KmhGameplayEvidence.ReadClock(path);
+            _written = true;
+        }
+
+        internal static void DropOld(string path) { if (!path.EndsWith(".rws", StringComparison.Ordinal)) File.Delete(path); }
     }
 
     [HarmonyPatch]
@@ -127,6 +145,8 @@ namespace KMHServerAddon.Maintenance
 
         private static readonly MethodInfo Write = AccessTools.Method(typeof(File), nameof(File.WriteAllBytes), new[] { typeof(string), typeof(byte[]) });
         private static readonly MethodInfo Atomic = AccessTools.Method(typeof(KmhPlayerSaves), nameof(KmhPlayerSaves.WriteAtomically));
+        private static readonly MethodInfo Move = AccessTools.Method(typeof(File), nameof(File.Move), new[] { typeof(string), typeof(string) });
+        private static readonly MethodInfo Delete = AccessTools.Method(typeof(File), nameof(File.Delete), new[] { typeof(string) });
         internal static int Replaced;
 
         private static bool Prepare() => Target() != null;
@@ -138,6 +158,8 @@ namespace KMHServerAddon.Maintenance
             foreach (CodeInstruction ci in code)
             {
                 if (ci.Calls(Write)) { ci.opcode = OpCodes.Call; ci.operand = Atomic; Replaced++; }
+                else if (ci.Calls(Move)) { ci.operand = AccessTools.Method(typeof(KmhPlayerSaves), nameof(KmhPlayerSaves.PutInPlace)); Replaced++; }
+                else if (ci.Calls(Delete)) ci.operand = AccessTools.Method(typeof(KmhPlayerSaves), nameof(KmhPlayerSaves.DropOld));
                 yield return ci;
             }
         }
@@ -153,8 +175,11 @@ namespace KMHServerAddon.Maintenance
         }
 
         [HarmonyPostfix]
-        private static void Postfix(ServerClient client)
+        private static void Postfix(ServerClient client, object[] __args)
         {
+#if RWT_RT
+            if (!KmhSplitSaves.Finishes(__args)) return;
+#endif
             string user = client?.GetData<UserFile>()?.Username;
             KmhPlayerSaves.NoteUpload(user);
             bool landed = KmhPlayerSaves.TakeWrittenClocks(out var replaced, out var written);

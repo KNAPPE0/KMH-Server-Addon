@@ -5,7 +5,7 @@ namespace KMHServerAddon.Features.Quests
 {
     internal sealed class QuestsConfig
     {
-        public int SchemaVersion       { get; set; } = 1;
+        public int SchemaVersion       { get; set; } = Maintenance.KmhDefaultsUpgrade.Schema;
 
         public int MaxOpenPerUser      { get; set; } = 10;
         public int MaxTitleLength      { get; set; } = 80;
@@ -16,7 +16,7 @@ namespace KMHServerAddon.Features.Quests
         public int AutoVerifyMinClaimSeconds { get; set; } = 120;
         public bool AutoVerifyRequiresPosterReview { get; set; } = false;
         // The verify report is the claimer's word, so only a silver-only bounty up to this pays on it.
-        public int AutoVerifyMaxBountySilver { get; set; } = 250;
+        public int AutoVerifyMaxBountySilver { get; set; } = 1_000;
         // An unreviewed submission reopens unpaid after this, so escrow is never held for ever; 0 = wait indefinitely.
         public int ReviewTimeoutHours { get; set; } = 72;
         // A claim with nothing submitted reopens as an abandon after this, so nobody sits on a bounty; 0 = never.

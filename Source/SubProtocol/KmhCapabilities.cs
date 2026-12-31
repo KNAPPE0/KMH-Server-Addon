@@ -32,8 +32,16 @@ namespace KMHServerAddon.SubProtocol
         // Both ways: this server keeps quest-site records, and a client declaring it sends its list and draws the others'.
         public const string QuestSites = "quest_sites";
 
+        // Takes prices in thousandths beside the whole-silver values.
+        public const string ItemPrices = "item_prices";
+
+        // A player may destroy goods in their own vault.
+        public const string TreasuryDiscard = "treasury_discard";
+
         private static readonly List<string> _all = new List<string>
         {
+            ItemPrices,
+            TreasuryDiscard,
             JoinTicketV2,
             JoinTicketV3,
             FourthSpeed,
@@ -54,6 +62,9 @@ namespace KMHServerAddon.SubProtocol
         // The client acknowledges RWT gifts to this server's transfer journal only when the journal is running.
         public const string RwtTransfers = "rwt_transfers";
 
+        // This server hands an accepted counter-offer over itself.
+        public const string TradeDelivery = "trade_delivery";
+
         // Market payments and purchases are held until the save after the client's mark.
         public const string RwtMarket = "rwt_market";
 
@@ -61,7 +72,7 @@ namespace KMHServerAddon.SubProtocol
             => string.Join(",", _all)
                + (Features.LinkedAccounts.DiscordIdentity.ServerUsesDiscord ? "," + DiscordLinks : "")
 #if RWT_RT
-               + (Patches.Patch_PM_Transfers_Journal.Applied ? "," + RwtTransfers : "")
+               + (Patches.Patch_PM_Transfers_Journal.Applied ? "," + RwtTransfers + "," + TradeDelivery : "")
                + (Patches.KmhRwtMarket.Applied ? "," + RwtMarket : "")
 #endif
                ;

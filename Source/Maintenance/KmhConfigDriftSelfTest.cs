@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using Newtonsoft.Json.Linq;
@@ -196,7 +197,14 @@ namespace KMHServerAddon.Maintenance
                 var eco = new Features.Economy.EconomyConfig();
                 eco.Treasury.Clamp();
                 Pin("Economy Treasury.MaxSilverDepositPerTx", eco.Treasury.MaxSilverDepositPerTx, 1_000_000L);
-                Pin("Economy Treasury.MaxItemDepositQtyPerTx", eco.Treasury.MaxItemDepositQtyPerTx, 5_000);
+                Pin("Economy Treasury.MaxItemDepositQtyPerTx", eco.Treasury.MaxItemDepositQtyPerTx, 25_000);
+                Pin("Economy EconomyMode", eco.EconomyMode, "Balanced");
+                Pin("Economy ResetEconomyOnNewSave", eco.ResetEconomyOnNewSave, true);
+                Pin("Economy AntiCheat.DailyDepositLimit", eco.AntiCheat.DailyDepositLimit, 500_000L);
+                Pin("Economy AntiCheat.NewPlayerDailyDepositLimit", eco.AntiCheat.NewPlayerDailyDepositLimit, 100_000L);
+                Pin("Economy Marketplace.MaxUnitPrice", eco.Marketplace.MaxUnitPrice, 2_000_000.0);
+                Pin("Economy Marketplace.MinPercentOfTrustedValue", eco.Marketplace.MinPercentOfTrustedValue, 25.0);
+                Pin("Economy Marketplace.WarnBelowTrustedValuePercent", eco.Marketplace.WarnBelowTrustedValuePercent, 60.0);
                 Pin("Economy Treasury.AccessFeeSilver", eco.Treasury.AccessFeeSilver, 0);
                 var mail = new Features.Mail.MailConfig();
                 mail.Clamp();
@@ -218,6 +226,27 @@ namespace KMHServerAddon.Maintenance
                 Pin("World WorldQuests.Scaling.ActivityWindowMinutes", world.WorldQuests.Scaling.ActivityWindowMinutes, 2880);
                 return (wrong.Count == 0, wrong.Count == 0 ? $"{pinned} published default(s) hold"
                                                            : string.Join("; ", wrong));
+            });
+
+            Check("Defaults upgrade: a limit still at its old default moves once, an owner's own value and a later choice of the old one stay", () =>
+            {
+                string path = Path.Combine(Path.GetTempPath(), "kmh-selftest-defaults-" + Guid.NewGuid().ToString("N") + ".json");
+                var one = new[] { new KmhDefaultsUpgrade.Change(path, "A.Limit", 200_000, 500_000), new KmhDefaultsUpgrade.Change(path, "A.Own", 10, 5) };
+                try
+                {
+                    File.WriteAllText(path, "{\"SchemaVersion\":1,\"Reset\":false,\"A\":{\"Limit\":200000,\"Own\":7}}");
+                    int first = KmhDefaultsUpgrade.Run(one).Count;
+                    var o = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(path));
+                    bool moved = (long)o["A"]["Limit"] == 500_000 && (int)o["A"]["Own"] == 7 && !(bool)o["Reset"];
+                    o["A"]["Limit"] = 200_000;
+                    File.WriteAllText(path, o.ToString());
+                    int second = KmhDefaultsUpgrade.Run(one).Count;
+                    bool chosen = (long)Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(path))["A"]["Limit"] == 200_000;
+                    var stale = KmhDefaultsUpgrade.Changes.Where(c => KmhConfigValidation.ConfigTargets().Where(t => t.Item2 == c.File)
+                        .Select(t => (double?)Newtonsoft.Json.Linq.JObject.FromObject(t.Item3).SelectToken(c.Key)).FirstOrDefault() != c.New).Select(c => c.Key).ToList();
+                    return (first == 1 && moved && second == 0 && chosen && stale.Count == 0, $"moved {first}, right ones {moved}, again {second}, later choice kept {chosen}, not what a new server gets: {(stale.Count == 0 ? "none" : string.Join(", ", stale))}");
+                }
+                finally { File.Delete(path); }
             });
 
             // The unknown-key doctor must pass every generated file; one false alarm teaches owners to ignore it.
